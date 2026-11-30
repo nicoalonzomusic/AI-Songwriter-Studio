@@ -1,0 +1,6173 @@
+(() => {
+  "use strict";
+
+  const state = {
+    project: null,
+    projects: [],
+    lyricists: [],
+    savedLyricistRefs: [],
+    editingLyricistId: null,
+    draftLyricistRefs: [],
+    editingDraftRefIndex: null,
+    editingRefTarget: null,
+    newLyricsReturnView: "form",
+    browseTab: "lyrics",
+    browseSearch: "",
+    browseCandidates: [],
+    undoStack: [],
+    redoStack: [],
+    suggestions: [],
+    activeMode: "continue",
+    numAlternatives: 1,
+    autosaveTimer: null,
+    loopEnabled: false,
+    setupOpen: window.innerWidth > 960,
+    setupWidth: 260,
+    contextCursorPos: null,
+    internalClipboard: "",
+    playingRefId: null,
+    refAudioMap: {},
+    customButtons: [],
+    lastEditorSelection: null,
+    syncDockScrollbar: null,
+    dockMinimized: false,
+    magicCirclePos: null,
+    dockWidth: null,
+    sheets: [
+      {
+        id: "sheet-1",
+        sheetNumber: 1,
+        lyricsText: "",
+        lockedLines: [],
+        width: null,
+        minimized: false,
+        minimizedAt: null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      },
+      {
+        id: "sheet-2",
+        sheetNumber: 2,
+        lyricsText: "",
+        lockedLines: [],
+        width: null,
+        minimized: false,
+        minimizedAt: null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      },
+    ],
+    activeSheetId: "sheet-1",
+    sharedSheetHeight: null,
+    lyricsPreviewFullscreen: false,
+    fullscreenSheetWidths: {},
+    fullscreenSheetHeight: null,
+    contextTargetSheetId: null,
+    syncResponsiveSheetLayout: null,
+    sheetDomMap: {},
+    editingMainVibe: false,
+    editingRefVibeId: null,
+    artworkCrop: { zoom: 1, panX: 0, panY: 0 },
+    artworkHoverTarget: null,
+    artworkModalEditingField: null,
+    artworkMetaOrder: ["filename", "description"],
+    artworkModalLayout: { above: [], below: ["title", "filename", "description"] },
+    artworkCropSyncTimer: null,
+    artworkBackdropDownTarget: null,
+    suppressArtworkClick: false,
+    suppressArtworkMetaClick: false,
+    setupViewState: { width: 260, mainInstOpen: true, refOpen: true, imgOpen: true, scrollTop: 0 },
+  };
+
+  const el = (id) => document.getElementById(id);
+
+  function fmtTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function makeDefaultSheet(lyricsText = "", lockedLines = [], sheetNumber = 1) {
+    return {
+      id: `sheet-${sheetNumber}`,
+      sheetNumber,
+      lyricsText: String(lyricsText || ""),
+      lockedLines: [...(lockedLines || [])],
+      width: null,
+      minimized: false,
+      minimizedAt: null,
+      lastSelection: { selStart: 0, selEnd: 0 },
+    };
+  }
+
+  function makeDefaultSheetsList(lyricsText = "", lockedLines = []) {
+    return [
+      makeDefaultSheet(lyricsText, lockedLines, 1),
+      makeDefaultSheet("", [], 2),
+    ];
+  }
+
+  function getVisibleSheets() {
+    return (state.sheets || []).filter((s) => s && !s.minimized);
+  }
+
+  function getSheetById(sheetId) {
+    return (state.sheets || []).find((s) => s && s.id === sheetId) || null;
+  }
+
+  function getActiveSheet() {
+    const active = getSheetById(state.activeSheetId);
+    if (active && !active.minimized) return active;
+    const vis = getVisibleSheets();
+    if (vis.length > 0) return vis[0];
+    return state.sheets[0] || makeDefaultSheet();
+  }
+
+  function getEditorForSheet(sheetId) {
+    const dom = state.sheetDomMap && state.sheetDomMap[sheetId];
+    if (dom && dom.textarea) return dom.textarea;
+    if (sheetId === "sheet-1") return el("lyricsEditor");
+    return null;
+  }
+
+  function getActiveEditor() {
+    const active = getActiveSheet();
+    return (active && getEditorForSheet(active.id)) || el("lyricsEditor");
+  }
+
+  function sheetsStorageKey(p = state.project) {
+    return p?.id ? `songwriter_sheets_${p.id}` : null;
+  }
+
+  function persistSheetsToLocalStorage() {
+    const key = sheetsStorageKey();
+    if (!key || typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          sheets: (state.sheets || []).map((s) => ({
+            id: s.id,
+            sheetNumber: s.sheetNumber,
+            lyricsText: s.lyricsText || "",
+            lockedLines: [...(s.lockedLines || [])],
+            width: s.width ?? null,
+            minimized: Boolean(s.minimized),
+            minimizedAt: s.minimizedAt ?? null,
+          })),
+          activeSheetId: state.activeSheetId,
+          sharedSheetHeight: state.sharedSheetHeight ?? null,
+        })
+      );
+    } catch {}
+  }
+
+  function syncPrimaryProjectFromSheets() {
+    if (!state.project) return;
+    const primary = getSheetById("sheet-1") || getVisibleSheets()[0] || state.sheets[0];
+    if (primary) {
+      state.project.lyricsText = primary.lyricsText || "";
+      state.project.lockedLines = [...(primary.lockedLines || [])];
+    }
+    persistSheetsToLocalStorage();
+  }
+
+  function fullscreenSheetsStorageKey(p = state.project) {
+    return p?.id ? `songwriter_fs_sheets_${p.id}` : null;
+  }
+
+  function persistFullscreenSheetsToLocalStorage(p = state.project) {
+    const key = fullscreenSheetsStorageKey(p);
+    if (!key || typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          widths: state.fullscreenSheetWidths || {},
+          sharedHeight: state.fullscreenSheetHeight ?? null,
+        })
+      );
+    } catch {}
+  }
+
+  function loadFullscreenSheetsFromLocalStorage(p) {
+    const key = fullscreenSheetsStorageKey(p);
+    const cleanWidths = {};
+    let cleanH = null;
+    if (key && typeof localStorage !== "undefined") {
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.widths && typeof parsed.widths === "object") {
+            for (const [k, v] of Object.entries(parsed.widths)) {
+              const num = Number(v);
+              if (Number.isFinite(num) && num >= 160 && num <= 2400) {
+                cleanWidths[k] = Math.round(num);
+              }
+            }
+          }
+          const shH = Number(parsed?.sharedHeight);
+          if (Number.isFinite(shH) && shH >= 150 && shH <= 1600) {
+            cleanH = Math.round(shH);
+          }
+        }
+      } catch {}
+    }
+    state.fullscreenSheetWidths = cleanWidths;
+    state.fullscreenSheetHeight = cleanH;
+  }
+
+  function initSheetsForLoadedProject(p) {
+    loadFullscreenSheetsFromLocalStorage(p);
+    const key = sheetsStorageKey(p);
+    let restored = null;
+    if (key && typeof localStorage !== "undefined") {
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) restored = JSON.parse(raw);
+      } catch {}
+    }
+    if (restored && Array.isArray(restored.sheets) && restored.sheets.length > 0) {
+      state.sheets = restored.sheets.slice(0, 3).map((s, idx) => ({
+        id: String(s.id || `sheet-${idx + 1}`),
+        sheetNumber: Number(s.sheetNumber) || idx + 1,
+        lyricsText: s.id === "sheet-1" && p.lyricsText && !s.lyricsText ? p.lyricsText : String(s.lyricsText || ""),
+        lockedLines:
+          s.id === "sheet-1" && Array.isArray(p.lockedLines) && p.lockedLines.length > 0 && !(s.lockedLines || []).length
+            ? [...p.lockedLines]
+            : [...(s.lockedLines || [])],
+        width: Number.isFinite(Number(s.width)) ? Number(s.width) : null,
+        minimized: Boolean(s.minimized),
+        minimizedAt: s.minimizedAt ?? null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      }));
+      if (!state.sheets.some((s) => !s.minimized) && state.sheets[0]) {
+        state.sheets[0].minimized = false;
+        state.sheets[0].minimizedAt = null;
+      }
+      const nextAct =
+        restored.activeSheetId && state.sheets.some((s) => s.id === restored.activeSheetId && !s.minimized)
+          ? restored.activeSheetId
+          : (state.sheets.find((s) => !s.minimized) || state.sheets[0]).id;
+      state.activeSheetId = nextAct;
+      const shH = Number(restored.sharedSheetHeight);
+      state.sharedSheetHeight = Number.isFinite(shH) && shH > 0 ? shH : null;
+    } else {
+      state.sheets = makeDefaultSheetsList(p.lyricsText || "", p.lockedLines || []);
+      state.activeSheetId = "sheet-1";
+      state.sharedSheetHeight = null;
+    }
+  }
+
+  function snapshotEditor() {
+    if (!state.project) return null;
+    const active = getActiveSheet();
+    return {
+      lyricsText: active ? active.lyricsText || "" : state.project.lyricsText || "",
+      lockedLines: active ? [...(active.lockedLines || [])] : [...(state.project.lockedLines || [])],
+      sheets: (state.sheets || []).map((s) => ({
+        id: s.id,
+        sheetNumber: s.sheetNumber,
+        lyricsText: s.lyricsText || "",
+        lockedLines: [...(s.lockedLines || [])],
+        width: s.width ?? null,
+        minimized: Boolean(s.minimized),
+        minimizedAt: s.minimizedAt ?? null,
+        lastSelection: s.lastSelection ? { ...s.lastSelection } : { selStart: 0, selEnd: 0 },
+      })),
+      activeSheetId: state.activeSheetId,
+      sharedSheetHeight: state.sharedSheetHeight ?? null,
+    };
+  }
+
+  function applyEditorSnapshot(snap) {
+    if (!snap || !state.project) return;
+    if (Array.isArray(snap.sheets) && snap.sheets.length > 0) {
+      const currentWidths = new Map((state.sheets || []).map((s) => [s.id, s.width ?? null]));
+      state.sheets = snap.sheets.map((s) => ({
+        id: s.id,
+        sheetNumber: s.sheetNumber,
+        lyricsText: s.lyricsText || "",
+        lockedLines: [...(s.lockedLines || [])],
+        width: state.lyricsPreviewFullscreen && currentWidths.has(s.id) ? currentWidths.get(s.id) : s.width ?? null,
+        minimized: Boolean(s.minimized),
+        minimizedAt: s.minimizedAt ?? null,
+        lastSelection: s.lastSelection ? { ...s.lastSelection } : { selStart: 0, selEnd: 0 },
+      }));
+      state.activeSheetId = snap.activeSheetId || (getVisibleSheets()[0]?.id || state.sheets[0].id);
+      if (!state.lyricsPreviewFullscreen && "sharedSheetHeight" in snap) {
+        const shH = Number(snap.sharedSheetHeight);
+        state.sharedSheetHeight = Number.isFinite(shH) && shH > 0 ? shH : null;
+      }
+      for (const sh of state.sheets) {
+        const ed = getEditorForSheet(sh.id);
+        if (ed) ed.value = sh.lyricsText || "";
+      }
+      syncPrimaryProjectFromSheets();
+      if (typeof renderSheetsStage === "function") renderSheetsStage();
+    } else {
+      const active = getActiveSheet();
+      if (active) {
+        active.lyricsText = snap.lyricsText || "";
+        active.lockedLines = [...(snap.lockedLines || [])];
+      }
+      state.project.lyricsText = snap.lyricsText || "";
+      state.project.lockedLines = [...(snap.lockedLines || [])];
+      const ed = getActiveEditor();
+      if (ed) ed.value = snap.lyricsText || "";
+    }
+    renderLockedLines();
+    updateHistoryButtons();
+    scheduleAutosave();
+  }
+
+  function pushUndo() {
+    const snap = snapshotEditor();
+    if (!snap) return;
+    state.undoStack.push(snap);
+    if (state.undoStack.length > 60) state.undoStack.shift();
+    state.redoStack = [];
+    updateHistoryButtons();
+  }
+
+  function updateHistoryButtons() {
+    el("btnUndo").disabled = state.undoStack.length === 0;
+    el("btnRedo").disabled = state.redoStack.length === 0;
+  }
+
+  function performUndo() {
+    if (!state.project || state.undoStack.length === 0) return;
+    state.redoStack.push(snapshotEditor());
+    const prev = state.undoStack.pop();
+    applyEditorSnapshot(prev);
+  }
+
+  function performRedo() {
+    if (!state.project || state.redoStack.length === 0) return;
+    state.undoStack.push(snapshotEditor());
+    const next = state.redoStack.pop();
+    applyEditorSnapshot(next);
+  }
+
+  async function apiJson(url, options = {}) {
+    const resp = await fetch(url, options);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Request failed (${resp.status})`);
+    }
+    return data;
+  }
+
+  function setSaveStatus(text) {
+    el("saveStatus").textContent = text;
+  }
+
+  function scheduleAutosave() {
+    setSaveStatus("Unsaved...");
+    if (state.autosaveTimer) clearTimeout(state.autosaveTimer);
+    state.autosaveTimer = setTimeout(() => saveCurrentProject(true), 1200);
+  }
+
+  async function saveCurrentProject(isAuto = false) {
+    if (!state.project) return;
+    if (state.autosaveTimer) {
+      clearTimeout(state.autosaveTimer);
+      state.autosaveTimer = null;
+    }
+    setSaveStatus(isAuto ? "Autosaving..." : "Saving...");
+    try {
+      const putBody = {
+        brief: state.project.brief,
+        lyricsText: state.project.lyricsText,
+        lockedLines: state.project.lockedLines,
+        activeLyricistId: state.project.activeLyricistId || null,
+        activeLyricistIds: getActiveLyricistIds(),
+        instrumental: {
+          estimatedBpm: state.project.instrumental.estimatedBpm ?? null,
+          estimatedKey: state.project.instrumental.estimatedKey || "",
+          manualBpm: state.project.instrumental.manualBpm,
+          manualKey: state.project.instrumental.manualKey,
+          loopStart: state.project.instrumental.loopStart,
+          loopEnd: state.project.instrumental.loopEnd,
+          vibeSummary: state.project.instrumental.vibeSummary || "",
+          userLockedVibe: Boolean(state.project.instrumental.userLockedVibe),
+          lyricsText: state.project.instrumental.lyricsText || "",
+        },
+      };
+      if (Array.isArray(state.project.audioReferences) && state.project.audioReferences.length > 0) {
+        putBody.audioReferences = state.project.audioReferences.map((r) => ({
+          id: r.id,
+          lyricsText: r.lyricsText || "",
+          vibeSummary: (r.analysis && r.analysis.vibeSummary) || "",
+          userLockedVibe: Boolean(r.userLockedVibe),
+        }));
+      }
+      if (state.project.imageReference && state.project.imageReference.status === "ready") {
+        putBody.imageReference = {
+          crop: {
+            ...(state.artworkCrop || state.project.imageReference.crop || { zoom: 1, panX: 0, panY: 0 }),
+          },
+          metaOrder: normalizeMetaOrder(state.artworkMetaOrder || state.project.imageReference.metaOrder),
+        };
+      }
+      const saved = await apiJson(`/api/projects/${state.project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(putBody),
+      });
+      state.project = saved;
+      const primary = getSheetById("sheet-1") || getVisibleSheets()[0] || state.sheets[0];
+      if (primary) {
+        primary.lyricsText = saved.lyricsText || primary.lyricsText || "";
+        primary.lockedLines = [...(saved.lockedLines || [])];
+        const pEd = getEditorForSheet(primary.id);
+        if (pEd) pEd.value = primary.lyricsText;
+      }
+      renderLockedLines();
+      setSaveStatus("Saved on D:");
+      await refreshProjectList(saved.id);
+    } catch (err) {
+      setSaveStatus(`Save error: ${err.message}`);
+    }
+  }
+
+  async function refreshProjectList(selectId) {
+    const data = await apiJson("/api/projects");
+    state.projects = data.projects || [];
+    const select = el("projectSelect");
+    select.innerHTML = "";
+    for (const p of state.projects) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.title || p.id;
+      if (selectId && p.id === selectId) opt.selected = true;
+      select.appendChild(opt);
+    }
+  }
+
+  async function loadProject(projectId) {
+    el("projectError").classList.add("hidden");
+    try {
+      const proj = await apiJson(`/api/projects/${projectId}`);
+      state.project = proj;
+      state.editingMainVibe = false;
+      state.editingRefVibeId = null;
+      initSheetsForLoadedProject(proj);
+      state.undoStack = [];
+      state.redoStack = [];
+      state.suggestions = [];
+      updateHistoryButtons();
+      renderProject();
+      renderSuggestions();
+      setSaveStatus("Loaded from D:");
+    } catch (err) {
+      el("projectError").textContent = err.message;
+      el("projectError").classList.remove("hidden");
+    }
+  }
+
+  async function refreshLyricists() {
+    try {
+      const data = await apiJson("/api/lyricists");
+      state.lyricists = Array.isArray(data.lyricists) ? data.lyricists : [];
+    } catch {
+      state.lyricists = [];
+    }
+    try {
+      const refData = await apiJson("/api/lyricist-references");
+      state.savedLyricistRefs = Array.isArray(refData.references) ? refData.references : [];
+    } catch {
+      state.savedLyricistRefs = state.savedLyricistRefs || [];
+    }
+    renderLyricistButton();
+    renderLyricistModalList();
+  }
+
+  async function refreshCustomButtons() {
+    try {
+      const data = await apiJson("/api/custom-buttons");
+      state.customButtons = Array.isArray(data.buttons) ? data.buttons : [];
+    } catch {
+      state.customButtons = state.customButtons || [];
+    }
+    renderCustomButtons();
+  }
+
+  async function initProjects() {
+    await refreshLyricists();
+    await refreshCustomButtons();
+    await refreshProjectList();
+    if (state.projects.length === 0) {
+      const created = await apiJson("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "" }),
+      });
+      await refreshProjectList(created.id);
+      await loadProject(created.id);
+    } else {
+      await loadProject(state.projects[0].id);
+    }
+  }
+
+  function renderLockedLines() {
+    const activeSheet = getActiveSheet();
+    const locked = activeSheet ? activeSheet.lockedLines || [] : state.project?.lockedLines || [];
+    if (state.project && activeSheet?.id === "sheet-1") {
+      state.project.lockedLines = locked;
+    }
+    el("lockedBar").classList.toggle("hidden", locked.length === 0);
+    el("lockedCount").textContent = `${locked.length} locked`;
+    const list = el("lockedList");
+    list.innerHTML = "";
+    locked.forEach((line, idx) => {
+      const item = document.createElement("div");
+      item.className = "locked-item";
+      const txt = document.createElement("span");
+      txt.className = "locked-item-text";
+      txt.textContent = line;
+      txt.title = line;
+
+      const unlockBtn = document.createElement("button");
+      unlockBtn.type = "button";
+      unlockBtn.className = "btn btn-ghost btn-compact";
+      unlockBtn.textContent = "Unlock";
+      unlockBtn.addEventListener("click", () => {
+        pushUndo();
+        if (activeSheet && Array.isArray(activeSheet.lockedLines)) {
+          activeSheet.lockedLines.splice(idx, 1);
+        } else if (state.project?.lockedLines) {
+          state.project.lockedLines.splice(idx, 1);
+        }
+        syncPrimaryProjectFromSheets();
+        renderLockedLines();
+        scheduleAutosave();
+      });
+      item.append(txt, unlockBtn);
+      list.appendChild(item);
+    });
+  }
+
+  function getMainInstrumentalVibeDisplay(inst) {
+    if (!inst) return "";
+    const direct = String(inst.vibeSummary || inst.analysis?.vibeSummary || "").trim();
+    if (direct) return direct;
+    const parts = [];
+    if (inst.estimatedBpm) parts.push(`${inst.estimatedBpm} BPM`);
+    if (inst.estimatedKey) parts.push(inst.estimatedKey);
+    if (inst.durationSeconds) parts.push(`(${fmtTime(inst.durationSeconds)})`);
+    return parts.join(" · ") || (inst.displayName ? `Uploaded audio (${inst.displayName})` : "Ready instrumental");
+  }
+
+  function autoResizeVibeTextarea(node) {
+    if (!node || !node.style) return;
+    node.style.height = "auto";
+    const sh = Number(node.scrollHeight || 0);
+    node.style.height = `${Math.max(22, sh)}px`;
+  }
+
+  function syncMainInstrumentalPlaybackUi() {
+    const audio = el("audioPlayer");
+    const playing = Boolean(audio && !audio.paused);
+    const playBtn = el("btnPlayPause");
+    const playIcon = el("btnPlayPauseIcon");
+    const playLabel = el("btnPlayPauseLabel");
+    if (playIcon) {
+      playIcon.innerHTML = playing
+        ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="#101012" stroke="#101012" stroke-width="1.5" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
+        : '<svg width="10" height="10" viewBox="0 0 24 24" fill="#101012" stroke="#101012" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
+    }
+    if (playLabel) {
+      playLabel.textContent = playing ? "Pause" : "Play";
+    } else if (playBtn) {
+      playBtn.textContent = playing ? "Pause" : "Play";
+    }
+
+    const cardPlayBtn = el("btnMainCardPlayPause");
+    const inst = state.project?.instrumental;
+    if (cardPlayBtn) {
+      cardPlayBtn.classList.toggle("playing", playing);
+      cardPlayBtn.innerHTML = createPlaySvg(playing);
+      cardPlayBtn.setAttribute(
+        "aria-label",
+        playing
+          ? `Pause ${inst?.displayName || "Main Instrumental"}`
+          : `Play ${inst?.displayName || "Main Instrumental"}`
+      );
+    }
+    const cardSeek = el("mainCardSeekSlider");
+    const cardCur = el("mainCardTimeCurrent");
+    const cardDur = el("mainCardTimeDuration");
+    if (cardSeek && audio) {
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(inst?.durationSeconds) || 100;
+      cardSeek.max = String(dur);
+      cardSeek.value = String(audio.currentTime || 0);
+    }
+    if (cardCur && audio) {
+      cardCur.textContent = fmtTime(audio.currentTime);
+    }
+    if (cardDur) {
+      const durVal = Number.isFinite(audio?.duration) && audio.duration > 0 ? audio.duration : inst?.durationSeconds;
+      cardDur.textContent = Number.isFinite(durVal) && durVal > 0 ? fmtTime(durVal) : "00:00";
+    }
+  }
+
+  function renderMainInstrumentalCard() {
+    const p = state.project;
+    if (!p) return;
+    const inst = p.instrumental || {};
+    const isReady = inst.status === "ready";
+    const card = el("mainInstCard");
+    const nameEl = el("mainCardName");
+    const lyricsBtn = el("btnMainCardLyrics");
+    const vibeBtn = el("mainCardVibeBtn");
+    const vibeInput = el("mainCardVibeInput");
+    const removeBtn = el("btnRemoveAudio");
+    const statusEl = el("audioStatus");
+
+    if (card) card.classList.toggle("hidden", !isReady);
+    if (removeBtn) removeBtn.classList.toggle("hidden", !(isReady || inst.relativePath));
+    if (statusEl) {
+      statusEl.textContent = isReady ? "" : (inst.statusMessage || "No instrumental uploaded.");
+      statusEl.classList.toggle("hidden", isReady);
+    }
+    if (!isReady) {
+      state.editingMainVibe = false;
+      if (vibeInput) vibeInput.classList.add("hidden");
+      syncMainInstrumentalPlaybackUi();
+      return;
+    }
+
+    if (nameEl) {
+      nameEl.textContent = inst.displayName || "Main Instrumental";
+      nameEl.title = inst.displayName || "";
+    }
+    if (lyricsBtn) {
+      const hasNotes = Boolean(String(inst.lyricsText || "").trim());
+      lyricsBtn.classList.toggle("has-lyrics", hasNotes);
+      lyricsBtn.title = hasNotes
+        ? "View / edit locked text & lyrics for Main Instrumental"
+        : "Add text & lyrics for Main Instrumental";
+    }
+    const vibeDisplay = getMainInstrumentalVibeDisplay(inst);
+    if (vibeBtn) {
+      vibeBtn.textContent = vibeDisplay;
+      vibeBtn.title = `${vibeDisplay} — Click to edit vibe, BPM, or Key`;
+      vibeBtn.classList.toggle("is-locked-vibe", Boolean(inst.userLockedVibe));
+      vibeBtn.classList.toggle("hidden", Boolean(state.editingMainVibe));
+    }
+    if (vibeInput) {
+      vibeInput.classList.toggle("hidden", !state.editingMainVibe);
+      if (state.editingMainVibe) {
+        if (vibeInput.value !== vibeDisplay) {
+          vibeInput.value = vibeDisplay;
+        }
+        autoResizeVibeTextarea(vibeInput);
+      } else if (vibeInput.style) {
+        vibeInput.style.height = "";
+      }
+    }
+    syncMainInstrumentalPlaybackUi();
+  }
+
+  function renderProject() {
+    const p = state.project;
+    if (!p) return;
+
+    el("briefTitle").value = p.brief.title || "";
+    renderTitleLockSummary(false);
+
+    if (typeof renderSheetsStage === "function") {
+      renderSheetsStage();
+    } else {
+      el("lyricsEditor").value = p.lyricsText || "";
+    }
+    renderLockedLines();
+
+    const inst = p.instrumental || {};
+    el("inputManualBpm").value = inst.manualBpm || "";
+    el("inputManualKey").value = inst.manualKey || "";
+    renderTempoKeySummary(false);
+
+    const audio = el("audioPlayer");
+    const volVal = Number(el("volumeBar").value);
+    audio.volume = Number.isFinite(volVal) ? volVal : 1;
+    audio.playbackRate = 1.0;
+    audio.defaultPlaybackRate = 1.0;
+    audio.loop = state.loopEnabled;
+    if (inst.status === "ready") {
+      el("playerTrackName").textContent = inst.displayName || "Instrumental";
+      const targetSrc = `/api/projects/${p.id}/instrumental?t=${encodeURIComponent(inst.sha256 || "1")}`;
+      if (!audio.src.endsWith(targetSrc)) {
+        audio.src = targetSrc;
+      }
+      el("btnPlayPause").disabled = false;
+      el("seekBar").disabled = false;
+      el("btnToggleLoop").disabled = false;
+    } else {
+      audio.removeAttribute("src");
+      audio.load();
+      el("playerTrackName").textContent = "No instrumental";
+      el("btnPlayPause").disabled = true;
+      el("seekBar").disabled = true;
+      el("btnToggleLoop").disabled = true;
+    }
+    const audioUploadLabel = el("audioUploadLabel");
+    if (audioUploadLabel) {
+      audioUploadLabel.classList.toggle("hidden", inst.status === "ready" || Boolean(inst.relativePath));
+    }
+    renderMainInstrumentalCard();
+    updateLoopButton();
+    renderAudioReferences();
+    renderImageReference();
+    renderLyricistButton();
+    renderLyricistModalList();
+  }
+
+  function renderTitleLockSummary() {
+    const lockedTitle = String(state.project?.brief?.title || "").trim();
+    const titleInput = el("briefTitle");
+    const itemEl = el("titleLockItem");
+    const textEl = el("titleLockText");
+    const clearBtn = el("btnClearTitleLock");
+    const hasTitle = Boolean(lockedTitle);
+
+    if (titleInput) {
+      titleInput.classList.toggle("hidden", hasTitle);
+    }
+    if (itemEl && textEl) {
+      if (hasTitle) {
+        textEl.textContent = lockedTitle;
+        itemEl.classList.remove("hidden");
+        if (clearBtn) clearBtn.classList.remove("hidden");
+      } else {
+        textEl.textContent = "";
+        itemEl.classList.add("hidden");
+        if (clearBtn) clearBtn.classList.add("hidden");
+      }
+    }
+  }
+
+  function renderTempoKeySummary() {
+    const inst = state.project?.instrumental || {};
+    const bpmInput = el("inputManualBpm");
+    const keyInput = el("inputManualKey");
+    const bpmItem = el("bpmLockItem");
+    const bpmText = el("bpmLockText");
+    const clearBpmBtn = el("btnClearBpmLock");
+    const keyItem = el("keyLockItem");
+    const keyText = el("keyLockText");
+    const clearKeyBtn = el("btnClearKeyLock");
+
+    const manualBpm = String(inst.manualBpm || "").trim();
+    const manualKey = String(inst.manualKey || "").trim();
+    const hasBpmLock = Boolean(manualBpm);
+    const hasKeyLock = Boolean(manualKey);
+
+    if (bpmInput) {
+      bpmInput.classList.toggle("hidden", hasBpmLock);
+    }
+    if (bpmItem && bpmText) {
+      if (hasBpmLock) {
+        bpmText.textContent = `${manualBpm} BPM`;
+        bpmItem.classList.remove("hidden");
+        if (clearBpmBtn) clearBpmBtn.classList.remove("hidden");
+      } else {
+        bpmText.textContent = "";
+        bpmItem.classList.add("hidden");
+        if (clearBpmBtn) clearBpmBtn.classList.add("hidden");
+      }
+    }
+
+    if (keyInput) {
+      keyInput.classList.toggle("hidden", hasKeyLock);
+    }
+    if (keyItem && keyText) {
+      if (hasKeyLock) {
+        keyText.textContent = manualKey;
+        keyItem.classList.remove("hidden");
+        if (clearKeyBtn) clearKeyBtn.classList.remove("hidden");
+      } else {
+        keyText.textContent = "";
+        keyItem.classList.add("hidden");
+        if (clearKeyBtn) clearKeyBtn.classList.add("hidden");
+      }
+    }
+  }
+
+  function createPlaySvg(isPlaying) {
+    if (isPlaying) {
+      return '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+    }
+    return '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
+  }
+
+  function pauseAllReferenceAudio(exceptRefId = null) {
+    for (const [rid, a] of Object.entries(state.refAudioMap || {})) {
+      if (rid !== exceptRefId && a && !a.paused) {
+        a.pause();
+      }
+    }
+  }
+
+  function syncRefPlayButtons() {
+    document.querySelectorAll(".ref-play-btn[data-ref-id]").forEach((btn) => {
+      const rid = btn.getAttribute("data-ref-id");
+      const rAudio = state.refAudioMap[rid];
+      const playing = Boolean(rAudio && !rAudio.paused && state.playingRefId === rid);
+      btn.classList.toggle("playing", playing);
+      btn.innerHTML = createPlaySvg(playing);
+      const disp = btn.getAttribute("data-ref-name") || "reference";
+      btn.setAttribute("aria-label", playing ? `Pause ${disp}` : `Play ${disp}`);
+    });
+  }
+
+  function renderAudioReferences() {
+    const p = state.project;
+    const list = el("refList");
+    const status = el("refStatus");
+    const uploadLabel = el("refUploadLabel");
+    if (!p || !list) return;
+
+    const refs = p.audioReferences || [];
+    const badge = el("refCountBadge");
+    if (badge) {
+      if (refs.length > 0) {
+        badge.textContent = `${refs.length}/3`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "";
+        badge.classList.add("hidden");
+      }
+    }
+    uploadLabel.classList.toggle("hidden", refs.length >= 3);
+    if (status) {
+      if (refs.length === 0) {
+        status.textContent = "No audio references uploaded.";
+        status.classList.remove("hidden");
+      } else {
+        status.textContent = "";
+        status.classList.add("hidden");
+      }
+    }
+
+    // Stop and clean up any removed reference audio elements
+    const activeIds = new Set(refs.map((r) => r.id));
+    for (const [rid, a] of Object.entries(state.refAudioMap)) {
+      if (!activeIds.has(rid)) {
+        a.pause();
+        a.removeAttribute("src");
+        delete state.refAudioMap[rid];
+      }
+    }
+    if (state.playingRefId && !activeIds.has(state.playingRefId)) {
+      state.playingRefId = null;
+    }
+
+    const volVal = Number(el("volumeBar").value);
+    const currentVol = Number.isFinite(volVal) ? volVal : 1;
+
+    list.innerHTML = "";
+    for (const ref of refs) {
+      const item = document.createElement("div");
+      item.className = "ref-item";
+
+      const top = document.createElement("div");
+      top.className = "ref-row-top";
+
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "ref-play-btn";
+      playBtn.setAttribute("data-ref-id", ref.id);
+      playBtn.setAttribute("data-ref-name", ref.displayName || "Reference audio");
+      playBtn.setAttribute("aria-label", `Play ${ref.displayName || "Reference audio"}`);
+      playBtn.innerHTML = createPlaySvg(false);
+      playBtn.disabled = ref.status !== "ready";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "ref-name";
+      nameSpan.textContent = ref.displayName || "Reference audio";
+      nameSpan.title = ref.displayName || "";
+
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "ref-row-actions";
+
+      const hasLockedText = Boolean(String(ref.lyricsText || "").trim());
+      const lyricsBtn = document.createElement("button");
+      lyricsBtn.type = "button";
+      lyricsBtn.className = hasLockedText ? "ref-lyrics-btn has-lyrics" : "ref-lyrics-btn";
+      lyricsBtn.classList.add("ref-lyrics-btn");
+      if (hasLockedText) lyricsBtn.classList.add("has-lyrics");
+      lyricsBtn.setAttribute("data-ref-lyrics-id", ref.id);
+      lyricsBtn.setAttribute(
+        "aria-label",
+        hasLockedText
+          ? `Edit locked text & lyrics for ${ref.displayName || "Audio Reference"}`
+          : `Add text & lyrics for ${ref.displayName || "Audio Reference"}`
+      );
+      lyricsBtn.title = hasLockedText
+        ? "View / edit locked text & lyrics for this Audio Reference"
+        : "Add text & lyrics for this Audio Reference";
+      lyricsBtn.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>';
+      lyricsBtn.addEventListener("click", () => openAudioRefLyricsModal(ref));
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "tempo-unlock-btn";
+      removeBtn.classList.add("tempo-unlock-btn");
+      removeBtn.textContent = "×";
+      removeBtn.title = "Remove Audio Reference";
+      removeBtn.setAttribute("aria-label", `Remove ${ref.displayName || "Audio Reference"}`);
+      removeBtn.addEventListener("click", () => removeAudioReference(ref.id));
+
+      actionsWrap.append(lyricsBtn, removeBtn);
+      top.append(playBtn, nameSpan, actionsWrap);
+
+      // Per-reference mini audio time play bar directly under the title
+      const miniBar = document.createElement("div");
+      miniBar.className = "ref-mini-player";
+
+      const timeCur = document.createElement("span");
+      timeCur.className = "ref-time";
+      timeCur.textContent = "00:00";
+
+      const seekSlider = document.createElement("input");
+      seekSlider.type = "range";
+      seekSlider.className = "ref-seek-slider";
+      seekSlider.min = "0";
+      seekSlider.max = "100";
+      seekSlider.step = "0.1";
+      seekSlider.value = "0";
+      seekSlider.disabled = ref.status !== "ready";
+      seekSlider.setAttribute("aria-label", `Seek ${ref.displayName || "reference audio"}`);
+
+      const timeDur = document.createElement("span");
+      timeDur.className = "ref-time";
+      timeDur.textContent =
+        ref.analysis && Number.isFinite(ref.analysis.durationSeconds)
+          ? fmtTime(ref.analysis.durationSeconds)
+          : "00:00";
+
+      miniBar.append(timeCur, seekSlider, timeDur);
+
+      const rAudio = new Audio();
+      rAudio.preload = "metadata";
+      rAudio.volume = currentVol;
+      rAudio.playbackRate = 1.0;
+      rAudio.defaultPlaybackRate = 1.0;
+      rAudio.loop = false;
+      if (ref.status === "ready") {
+        rAudio.src = `/api/projects/${p.id}/references/${ref.id}?t=${encodeURIComponent(ref.sha256 || "1")}`;
+      }
+      state.refAudioMap[ref.id] = rAudio;
+
+      rAudio.addEventListener("loadedmetadata", () => {
+        if (Number.isFinite(rAudio.duration) && rAudio.duration > 0) {
+          seekSlider.max = String(rAudio.duration);
+          timeDur.textContent = fmtTime(rAudio.duration);
+        }
+      });
+      rAudio.addEventListener("timeupdate", () => {
+        seekSlider.value = String(rAudio.currentTime || 0);
+        timeCur.textContent = fmtTime(rAudio.currentTime);
+      });
+      rAudio.addEventListener("play", () => {
+        state.playingRefId = ref.id;
+        syncRefPlayButtons();
+      });
+      rAudio.addEventListener("pause", () => {
+        syncRefPlayButtons();
+      });
+      rAudio.addEventListener("ended", () => {
+        if (state.playingRefId === ref.id) state.playingRefId = null;
+        rAudio.currentTime = 0;
+        seekSlider.value = "0";
+        timeCur.textContent = "00:00";
+        syncRefPlayButtons();
+      });
+
+      seekSlider.addEventListener("input", () => {
+        if (Number.isFinite(rAudio.duration) && rAudio.duration > 0) {
+          rAudio.currentTime = Number(seekSlider.value);
+          timeCur.textContent = fmtTime(rAudio.currentTime);
+        }
+      });
+
+      playBtn.addEventListener("click", () => toggleReferencePlay(ref));
+
+      const vibeText =
+        ref.status === "ready"
+          ? (ref.analysis && ref.analysis.vibeSummary) || "Analyzed reference"
+          : `Status: ${ref.status || "unavailable"}`;
+      const vibeBtn = document.createElement("button");
+      vibeBtn.type = "button";
+      vibeBtn.className = "ref-vibe-btn";
+      if (ref.userLockedVibe) vibeBtn.classList.add("is-locked-vibe");
+      vibeBtn.setAttribute("data-ref-vibe-id", ref.id);
+      vibeBtn.textContent = vibeText;
+      vibeBtn.title = `${vibeText} — Click to edit vibe, BPM, or Key`;
+
+      const vibeInput = document.createElement("textarea");
+      vibeInput.rows = 1;
+      vibeInput.className = "ref-vibe-input hidden";
+      vibeInput.setAttribute("data-ref-vibe-input-id", ref.id);
+      vibeInput.setAttribute("aria-label", `Edit description for ${ref.displayName || "Audio Reference"}`);
+      vibeInput.placeholder = "Describe reference vibe, BPM, and Key...";
+      vibeInput.value = vibeText;
+
+      let committingRefVibe = false;
+      const commitRefVibe = async () => {
+        if (committingRefVibe || state.editingRefVibeId !== ref.id) return;
+        committingRefVibe = true;
+        const nextVal = String(vibeInput.value || "").trim().slice(0, 300);
+        state.editingRefVibeId = null;
+        if (!nextVal) {
+          vibeInput.classList.add("hidden");
+          if (vibeInput.style) vibeInput.style.height = "";
+          vibeBtn.classList.remove("hidden");
+          committingRefVibe = false;
+          return;
+        }
+        const liveRef = (state.project?.audioReferences || []).find((r) => r.id === ref.id) || ref;
+        liveRef.userLockedVibe = true;
+        liveRef.analysis = { ...(liveRef.analysis || {}), vibeSummary: nextVal };
+        ref.userLockedVibe = true;
+        ref.analysis = liveRef.analysis;
+        vibeBtn.textContent = nextVal;
+        vibeBtn.classList.add("is-locked-vibe");
+        vibeInput.classList.add("hidden");
+        if (vibeInput.style) vibeInput.style.height = "";
+        vibeBtn.classList.remove("hidden");
+        try {
+          if (state.project?.id) {
+            const updatedProj = await apiJson(`/api/projects/${state.project.id}/references/${ref.id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ vibeSummary: nextVal, userLockedVibe: true }),
+            });
+            if (updatedProj && Array.isArray(updatedProj.audioReferences) && state.project) {
+              state.project.audioReferences = updatedProj.audioReferences;
+            }
+          }
+        } catch {}
+        committingRefVibe = false;
+      };
+
+      vibeBtn.addEventListener("click", () => {
+        const liveRef = (state.project?.audioReferences || []).find((r) => r.id === ref.id) || ref;
+        if (liveRef.status !== "ready") return;
+        state.editingRefVibeId = ref.id;
+        vibeInput.value = String((liveRef.analysis && liveRef.analysis.vibeSummary) || vibeBtn.textContent || "").trim();
+        vibeBtn.classList.add("hidden");
+        vibeInput.classList.remove("hidden");
+        autoResizeVibeTextarea(vibeInput);
+        if (typeof vibeInput.focus === "function") vibeInput.focus();
+        if (typeof vibeInput.select === "function") vibeInput.select();
+      });
+      vibeInput.addEventListener("input", () => {
+        autoResizeVibeTextarea(vibeInput);
+      });
+      vibeInput.addEventListener("keydown", async (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          await commitRefVibe();
+          if (typeof vibeInput.blur === "function") vibeInput.blur();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          state.editingRefVibeId = null;
+          vibeInput.classList.add("hidden");
+          if (vibeInput.style) vibeInput.style.height = "";
+          vibeBtn.classList.remove("hidden");
+        }
+      });
+      vibeInput.addEventListener("blur", () => {
+        commitRefVibe();
+      });
+
+      item.append(top, miniBar, vibeBtn, vibeInput);
+      list.appendChild(item);
+    }
+    syncRefPlayButtons();
+  }
+
+  function toggleReferencePlay(ref) {
+    if (!state.project || ref.status !== "ready") return;
+    const rAudio = state.refAudioMap[ref.id];
+    const mainAudio = el("audioPlayer");
+    if (!rAudio) return;
+
+    const volVal = Number(el("volumeBar").value);
+    const vol = Number.isFinite(volVal) ? volVal : 1;
+
+    if (!rAudio.paused) {
+      rAudio.pause();
+      syncRefPlayButtons();
+      return;
+    }
+
+    pauseAllReferenceAudio(ref.id);
+    if (mainAudio && !mainAudio.paused) {
+      mainAudio.pause();
+    }
+
+    rAudio.volume = vol;
+    rAudio.playbackRate = 1.0;
+    rAudio.defaultPlaybackRate = 1.0;
+    rAudio.loop = false;
+    state.playingRefId = ref.id;
+    rAudio.play().catch((err) => {
+      el("refStatus").textContent = `Playback error: ${err.message}`;
+      state.playingRefId = null;
+      syncRefPlayButtons();
+    });
+    syncRefPlayButtons();
+  }
+
+  async function removeAudioReference(refId) {
+    if (!state.project) return;
+    const rAudio = state.refAudioMap[refId];
+    if (rAudio) {
+      rAudio.pause();
+      rAudio.removeAttribute("src");
+      delete state.refAudioMap[refId];
+    }
+    if (state.playingRefId === refId) {
+      state.playingRefId = null;
+    }
+    try {
+      const updated = await apiJson(`/api/projects/${state.project.id}/references/${refId}`, {
+        method: "DELETE",
+      });
+      state.project = updated;
+      renderAudioReferences();
+    } catch (err) {
+      el("refStatus").textContent = `Remove error: ${err.message}`;
+    }
+  }
+
+  function clampArtworkCrop(zoom, panX, panY = 0) {
+    const z = Math.max(1, Math.min(4, Number(zoom) || 1));
+    if (z <= 1.001) return { zoom: 1, panX: 0, panY: 0 };
+    const maxPan = Math.max(0, (z - 1) / 2);
+    return {
+      zoom: Number(z.toFixed(4)),
+      panX: Math.max(-maxPan, Math.min(maxPan, Number(panX) || 0)),
+      panY: Math.max(-maxPan, Math.min(maxPan, Number(panY) || 0)),
+    };
+  }
+
+  function describeArtworkCrop(crop) {
+    const c = clampArtworkCrop(crop?.zoom, crop?.panX, crop?.panY);
+    if (c.zoom <= 1.001) return "Full uncropped image (1.0x)";
+    const maxPan = Math.max(0.001, (c.zoom - 1) / 2);
+    const horiz = c.panX > maxPan * 0.25 ? "left edge" : c.panX < -maxPan * 0.25 ? "right edge" : "horizontal center";
+    const vert = c.panY > maxPan * 0.25 ? "top area" : c.panY < -maxPan * 0.25 ? "bottom area" : "vertical center";
+    const region = vert !== "vertical center" || horiz !== "horizontal center" ? `${vert}, ${horiz}` : "center";
+    return `Zoomed ${c.zoom.toFixed(2)}x focused on ${region} (panX=${c.panX >= 0 ? "+" : ""}${c.panX.toFixed(3)}, panY=${c.panY >= 0 ? "+" : ""}${c.panY.toFixed(3)})`;
+  }
+
+  function artworkCropStorageKey(p = state.project) {
+    const img = p?.imageReference;
+    if (!p?.id || !img || img.status !== "ready") return null;
+    return `songwriter_artcrop_${p.id}_${img.sha256 || img.id || "1"}`;
+  }
+
+  function artworkMetaOrderStorageKey(p = state.project) {
+    if (!p?.id) return null;
+    return `songwriter_artmeta_order_${p.id}`;
+  }
+
+  function artworkMetaLayoutStorageKey(p = state.project) {
+    if (!p?.id) return null;
+    return `songwriter_art_layout_${p.id}`;
+  }
+
+  function normalizeMetaOrder(orderRaw) {
+    if (Array.isArray(orderRaw) && orderRaw.length === 2) {
+      const clean = orderRaw.map((x) => String(x || "").trim().toLowerCase());
+      if (clean.includes("filename") && clean.includes("description")) return clean;
+    }
+    return ["filename", "description"];
+  }
+
+  function normalizeArtworkModalLayout(layoutRaw, legacyOrder = null) {
+    const valid = ["title", "filename", "description"];
+    const seen = new Set();
+    const pick = (arr) => {
+      const out = [];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const k = String(item || "").trim().toLowerCase();
+          if (valid.includes(k) && !seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+          }
+        }
+      }
+      return out;
+    };
+    if (layoutRaw && typeof layoutRaw === "object" && (Array.isArray(layoutRaw.above) || Array.isArray(layoutRaw.below))) {
+      const above = pick(layoutRaw.above);
+      const below = pick(layoutRaw.below);
+      for (const k of valid) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          below.push(k);
+        }
+      }
+      return { above, below };
+    }
+    const leg = normalizeMetaOrder(legacyOrder);
+    return { above: [], below: ["title", ...leg] };
+  }
+
+  function metaOrderFromLayout(layout) {
+    const combined = [...(layout?.above || []), ...(layout?.below || [])].filter(
+      (k) => k === "filename" || k === "description"
+    );
+    return combined.length === 2 ? combined : ["filename", "description"];
+  }
+
+  function restoreArtworkModalLayoutForProject(p = state.project) {
+    let layout = null;
+    if (p?.imageReference?.metaLayout && typeof p.imageReference.metaLayout === "object") {
+      layout = normalizeArtworkModalLayout(p.imageReference.metaLayout, p.imageReference.metaOrder);
+    } else if (Array.isArray(p?.imageReference?.metaOrder)) {
+      layout = normalizeArtworkModalLayout(null, p.imageReference.metaOrder);
+    } else {
+      const layoutKey = artworkMetaLayoutStorageKey(p);
+      const legacyKey = artworkMetaOrderStorageKey(p);
+      if (typeof localStorage !== "undefined") {
+        try {
+          if (layoutKey) {
+            const rawLayout = localStorage.getItem(layoutKey);
+            if (rawLayout) layout = normalizeArtworkModalLayout(JSON.parse(rawLayout));
+          }
+          if (!layout && legacyKey) {
+            const rawLegacy = localStorage.getItem(legacyKey);
+            if (rawLegacy) layout = normalizeArtworkModalLayout(null, JSON.parse(rawLegacy));
+          }
+        } catch {}
+      }
+    }
+    if (!layout) {
+      layout = { above: [], below: ["title", "filename", "description"] };
+    }
+    state.artworkModalLayout = layout;
+    state.artworkMetaOrder = metaOrderFromLayout(layout);
+    return layout;
+  }
+
+  function restoreArtworkMetaOrderForProject(p = state.project) {
+    const layout = restoreArtworkModalLayoutForProject(p);
+    return metaOrderFromLayout(layout);
+  }
+
+  function restoreArtworkCropForProject(p = state.project) {
+    const backendCrop = p?.imageReference?.crop;
+    if (backendCrop && Number(backendCrop.zoom || 1) > 1.001) {
+      state.artworkCrop = clampArtworkCrop(backendCrop.zoom, backendCrop.panX, backendCrop.panY || 0);
+      return;
+    }
+    const key = artworkCropStorageKey(p);
+    if (!key || typeof localStorage === "undefined") {
+      state.artworkCrop = { zoom: 1, panX: 0, panY: 0 };
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        state.artworkCrop = clampArtworkCrop(parsed.zoom, parsed.panX, parsed.panY || 0);
+        return;
+      }
+    } catch {}
+    state.artworkCrop = { zoom: 1, panX: 0, panY: 0 };
+  }
+
+  function persistArtworkCrop(crop) {
+    const key = artworkCropStorageKey();
+    if (key && typeof localStorage !== "undefined") {
+      try {
+        if (crop.zoom <= 1) localStorage.removeItem(key);
+        else localStorage.setItem(key, JSON.stringify(crop));
+      } catch {}
+    }
+    if (state.project?.id && state.project?.imageReference?.status === "ready") {
+      if (state.artworkCropSyncTimer) clearTimeout(state.artworkCropSyncTimer);
+      state.artworkCropSyncTimer = setTimeout(() => {
+        if (!state.project?.id || !state.project?.imageReference) return;
+        apiJson(`/api/projects/${state.project.id}/image`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            crop: { ...crop, summary: describeArtworkCrop(crop) },
+          }),
+        }).catch(() => {});
+      }, 280);
+    }
+  }
+
+  function applyArtworkCropTransform() {
+    const crop = state.artworkCrop || { zoom: 1, panX: 0, panY: 0 };
+    const panYVal = Number(crop.panY) || 0;
+    const panYStr = Math.abs(panYVal) < 0.00005 ? "0%" : `${(panYVal * 100).toFixed(4)}%`;
+    const tf =
+      crop.zoom > 1
+        ? `translate(${((Number(crop.panX) || 0) * 100).toFixed(4)}%, ${panYStr}) scale(${crop.zoom})`
+        : "";
+    const thumbImg = el("artworkThumbImg");
+    const fullImg = el("artworkFullImg");
+    const thumbBtn = el("artworkThumbBtn");
+    const fullStage = el("artworkFullStage");
+    if (thumbImg && thumbImg.style) thumbImg.style.transform = tf;
+    if (fullImg && fullImg.style) fullImg.style.transform = tf;
+    if (thumbBtn && thumbBtn.classList) {
+      thumbBtn.classList.toggle("is-zoomed", crop.zoom > 1);
+    }
+    if (fullStage && fullStage.classList) {
+      fullStage.classList.toggle("is-zoomed", crop.zoom > 1);
+    }
+  }
+
+  function setArtworkCrop(zoom, panX, panY = 0, persist = true) {
+    const next = clampArtworkCrop(zoom, panX, panY);
+    state.artworkCrop = next;
+    if (state.project?.imageReference) {
+      state.project.imageReference.crop = { ...next, summary: describeArtworkCrop(next) };
+    }
+    if (persist) {
+      persistArtworkCrop(next);
+    } else if (state.artworkCropSyncTimer) {
+      clearTimeout(state.artworkCropSyncTimer);
+      state.artworkCropSyncTimer = null;
+    }
+    applyArtworkCropTransform();
+    return next;
+  }
+
+  function handleArtworkWheel(deltaY) {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    const cur = state.artworkCrop || { zoom: 1, panX: 0, panY: 0 };
+    const step = Math.min(0.35, Math.max(0.08, Math.abs(deltaY) * 0.0015));
+    const candidateZoom = deltaY < 0 ? cur.zoom * (1 + step) : cur.zoom / (1 + step);
+    const nextZoom = deltaY > 0 && candidateZoom <= 1.03 ? 1 : candidateZoom;
+    setArtworkCrop(nextZoom, cur.panX, cur.panY || 0, true);
+  }
+
+  function getImageDimensionsText(img) {
+    if (!img) return "";
+    const a = img.analysis || {};
+    if (a.dimensionsText) return String(a.dimensionsText).trim();
+    if (a.width && a.height) return `(${a.width}x${a.height})`;
+    const match = String(a.vibeSummary || "").match(/\(\d+x\d+\)/);
+    return match ? match[0] : "";
+  }
+
+  function getImageEditableDescription(img) {
+    if (!img) return "";
+    const a = img.analysis || {};
+    if (typeof a.description === "string" && a.description.trim()) return a.description.trim();
+    const raw = String(a.vibeSummary || "").replace(/\s*\(\d+x\d+\)\s*$/, "").trim();
+    return raw;
+  }
+
+  function resizeArtworkModalDescInput() {
+    const descInputEl = el("artworkModalDescInput");
+    if (!descInputEl || !descInputEl.style) return;
+    descInputEl.style.height = "auto";
+    const sh = Number(descInputEl.scrollHeight || 0);
+    descInputEl.style.height = `${Math.max(28, sh)}px`;
+  }
+
+  function renderArtworkModalMeta() {
+    const p = state.project;
+    const img = p?.imageReference;
+    if (!img) return;
+
+    const songTitle = String((p.brief && p.brief.title) || "").trim();
+    const modalTitleEl = el("artworkModalTitle");
+    const modalTitleInput = el("artworkModalTitleInput");
+    const titleRowEl = el("artworkModalTitleRow");
+    const editingTitle = state.artworkModalEditingField === "title";
+
+    if (titleRowEl) {
+      titleRowEl.classList.toggle("hidden", !songTitle && !editingTitle);
+    }
+    if (modalTitleEl) {
+      if (editingTitle) {
+        modalTitleEl.classList.add("hidden");
+      } else if (songTitle) {
+        modalTitleEl.textContent = songTitle;
+        modalTitleEl.classList.remove("hidden");
+      } else {
+        modalTitleEl.textContent = "";
+        modalTitleEl.classList.add("hidden");
+      }
+    }
+    if (modalTitleInput) {
+      modalTitleInput.classList.toggle("hidden", !editingTitle);
+      if (editingTitle && modalTitleInput.value !== songTitle) {
+        modalTitleInput.value = songTitle;
+      }
+    }
+
+    const modalFileEl = el("artworkModalFilename");
+    if (modalFileEl) {
+      modalFileEl.textContent = img.displayName || "";
+      modalFileEl.classList.toggle("hidden", !img.displayName);
+    }
+
+    const descText = getImageEditableDescription(img);
+    const dimsText = getImageDimensionsText(img);
+    const editingDesc = state.artworkModalEditingField === "description";
+    const descBtnEl = el("artworkModalDescText");
+    const descInputEl = el("artworkModalDescInput");
+    const dimsEl = el("artworkModalDims");
+
+    if (descBtnEl) {
+      descBtnEl.textContent = descText || "Click to describe artwork";
+      descBtnEl.classList.toggle("hidden", editingDesc);
+    }
+    if (descInputEl) {
+      descInputEl.classList.toggle("hidden", !editingDesc);
+      if (editingDesc) {
+        if (descInputEl.value !== descText) descInputEl.value = descText;
+        resizeArtworkModalDescInput();
+      }
+    }
+    if (dimsEl) {
+      dimsEl.textContent = dimsText ? ` ${dimsText}` : "";
+      dimsEl.classList.toggle("hidden", !dimsText);
+    }
+
+    const topMetaEl = el("artworkModalTopMeta");
+    const metaListEl = el("artworkModalMetaList");
+    const fileRowEl = el("artworkModalFilenameRow");
+    const descRowEl = el("artworkModalDescRow");
+    if (metaListEl && titleRowEl && fileRowEl && descRowEl) {
+      const layout = restoreArtworkModalLayoutForProject(p);
+      const rowMap = {
+        title: titleRowEl,
+        filename: fileRowEl,
+        description: descRowEl,
+      };
+      if (topMetaEl) topMetaEl.innerHTML = "";
+      metaListEl.innerHTML = "";
+      for (const key of layout.above) {
+        if (rowMap[key] && topMetaEl) topMetaEl.appendChild(rowMap[key]);
+      }
+      for (const key of layout.below) {
+        if (rowMap[key]) metaListEl.appendChild(rowMap[key]);
+      }
+      if (topMetaEl) {
+        const hasVisibleAbove = layout.above.some(
+          (k) => k !== "title" || editingTitle || Boolean(songTitle)
+        );
+        topMetaEl.classList.toggle("hidden", !hasVisibleAbove);
+      }
+    }
+  }
+
+  function renderImageReference() {
+    const p = state.project;
+    if (!p) return;
+    const img = p.imageReference;
+    const uploadLabel = el("imgUploadLabel");
+    const stage = el("artworkThumbStage");
+    const btn = el("artworkThumbBtn");
+    const thumb = el("artworkThumbImg");
+    const status = el("imgStatus");
+    const vibeEl = el("imgVibeText");
+    const removeBtn = el("btnRemoveImg");
+    const isReady = Boolean(img && img.status === "ready");
+
+    if (uploadLabel) {
+      uploadLabel.classList.toggle("hidden", isReady);
+    }
+    if (stage) {
+      stage.classList.toggle("hidden", !isReady);
+    }
+
+    if (isReady) {
+      restoreArtworkCropForProject(p);
+      restoreArtworkMetaOrderForProject(p);
+      const src = `/api/projects/${p.id}/image?t=${encodeURIComponent(img.sha256 || img.id || "1")}`;
+      if (!thumb.src.endsWith(src)) {
+        thumb.src = src;
+      }
+      btn.classList.remove("hidden");
+      removeBtn.classList.remove("hidden");
+      if (status) {
+        status.textContent = "";
+        status.classList.add("hidden");
+      }
+      const vibeSummary = (img.analysis && img.analysis.vibeSummary) || "Analyzed artwork vibe active.";
+      if (vibeEl) {
+        vibeEl.textContent = vibeSummary;
+        vibeEl.classList.add("hidden");
+      }
+      applyArtworkCropTransform();
+      if (el("artworkModal") && !el("artworkModal").classList.contains("hidden")) {
+        renderArtworkModalMeta();
+      }
+    } else {
+      state.artworkCrop = { zoom: 1, panX: 0, panY: 0 };
+      state.artworkModalEditingField = null;
+      thumb.removeAttribute("src");
+      btn.classList.add("hidden");
+      removeBtn.classList.toggle("hidden", !img);
+      if (vibeEl) vibeEl.classList.add("hidden");
+      if (status) {
+        status.classList.remove("hidden");
+        status.textContent = img ? `Artwork status: ${img.status}` : "No image uploaded.";
+      }
+      applyArtworkCropTransform();
+      closeArtworkModal();
+    }
+  }
+
+  function openArtworkModal() {
+    const p = state.project;
+    const img = p?.imageReference;
+    if (!img || img.status !== "ready") return;
+    state.artworkModalEditingField = null;
+    const src = `/api/projects/${p.id}/image?t=${encodeURIComponent(img.sha256 || img.id || "1")}`;
+    el("artworkFullImg").src = src;
+    renderArtworkModalMeta();
+    applyArtworkCropTransform();
+    el("artworkModal").classList.remove("hidden");
+  }
+
+  function closeArtworkModal() {
+    state.artworkModalEditingField = null;
+    if (state.artworkHoverTarget === "full") state.artworkHoverTarget = null;
+    const modal = el("artworkModal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  async function analyzeImageReferenceFile(file) {
+    if (typeof Image === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+      return null;
+    }
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        try {
+          const width = image.naturalWidth || image.width || 0;
+          const height = image.naturalHeight || image.height || 0;
+          const size = 64;
+          const canvas = document.createElement("canvas");
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            URL.revokeObjectURL(url);
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(image, 0, 0, size, size);
+          const pixels = ctx.getImageData(0, 0, size, size).data;
+          const total = size * size;
+          let sumR = 0, sumG = 0, sumB = 0, sumLuma = 0, sumSat = 0;
+          const lumas = [];
+          const grid = Array.from({ length: 9 }, () => ({ n: 0, r: 0, g: 0, b: 0, l: 0, s: 0 }));
+          for (let y = 0; y < size; y++) {
+            const gy = Math.min(2, Math.floor((y * 3) / size));
+            for (let x = 0; x < size; x++) {
+              const gx = Math.min(2, Math.floor((x * 3) / size));
+              const idx = (y * size + x) * 4;
+              const r = pixels[idx], g = pixels[idx + 1], b = pixels[idx + 2];
+              sumR += r; sumG += g; sumB += b;
+              const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              sumLuma += luma;
+              lumas.push(luma);
+              const mx = Math.max(r, g, b);
+              const mn = Math.min(r, g, b);
+              const sat = mx === 0 ? 0 : (mx - mn) / mx;
+              sumSat += sat;
+              const cell = grid[gy * 3 + gx];
+              cell.n += 1; cell.r += r; cell.g += g; cell.b += b; cell.l += luma; cell.s += sat;
+            }
+          }
+          const avgR = sumR / total;
+          const avgG = sumG / total;
+          const avgB = sumB / total;
+          const avgLuma = sumLuma / total;
+          const avgSat = sumSat / total;
+          let varLuma = 0;
+          for (const l of lumas) varLuma += (l - avgLuma) * (l - avgLuma);
+          const stdLuma = Math.sqrt(varLuma / total);
+
+          const describeCell = (r, g, b, l, s) => {
+            const light = l < 58 ? "deep shadow" : l < 110 ? "dim moody light" : l > 185 ? "bright glow" : "balanced light";
+            let hue = "neutral tones";
+            if (s < 0.14) hue = "monochrome tones";
+            else if (r > b + 28 && r >= g) hue = g > 110 ? "warm amber & gold" : "crimson & warm red";
+            else if (b > r + 24 && b >= g) hue = "cool blue & cyan";
+            else if (r > g + 20 && b > g + 20) hue = "violet & magenta";
+            else if (g >= r && g >= b) hue = "emerald & forest green";
+            return `${light}, ${hue}`;
+          };
+
+          const regionKeys = [
+            "top-left", "top-center", "top-right",
+            "middle-left", "center", "middle-right",
+            "bottom-left", "bottom-center", "bottom-right",
+          ];
+          const regionNotes = {};
+          regionKeys.forEach((k, i) => {
+            const c = grid[i];
+            if (c.n > 0) regionNotes[k] = describeCell(c.r / c.n, c.g / c.n, c.b / c.n, c.l / c.n, c.s / c.n);
+          });
+
+          let brightnessLabel = "twilight / balanced lighting";
+          if (avgLuma < 58) brightnessLabel = "dark / nocturnal shadow";
+          else if (avgLuma < 105) brightnessLabel = "moody / dim atmosphere";
+          else if (avgLuma > 185) brightnessLabel = "bright / sunlit clarity";
+
+          let paletteLabel = "neutral balanced tones";
+          if (avgSat < 0.14) paletteLabel = "monochrome / muted grayscale";
+          else if (avgR > avgB + 28 && avgR >= avgG) paletteLabel = avgG > 110 ? "warm amber & golden glow" : "fiery crimson & warm red";
+          else if (avgB > avgR + 24 && avgB >= avgG) paletteLabel = "cool midnight blue & cyan";
+          else if (avgR > avgG + 20 && avgB > avgG + 20) paletteLabel = "neon violet & magenta dusk";
+          else if (avgG >= avgR && avgG >= avgB) paletteLabel = "earthy forest & emerald";
+
+          let contrastLabel = "soft hazy texture";
+          if (stdLuma > 68) contrastLabel = "high-contrast dramatic";
+          else if (avgSat > 0.45) contrastLabel = "vivid saturated mood";
+
+          const dimensionsText = width && height ? `(${width}x${height})` : "";
+          const description = `${brightnessLabel} · ${paletteLabel} · ${contrastLabel}`;
+          const vibeSummary = `${description}${dimensionsText ? ` ${dimensionsText}` : ""}`;
+          URL.revokeObjectURL(url);
+          resolve({
+            width,
+            height,
+            dimensionsText,
+            description,
+            regionNotes,
+            brightnessLabel,
+            paletteLabel,
+            contrastLabel,
+            vibeSummary,
+          });
+        } catch {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        }
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      image.src = url;
+    });
+  }
+
+  function radix2FftMag(re, im) {
+    const n = re.length;
+    let j = 0;
+    for (let i = 0; i < n; i++) {
+      if (i < j) {
+        [re[i], re[j]] = [re[j], re[i]];
+        [im[i], im[j]] = [im[j], im[i]];
+      }
+      let m = n >> 1;
+      while (m >= 1 && j >= m) {
+        j -= m;
+        m >>= 1;
+      }
+      j += m;
+    }
+    for (let size = 2; size <= n; size <<= 1) {
+      const half = size >> 1;
+      const step = (-2 * Math.PI) / size;
+      for (let i = 0; i < n; i += size) {
+        for (let k = 0; k < half; k++) {
+          const angle = k * step;
+          const wr = Math.cos(angle);
+          const wi = Math.sin(angle);
+          const idx = i + k + half;
+          const tr = wr * re[idx] - wi * im[idx];
+          const ti = wr * im[idx] + wi * re[idx];
+          re[idx] = re[i + k] - tr;
+          im[idx] = im[i + k] - ti;
+          re[i + k] += tr;
+          im[i + k] += ti;
+        }
+      }
+    }
+    const mag = new Float32Array(n >> 1);
+    for (let i = 0; i < mag.length; i++) {
+      mag[i] = Math.hypot(re[i], im[i]);
+    }
+    return mag;
+  }
+
+  const KEY_NAMES_MAJ = ["C maj", "C# maj", "D maj", "Eb maj", "E maj", "F maj", "F# maj", "G maj", "Ab maj", "A maj", "Bb maj", "B maj"];
+  const KEY_NAMES_MIN = ["Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"];
+  const KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+  const KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+  function pearsonCorr(a, b) {
+    let ma = 0, mb = 0;
+    for (let i = 0; i < 12; i++) { ma += a[i]; mb += b[i]; }
+    ma /= 12; mb /= 12;
+    let num = 0, da = 0, db = 0;
+    for (let i = 0; i < 12; i++) {
+      const xa = a[i] - ma;
+      const xb = b[i] - mb;
+      num += xa * xb;
+      da += xa * xa;
+      db += xb * xb;
+    }
+    const den = Math.sqrt(da * db);
+    return den > 1e-12 ? num / den : 0;
+  }
+
+  function detectKeyJs(mono, sr) {
+    if (mono.length < 2048 || sr <= 0) return "";
+    const ds = Math.max(1, Math.round(sr / 22050));
+    const workLen = Math.floor(mono.length / ds);
+    const workSr = sr / ds;
+    let fftSize = 4096;
+    if (workLen < fftSize) fftSize = workLen >= 2048 ? 2048 : 1024;
+    if (workLen < fftSize) return "";
+
+    const binHz = workSr / fftSize;
+    const minBin = Math.max(1, Math.floor(55 / binHz));
+    const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(2200 / binHz));
+    if (maxBin <= minBin) return "";
+
+    const re = new Float32Array(fftSize);
+    const im = new Float32Array(fftSize);
+    const hann = new Float32Array(fftSize);
+    for (let k = 0; k < fftSize; k++) {
+      hann[k] = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
+    }
+
+    const binPc = [];
+    const binW = [];
+    const binIdx = [];
+    for (let b = minBin; b <= maxBin; b++) {
+      const hz = b * binHz;
+      const midi = 69 + 12 * Math.log2(hz / 440);
+      const rounded = Math.round(midi);
+      const pc = ((rounded % 12) + 12) % 12;
+      const w = Math.max(0, 1 - Math.abs(midi - rounded) * 1.4);
+      if (w > 0) {
+        binIdx.push(b);
+        binPc.push(pc);
+        binW.push(w);
+      }
+    }
+
+    const maxFrames = 32;
+    const step = Math.max(fftSize >> 1, Math.floor((workLen - fftSize) / maxFrames));
+    const chroma = new Float64Array(12);
+    let used = 0;
+    for (let pos = 0; pos + fftSize <= workLen && used < maxFrames; pos += step) {
+      let frameE = 0;
+      for (let k = 0; k < fftSize; k++) {
+        const s = mono[(pos + k) * ds];
+        frameE += s * s;
+        re[k] = s * hann[k];
+        im[k] = 0;
+      }
+      if (frameE / fftSize < 1e-7) continue;
+      const mag = radix2FftMag(re, im);
+      for (let i = 0; i < binIdx.length; i++) {
+        chroma[binPc[i]] += mag[binIdx[i]] * binW[i];
+      }
+      used++;
+    }
+
+    let tot = 0;
+    for (let i = 0; i < 12; i++) tot += chroma[i];
+    if (tot <= 1e-9) return "";
+    const chromaNorm = Array.from(chroma, (c) => c / tot);
+
+    let bestScore = -2;
+    let bestKey = "";
+    for (let tonic = 0; tonic < 12; tonic++) {
+      const rot = [];
+      for (let i = 0; i < 12; i++) rot.push(chromaNorm[(tonic + i) % 12]);
+      const sMaj = pearsonCorr(rot, KS_MAJOR);
+      if (sMaj > bestScore) { bestScore = sMaj; bestKey = KEY_NAMES_MAJ[tonic]; }
+      const sMin = pearsonCorr(rot, KS_MINOR);
+      if (sMin > bestScore) { bestScore = sMin; bestKey = KEY_NAMES_MIN[tonic]; }
+    }
+    return bestScore >= 0.25 ? bestKey : "";
+  }
+
+  function detectBpmJs(mono, sr) {
+    if (mono.length < sr || sr <= 0) return null;
+    const hop = Math.max(128, Math.round(sr * 0.01));
+    const envRate = sr / hop;
+    const alpha = Math.min(0.9, (2 * Math.PI * 240) / (sr + 2 * Math.PI * 240));
+    const betaEnv = Math.min(0.9, (2 * Math.PI * 22) / (sr + 2 * Math.PI * 22));
+    const limit = Math.min(mono.length, Math.round(sr * 60));
+    const lowLog = [];
+    const fullLog = [];
+    let lp = 0;
+    let eLow = 0;
+    let eFull = 0;
+    for (let i = 0; i < limit; i++) {
+      const v = mono[i];
+      lp += alpha * (v - lp);
+      eLow += betaEnv * (lp * lp - eLow);
+      eFull += betaEnv * (v * v - eFull);
+      if ((i + 1) % hop === 0) {
+        lowLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eLow))));
+        fullLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eFull))));
+      }
+    }
+    const nFrames = fullLog.length;
+    if (nFrames < 120) return null;
+
+    const odf = new Float64Array(nFrames);
+    for (let t = 1; t < nFrames; t++) {
+      const dl = Math.max(0, lowLog[t] - lowLog[t - 1]);
+      const df = Math.max(0, fullLog[t] - fullLog[t - 1]);
+      odf[t] = 1.6 * dl + df;
+    }
+
+    const win = 10;
+    const centered = new Float64Array(nFrames);
+    for (let t = 0; t < nFrames; t++) {
+      const lo = Math.max(0, t - win);
+      const hi = Math.min(nFrames, t + win + 1);
+      let m = 0;
+      for (let k = lo; k < hi; k++) m += odf[k];
+      centered[t] = Math.max(0, odf[t] - m / (hi - lo));
+    }
+
+    const minLag = Math.max(4, Math.round((envRate * 60) / 210));
+    const maxLag = Math.min(nFrames >> 1, Math.round((envRate * 60) / 35));
+    if (maxLag <= minLag) return null;
+
+    const acf = new Float64Array(maxLag + 2);
+    let meanAcf = 0;
+    let lagCount = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let s = 0;
+      const limitI = nFrames - lag;
+      for (let i = 0; i < limitI; i++) s += centered[i] * centered[i + lag];
+      const val = s / Math.max(1, limitI);
+      acf[lag] = val;
+      meanAcf += val;
+      lagCount++;
+    }
+    meanAcf /= Math.max(1, lagCount);
+
+    const acfInterp = (lagF) => {
+      if (lagF < minLag || lagF >= maxLag) return 0;
+      const i0 = Math.floor(lagF);
+      const frac = lagF - i0;
+      return acf[i0] * (1 - frac) + acf[i0 + 1] * frac;
+    };
+
+    let bestBpm = 0;
+    let bestScore = 0;
+    for (let stepIdx = 60 * 2; stepIdx <= 175 * 2; stepIdx++) {
+      const bpm = stepIdx / 2;
+      const lag = (envRate * 60) / bpm;
+      const c1 = acfInterp(lag);
+      const c2 = acfInterp(lag * 2);
+      const c3 = acfInterp(lag * 3);
+      const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpm / 108) / 0.62, 2));
+      const score = (c1 + 0.5 * c2 + 0.25 * c3) * (0.85 + 0.15 * prior);
+      if (score > bestScore) {
+        bestScore = score;
+        bestBpm = bpm;
+      }
+    }
+
+    const directBest = acfInterp((envRate * 60) / Math.max(1, bestBpm));
+    if (bestBpm <= 0 || directBest < Math.max(1e-7, meanAcf * 1.35)) return null;
+
+    if (bestBpm < 82 && bestBpm * 2 <= 175) {
+      if (acfInterp((envRate * 60) / (bestBpm * 2)) > 0.72 * directBest) bestBpm *= 2;
+    } else if (bestBpm > 142) {
+      if (acfInterp((envRate * 60) / (bestBpm * 0.5)) > 1.12 * directBest) bestBpm *= 0.5;
+    }
+    return Math.round(bestBpm);
+  }
+
+  async function analyzeAudioReferenceFile(file) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    let ctx = null;
+    try {
+      const buf = await file.arrayBuffer();
+      ctx = new AudioCtx();
+      const decoded = await ctx.decodeAudioData(buf);
+      const sr = decoded.sampleRate || 44100;
+      const channels = decoded.numberOfChannels || 1;
+      const totalSamples = decoded.length;
+      const durationSeconds = Number((decoded.duration || 0).toFixed(2));
+      if (totalSamples < 1024) return null;
+
+      // Mix down evenly into Float32 mono buffer for acoustic feature extraction
+      const c0 = decoded.getChannelData(0);
+      const c1 = channels > 1 ? decoded.getChannelData(1) : null;
+      const mono = new Float32Array(totalSamples);
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < totalSamples; i++) {
+        const v = c1 ? (c0[i] + c1[i]) * 0.5 : c0[i];
+        mono[i] = v;
+        sumSq += v * v;
+        const av = Math.abs(v);
+        if (av > peak) peak = av;
+      }
+      const rms = Math.sqrt(sumSq / totalSamples);
+      const crest = peak / Math.max(rms, 1e-6);
+
+      // Multi-band FFT spectral balance across 24 evenly spaced frames
+      const fftSize = 1024;
+      const frames = 24;
+      const step = Math.max(fftSize, Math.floor((totalSamples - fftSize) / frames));
+      let lowE = 0;
+      let midE = 0;
+      let highE = 0;
+      const re = new Float32Array(fftSize);
+      const im = new Float32Array(fftSize);
+      const binHz = sr / fftSize;
+
+      for (let f = 0; f < frames && f * step + fftSize <= totalSamples; f++) {
+        const offset = f * step;
+        for (let k = 0; k < fftSize; k++) {
+          const hann = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
+          re[k] = mono[offset + k] * hann;
+          im[k] = 0;
+        }
+        const mag = radix2FftMag(re, im);
+        for (let b = 1; b < mag.length; b++) {
+          const hz = b * binHz;
+          const pwr = mag[b] * mag[b];
+          if (hz < 250) lowE += pwr;
+          else if (hz < 2500) midE += pwr;
+          else highE += pwr;
+        }
+      }
+
+      const totE = lowE + midE + highE || 1;
+      const lowRatio = lowE / totE;
+      const highRatio = highE / totE;
+
+      const bestBpm = detectBpmJs(mono, sr);
+      const bestKey = detectKeyJs(mono, sr);
+
+      let energyLabel = "balanced mid-energy";
+      if (rms < 0.045) energyLabel = "intimate / soft dynamics";
+      else if (rms >= 0.14) energyLabel = "punchy / high-energy";
+      if (crest > 6.8 && rms >= 0.03) energyLabel += " (dynamic build)";
+
+      let toneLabel = "midrange chord/vocal-forward";
+      if (lowRatio > 0.55 && highRatio < 0.08) toneLabel = "deep / bass-heavy warm";
+      else if (lowRatio > 0.45) toneLabel = "warm / low-mid rich";
+      else if (highRatio > 0.22) toneLabel = "bright / crisp top-end";
+
+      let paceLabel = "steady groove";
+      if (bestBpm !== null) {
+        if (bestBpm < 84) paceLabel = "slow / atmospheric";
+        else if (bestBpm <= 116) paceLabel = "mid-tempo groove";
+        else paceLabel = "driving / upbeat pulse";
+      }
+
+      const parts = [];
+      if (bestBpm !== null) parts.push(`${bestBpm} BPM`);
+      if (bestKey) parts.push(bestKey);
+      parts.push(paceLabel, toneLabel, energyLabel);
+      const vibeSummary = `${parts.join(" · ")} (${durationSeconds.toFixed(1)}s ${channels > 1 ? "stereo" : "mono"})`;
+
+      return {
+        durationSeconds,
+        channels,
+        sampleRate: sr,
+        energyLabel,
+        toneLabel,
+        paceLabel,
+        estimatedBpm: bestBpm,
+        estimatedKey: bestKey,
+        vibeSummary,
+      };
+    } catch {
+      return null;
+    } finally {
+      if (ctx && typeof ctx.close === "function") {
+        ctx.close().catch(() => {});
+      }
+    }
+  }
+
+  function updateLoopButton() {
+    const audio = el("audioPlayer");
+    if (audio) {
+      audio.loop = state.loopEnabled;
+    }
+    const btn = el("btnToggleLoop");
+    btn.setAttribute("aria-pressed", state.loopEnabled ? "true" : "false");
+    btn.classList.toggle("btn-player-gray", state.loopEnabled);
+    btn.classList.toggle("btn-secondary", !state.loopEnabled);
+    btn.textContent = state.loopEnabled ? "Loop On" : "Loop Off";
+  }
+
+  function selectionTouchesLocked(textSlice, explicitLocked = null) {
+    const activeSheet = getActiveSheet();
+    const locked = explicitLocked || (activeSheet ? activeSheet.lockedLines : state.project?.lockedLines) || [];
+    if (!locked.length) return null;
+    const selectedLines = textSlice.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const ln of selectedLines) {
+      if (locked.includes(ln)) return ln;
+    }
+    return null;
+  }
+
+  function clampMagicCirclePos(left, top) {
+    const vw = Number(window.innerWidth) || 1280;
+    const vh = Number(window.innerHeight) || 720;
+    return {
+      left: Math.round(Math.max(8, Math.min(Math.max(8, vw - 52), left))),
+      top: Math.round(Math.max(8, Math.min(Math.max(8, vh - 52), top))),
+    };
+  }
+
+  function applyMagicCirclePos(pos) {
+    const fab = el("floatingMagicDockBtn");
+    if (!fab || !pos) return;
+    const clamped = clampMagicCirclePos(pos.left, pos.top);
+    state.magicCirclePos = clamped;
+    fab.style.left = `${clamped.left}px`;
+    fab.style.top = `${clamped.top}px`;
+  }
+
+  function minimizeDockToMagicCircle() {
+    const dock = el("cowriterDock");
+    const fab = el("floatingMagicDockBtn");
+    if (!dock || !fab) return;
+    if (state.magicCirclePos) {
+      applyMagicCirclePos(state.magicCirclePos);
+    } else {
+      const rect = typeof dock.getBoundingClientRect === "function" ? dock.getBoundingClientRect() : null;
+      const vw = Number(window.innerWidth) || 1280;
+      const vh = Number(window.innerHeight) || 720;
+      const initLeft =
+        rect && rect.width > 0 ? rect.left + rect.width / 2 - 22 : vw / 2 - 22;
+      const initTop =
+        rect && rect.height > 0 ? rect.bottom - 52 : vh - 106;
+      applyMagicCirclePos({ left: initLeft, top: initTop });
+    }
+    closeDropdown();
+    dock.classList.add("hidden");
+    fab.classList.remove("hidden");
+    state.dockMinimized = true;
+  }
+
+  function restoreDockFromMagicCircle() {
+    const dock = el("cowriterDock");
+    const fab = el("floatingMagicDockBtn");
+    state.dockMinimized = false;
+    if (fab) fab.classList.add("hidden");
+    if (dock) dock.classList.remove("hidden");
+    if (typeof state.syncDockScrollbar === "function") {
+      state.syncDockScrollbar();
+    }
+  }
+
+  function openDropdown() {
+    if (state.dockMinimized) restoreDockFromMagicCircle();
+    el("cowriterDropdown")?.classList.remove("hidden");
+    el("btnToggleCowriterDropdown")?.setAttribute("aria-expanded", "true");
+  }
+
+  function closeDropdown() {
+    el("cowriterDropdown")?.classList.add("hidden");
+    el("btnToggleCowriterDropdown")?.setAttribute("aria-expanded", "false");
+    state.editingCustomButtonId = null;
+    const submitBtn = el("btnAddCustomAiButton");
+    if (submitBtn) submitBtn.textContent = "+ Add Button";
+    const errEl = el("customButtonsError");
+    if (errEl) errEl.classList.add("hidden");
+  }
+
+  function openCustomButtonEditor(btnData) {
+    if (!btnData || !btnData.id) return;
+    state.editingCustomButtonId = btnData.id;
+    const labelEl = el("inputCustomBtnLabel");
+    const instrEl = el("inputCustomBtnInstruction");
+    const submitBtn = el("btnAddCustomAiButton");
+    const manageList = el("customButtonsManageList");
+    const errEl = el("customButtonsError");
+    if (labelEl) labelEl.value = btnData.label || "";
+    if (instrEl) {
+      instrEl.value = btnData.instruction || "";
+      if (instrEl.style) {
+        instrEl.style.height = "auto";
+        const h = Number(instrEl.scrollHeight || 0);
+        if (h > 0) instrEl.style.height = `${Math.max(54, h)}px`;
+      }
+    }
+    if (submitBtn) submitBtn.textContent = "OK";
+    if (manageList) manageList.classList.add("hidden");
+    if (errEl) errEl.classList.add("hidden");
+    openDropdown();
+  }
+
+  function renderSuggestions() {
+    const wrap = el("suggestionsWrap");
+    const list = el("suggestionsList");
+    if (!wrap || !list) return;
+    list.innerHTML = "";
+    wrap.classList.add("hidden");
+  }
+
+  function getActiveLyricistIds() {
+    const p = state.project;
+    if (!p) return [];
+    if (Array.isArray(p.activeLyricistIds) && p.activeLyricistIds.length > 0) {
+      return p.activeLyricistIds.filter(Boolean);
+    }
+    return p.activeLyricistId ? [p.activeLyricistId] : [];
+  }
+
+  function getActiveLyricists() {
+    const ids = getActiveLyricistIds();
+    return ids
+      .map((id) => state.lyricists.find((l) => l.id === id))
+      .filter(Boolean);
+  }
+
+  function getActiveLyricist() {
+    return getActiveLyricists()[0] || null;
+  }
+
+  function summarizeLyricistPersonality(lyr) {
+    if (!lyr) return "";
+    const raw = String(lyr.personality || lyr.styleNotes || lyr.voiceProfile || "")
+      .trim()
+      .replace(/\s+/g, " ");
+    if (!raw) return "Custom lyrics persona";
+    return raw.length > 48 ? `${raw.slice(0, 45).trimEnd()}...` : raw;
+  }
+
+  async function unapplyLyricistFromContext(lyricistId) {
+    if (!state.project) return;
+    const nextIds = getActiveLyricistIds().filter((id) => id !== lyricistId);
+    state.project.activeLyricistIds = nextIds;
+    state.project.activeLyricistId = nextIds[0] || null;
+    renderLyricistButton();
+    renderLyricistModalList();
+    await saveCurrentProject(false);
+  }
+
+  function renderHeaderLyricistBar() {
+    const bar = el("headerLyricistBar");
+    if (!bar) return;
+    const activeList = getActiveLyricists();
+    bar.innerHTML = "";
+    if (activeList.length === 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    const lbl = document.createElement("span");
+    lbl.className = "header-lyricist-label";
+    lbl.textContent = activeList.length > 1 ? "Active Lyricists:" : "Active Lyricist:";
+    bar.appendChild(lbl);
+
+    for (const lyr of activeList) {
+      const summary = summarizeLyricistPersonality(lyr);
+      const fullPersonality = String(lyr.personality || lyr.styleNotes || lyr.voiceProfile || "").trim();
+      const chip = document.createElement("span");
+      chip.className = "header-lyricist-chip";
+      chip.title = fullPersonality ? `${lyr.name}: ${fullPersonality}` : `${lyr.name}`;
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "header-lyricist-name";
+      nameSpan.textContent = lyr.name || "Untitled Lyricist";
+
+      const sepSpan = document.createElement("span");
+      sepSpan.className = "meta-text";
+      sepSpan.textContent = "·";
+
+      const sumSpan = document.createElement("span");
+      sumSpan.className = "header-lyricist-summary";
+      sumSpan.textContent = summary;
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "header-lyricist-remove";
+      rmBtn.textContent = "×";
+      rmBtn.title = "Remove from active context (keeps saved in library)";
+      rmBtn.setAttribute("aria-label", `Remove ${lyr.name || "Lyricist"} from active context`);
+      rmBtn.addEventListener("click", () => unapplyLyricistFromContext(lyr.id));
+
+      chip.append(nameSpan, sepSpan, sumSpan, rmBtn);
+      bar.appendChild(chip);
+    }
+  }
+
+  function renderLyricistButton() {
+    renderHeaderLyricistBar();
+    const btn = el("btnOpenLyricist");
+    if (!btn) return;
+    const activeList = getActiveLyricists();
+    if (activeList.length === 1) {
+      btn.textContent = `+ Lyricist · ${activeList[0].name}`;
+      btn.classList.add("active");
+      btn.title = `Active Lyricist: ${activeList[0].name}`;
+    } else if (activeList.length > 1) {
+      const names = activeList.map((l) => l.name).join(", ");
+      btn.textContent = `+ Lyricist · ${activeList[0].name} (+${activeList.length - 1})`;
+      btn.classList.add("active");
+      btn.title = `Active Lyricists (${activeList.length}): ${names}`;
+    } else {
+      btn.textContent = "+ Lyricist";
+      btn.classList.remove("active");
+      btn.title = "Save or apply a Lyricist persona";
+    }
+    if (typeof state.syncDockScrollbar === "function") {
+      state.syncDockScrollbar();
+    }
+  }
+
+  function showLyricistSubView(viewName) {
+    const views = {
+      list: el("lyricistListView"),
+      form: el("lyricistFormView"),
+      browse: el("lyricistBrowseView"),
+      new_lyrics: el("lyricistNewLyricsView"),
+    };
+    for (const [k, node] of Object.entries(views)) {
+      if (node) node.classList.toggle("hidden", k !== viewName);
+    }
+    const modal = el("lyricistModal");
+    const card = modal && typeof modal.querySelector === "function" ? modal.querySelector(".lyricist-modal-card") : null;
+    if (card) {
+      card.scrollTop = 0;
+      card.classList.toggle("is-browse", viewName === "browse");
+      card.classList.toggle("is-subview", viewName !== "list");
+    }
+  }
+
+  function countNonEmptyLines(text) {
+    return String(text || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean).length;
+  }
+
+  function deriveLyricsTitle(text, fallback = "New lyrics") {
+    const lines = String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const firstLyric = lines.find((ln) => !/^\[.+\]$/.test(ln)) || lines[0] || "";
+    return firstLyric ? firstLyric.slice(0, 42) : fallback;
+  }
+
+  function isImageReferenceCandidate(file) {
+    const fname = String(file?.name || "").toLowerCase();
+    const ftype = String(file?.type || "").toLowerCase();
+    return (
+      ftype.startsWith("image/") ||
+      /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico|tiff?|heic|heif)$/i.test(fname)
+    );
+  }
+
+  function applyCreamPillButtonState(btn, isReady) {
+    if (!btn) return;
+    btn.classList.toggle("is-incomplete", !isReady);
+    if (btn.style) {
+      btn.style.backgroundColor = isReady ? "#f4f3ef" : "#27272c";
+      btn.style.color = isReady ? "#09090b" : "#71717a";
+      btn.style.colorScheme = isReady ? "only light" : "dark";
+      btn.style.forcedColorAdjust = "none";
+    }
+  }
+
+  function updateAddLyricsOkState() {
+    const okBtn = el("btnNewLyricsConfirmOk");
+    const txt = String(el("inputNewRefText")?.value || "").trim();
+    if (okBtn) okBtn.disabled = !txt;
+    applyCreamPillButtonState(okBtn, Boolean(txt));
+  }
+
+  function updateBrowseApplyState() {
+    const applyBtn = el("btnBrowseConfirmApply");
+    const hasSelected = (state.browseCandidates || []).some((c) => Boolean(c.checked));
+    applyCreamPillButtonState(applyBtn, hasSelected);
+  }
+
+  function updateLyricistFormState() {
+    const nameInput = el("inputLyricistName");
+    const persInput = el("inputLyricistPersonality");
+    const countEl = el("personalityCharCount");
+    const refsListEl = el("lyricistRefsList");
+    const refsCountEl = el("lyricistRefsCount");
+    const submitBtn = el("btnSaveLyricist");
+
+    if (persInput && typeof persInput.value === "string" && persInput.value.length > 240) {
+      persInput.value = persInput.value.slice(0, 240);
+    }
+    const persVal = persInput ? String(persInput.value || "") : "";
+    if (countEl) {
+      countEl.textContent = `${persVal.length}/240`;
+    }
+
+    const refs = state.draftLyricistRefs || [];
+    if (refsCountEl) {
+      refsCountEl.textContent = `${refs.length} added`;
+      refsCountEl.classList.toggle("hidden", refs.length === 0);
+    }
+    if (refsListEl) {
+      refsListEl.innerHTML = "";
+      refsListEl.classList.toggle("hidden", refs.length === 0);
+      refs.forEach((ref, idx) => {
+        const chip = document.createElement("div");
+        chip.className = "lyricist-ref-chip";
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "lyricist-ref-remove-corner";
+        removeBtn.textContent = "×";
+        removeBtn.title = "Delete file from Lyricist";
+        removeBtn.setAttribute("aria-label", `Delete ${ref.title || "reference lyrics"}`);
+        removeBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          state.draftLyricistRefs.splice(idx, 1);
+          updateLyricistFormState();
+        });
+        chip.appendChild(removeBtn);
+
+        if (ref.source === "image" && ref.imageUrl) {
+          const thumb = document.createElement("img");
+          thumb.className = "lyricist-ref-thumb";
+          thumb.src = ref.imageUrl;
+          thumb.alt = ref.title || "Reference image";
+          chip.appendChild(thumb);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "lyricist-ref-chip-meta";
+
+        const titleEl = document.createElement("div");
+        titleEl.className = "lyricist-ref-chip-title";
+        const lc = ref.lineCount || countNonEmptyLines(ref.text);
+        titleEl.textContent =
+          ref.source === "image"
+            ? `${ref.title || `Image ${idx + 1}`}`
+            : `${ref.title || `Reference ${idx + 1}`} (${lc} line${lc === 1 ? "" : "s"})`;
+
+        const previewEl = document.createElement("div");
+        previewEl.className = "lyricist-ref-chip-preview";
+        const previewStr =
+          ref.source === "image"
+            ? ref.ocrText || ref.vibeSummary || ref.text || "Image aesthetic"
+            : String(ref.text || "").split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
+        previewEl.textContent = previewStr;
+
+        meta.append(titleEl, previewEl);
+        chip.appendChild(meta);
+
+        if (ref.source !== "image") {
+          const btnRow = document.createElement("div");
+          btnRow.className = "lyricist-card-actions";
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "browse-ref-edit-btn";
+          editBtn.textContent = "Edit";
+          editBtn.addEventListener("click", () => {
+            openNewLyricsSubView({ mode: "draft", index: idx }, "form");
+          });
+          btnRow.appendChild(editBtn);
+          chip.appendChild(btnRow);
+        }
+
+        refsListEl.appendChild(chip);
+      });
+    }
+
+    if (submitBtn) {
+      const hasName = Boolean((nameInput?.value || "").trim());
+      const hasContent = Boolean(persVal.trim()) || refs.length > 0;
+      applyCreamPillButtonState(submitBtn, hasName && hasContent);
+    }
+  }
+
+  async function deleteLibraryReferenceById(refId) {
+    const strId = String(refId || "");
+    if (!strId) return;
+    if (strId.startsWith("libref_") || strId.startsWith("limg_")) {
+      try {
+        const resp = await apiJson(`/api/lyricist-references/${strId}`, { method: "DELETE" });
+        state.savedLyricistRefs = Array.isArray(resp.references)
+          ? resp.references
+          : state.savedLyricistRefs.filter((r) => r.id !== strId);
+      } catch (err) {
+        const errEl = el("browseLyricsError");
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+    } else {
+      state.savedLyricistRefs = (state.savedLyricistRefs || []).filter((r) => r.id !== strId);
+    }
+    state.browseCandidates = (state.browseCandidates || []).filter((c) => c.id !== strId);
+    state.draftLyricistRefs = (state.draftLyricistRefs || []).filter(
+      (r) => r.id !== strId && r.libraryId !== strId
+    );
+    updateLyricistFormState();
+    renderBrowseCandidates();
+  }
+
+  function renderBrowseCardsInContainer(gridEl, items, includeAddCard) {
+    if (!gridEl) return;
+    const addCard = includeAddCard ? el("btnAddOrWriteNewLyrics") : null;
+    gridEl.innerHTML = "";
+    if (addCard) {
+      gridEl.appendChild(addCard);
+    }
+    gridEl.classList.toggle("is-empty", includeAddCard && items.length === 0);
+
+    items.forEach((cand) => {
+      const card = document.createElement("div");
+      card.className = `browse-ref-card${cand.checked ? " selected" : ""}`;
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-pressed", cand.checked ? "true" : "false");
+
+      if (cand.source !== "library") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "lyricist-ref-remove-corner";
+        delBtn.textContent = "×";
+        delBtn.title = "Delete file";
+        delBtn.setAttribute("aria-label", `Delete ${cand.title || "reference file"}`);
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          return deleteLibraryReferenceById(cand.id);
+        });
+        card.appendChild(delBtn);
+      }
+
+      if (cand.source === "image" && cand.imageUrl) {
+        const img = document.createElement("img");
+        img.className = "browse-ref-card-thumb";
+        img.src = cand.imageUrl;
+        img.alt = cand.title || "Reference image";
+        card.appendChild(img);
+      }
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "browse-ref-card-title";
+      titleEl.textContent = cand.title || "Untitled lyrics";
+
+      const prevEl = document.createElement("div");
+      prevEl.className = "browse-ref-card-preview";
+      prevEl.textContent =
+        cand.source === "image"
+          ? cand.ocrText || cand.vibeSummary || cand.text || "Visual reference vibe"
+          : String(cand.text || "");
+
+      const foot = document.createElement("div");
+      foot.className = "browse-ref-card-foot";
+
+      const badge = document.createElement("span");
+      const lc = cand.lineCount || countNonEmptyLines(cand.text);
+      badge.textContent =
+        cand.source === "image"
+          ? "Image"
+          : cand.source === "library"
+          ? `Song · ${lc}L`
+          : `${lc} line${lc === 1 ? "" : "s"}`;
+      foot.appendChild(badge);
+
+      if (cand.source !== "image" && cand.source !== "library") {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "browse-ref-edit-btn";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openNewLyricsSubView({ mode: "library", id: cand.id }, "browse");
+        });
+        foot.appendChild(editBtn);
+      }
+
+      const toggleCardChecked = () => {
+        cand.checked = !cand.checked;
+        card.classList.toggle("selected", Boolean(cand.checked));
+        card.setAttribute("aria-pressed", cand.checked ? "true" : "false");
+        updateBrowseApplyState();
+      };
+      card.addEventListener("click", toggleCardChecked);
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleCardChecked();
+        }
+      });
+
+      card.append(titleEl, prevEl, foot);
+      gridEl.appendChild(card);
+    });
+  }
+
+  function renderBrowseCandidates() {
+    const tab = state.browseTab || "lyrics";
+    const query = String(state.browseSearch || "").trim().toLowerCase();
+
+    const btnTabLyrics = el("btnBrowseTabLyrics");
+    const btnTabSongs = el("btnBrowseTabSongs");
+    const lyricsPanel = el("browseLyricsTabPanel");
+    const songsPanel = el("browseSongsTabPanel");
+    const searchInput = el("inputBrowseSearch");
+
+    if (btnTabLyrics) {
+      btnTabLyrics.classList.toggle("active", tab === "lyrics");
+      btnTabLyrics.setAttribute("aria-selected", tab === "lyrics" ? "true" : "false");
+    }
+    if (btnTabSongs) {
+      btnTabSongs.classList.toggle("active", tab === "songs");
+      btnTabSongs.setAttribute("aria-selected", tab === "songs" ? "true" : "false");
+    }
+    if (lyricsPanel) lyricsPanel.classList.toggle("hidden", tab !== "lyrics");
+    if (songsPanel) songsPanel.classList.toggle("hidden", tab !== "songs");
+    if (searchInput) {
+      searchInput.placeholder = tab === "songs" ? "Search songs" : "Search lyrics";
+    }
+
+    const all = state.browseCandidates || [];
+    const matches = (c) => {
+      if (!query) return true;
+      return `${c.title || ""} ${c.text || ""} ${c.vibeSummary || ""}`.toLowerCase().includes(query);
+    };
+
+    const lyricItems = all.filter((c) => c.source !== "library" && matches(c));
+    const songItems = all.filter((c) => c.source === "library" && matches(c));
+
+    renderBrowseCardsInContainer(el("browseCardsGrid"), lyricItems, true);
+
+    const songsEmpty = el("browseSongsEmpty");
+    const songsGrid = el("browseSongsGrid");
+    if (songsEmpty && songsGrid) {
+      songsEmpty.classList.toggle("hidden", songItems.length > 0);
+      songsGrid.classList.toggle("hidden", songItems.length === 0);
+      renderBrowseCardsInContainer(songsGrid, songItems, false);
+    }
+    updateBrowseApplyState();
+  }
+
+  async function ingestLyricistFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const errEl = el("browseLyricsError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    const rejected = [];
+    const existingIds = new Set((state.browseCandidates || []).map((c) => c.id));
+    for (const file of files) {
+      const fname = String(file.name || "reference.txt");
+      const isImg = isImageReferenceCandidate(file);
+      let imgAnalysis = null;
+      if (isImg) {
+        imgAnalysis = await analyzeImageReferenceFile(file).catch(() => null);
+      }
+      try {
+        let bodyPayload = file;
+        if (typeof file.arrayBuffer === "function") {
+          bodyPayload = await file.arrayBuffer();
+        } else if (typeof file.text === "function") {
+          bodyPayload = await file.text();
+        }
+        const headers = {
+          "X-Filename": encodeURIComponent(fname),
+          "X-File-Type": file.type || (isImg ? "image/png" : "text/plain"),
+        };
+        if (imgAnalysis) {
+          headers["X-Image-Analysis"] = encodeURIComponent(JSON.stringify(imgAnalysis));
+        }
+        const resp = await fetch("/api/lyricist-references/upload", {
+          method: "POST",
+          headers,
+          body: bodyPayload,
+        });
+        const saved = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          rejected.push(`${fname} (${saved.error || "rejected"})`);
+          continue;
+        }
+        state.savedLyricistRefs = [
+          saved,
+          ...(state.savedLyricistRefs || []).filter((r) => r.id !== saved.id),
+        ];
+        if (!existingIds.has(saved.id)) {
+          state.browseCandidates = [
+            { ...saved, checked: true },
+            ...(state.browseCandidates || []),
+          ];
+          existingIds.add(saved.id);
+        }
+      } catch (err) {
+        rejected.push(`${fname} (${err.message || "upload failed"})`);
+      }
+    }
+    if (rejected.length && errEl) {
+      errEl.textContent = `Skipped: ${rejected.join(", ")}`;
+      errEl.classList.remove("hidden");
+    }
+    state.browseTab = "lyrics";
+    renderBrowseCandidates();
+  }
+
+  async function openBrowseSubView() {
+    const errEl = el("browseLyricsError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    const fileInput = el("inputLyricistTxtFiles");
+    if (fileInput) fileInput.value = "";
+    state.browseTab = "lyrics";
+    state.browseSearch = "";
+    if (el("inputBrowseSearch")) el("inputBrowseSearch").value = "";
+
+    try {
+      const refData = await apiJson("/api/lyricist-references");
+      if (Array.isArray(refData.references)) {
+        state.savedLyricistRefs = refData.references;
+      }
+    } catch {
+      // Keep local state if offline/unavailable
+    }
+
+    const attachedIds = new Set(
+      (state.draftLyricistRefs || []).map((r) => r.libraryId || r.id)
+    );
+    const prevChecked = new Map(
+      (state.browseCandidates || []).map((c) => [c.id, Boolean(c.checked)])
+    );
+
+    const nextCandidates = (state.savedLyricistRefs || []).map((r) => ({
+      ...r,
+      checked: prevChecked.has(r.id) ? prevChecked.get(r.id) : attachedIds.has(r.id),
+    }));
+
+    const currentText = (el("lyricsEditor")?.value || "").trim();
+    if (currentText) {
+      const curTitle = (el("briefTitle")?.value || "").trim() || "Current song lyrics";
+      nextCandidates.push({
+        id: "ws_current",
+        title: curTitle,
+        source: "library",
+        text: currentText.slice(0, 24000),
+        lineCount: countNonEmptyLines(currentText),
+        checked: Boolean(prevChecked.get("ws_current")),
+      });
+    }
+
+    const otherProjects = (state.projects || [])
+      .filter((p) => !state.project || p.id !== state.project.id)
+      .slice(0, 12);
+    for (const p of otherProjects) {
+      try {
+        const full = await apiJson(`/api/projects/${p.id}`);
+        const ltxt = (full.lyricsText || "").trim();
+        if (ltxt) {
+          const wsId = `ws_${p.id}`;
+          nextCandidates.push({
+            id: wsId,
+            title: (full.brief && full.brief.title) || full.title || p.id,
+            source: "library",
+            text: ltxt.slice(0, 24000),
+            lineCount: countNonEmptyLines(ltxt),
+            checked: Boolean(prevChecked.get(wsId)),
+          });
+        }
+      } catch {
+        // Ignore unreadable workspace project while browsing
+      }
+    }
+
+    state.browseCandidates = nextCandidates;
+    renderBrowseCandidates();
+    showLyricistSubView("browse");
+  }
+
+  function openNewLyricsSubView(target = null, returnView = "form") {
+    state.newLyricsReturnView = returnView;
+    const errEl = el("newLyricsError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+
+    let resolvedTarget = null;
+    let existing = null;
+    if (Number.isInteger(target)) {
+      resolvedTarget = { mode: "draft", index: target };
+      existing = state.draftLyricistRefs[target] || null;
+      state.editingDraftRefIndex = target;
+    } else if (target && typeof target === "object") {
+      resolvedTarget = target;
+      if (target.mode === "draft") {
+        existing = state.draftLyricistRefs[target.index] || null;
+        state.editingDraftRefIndex = target.index;
+      } else if (target.mode === "library") {
+        existing =
+          (state.browseCandidates || []).find((c) => c.id === target.id) ||
+          (state.savedLyricistRefs || []).find((r) => r.id === target.id) ||
+          null;
+        state.editingDraftRefIndex = null;
+      }
+    } else {
+      state.editingDraftRefIndex = null;
+    }
+
+    state.editingRefTarget = resolvedTarget;
+    const textInput = el("inputNewRefText");
+    if (textInput) textInput.value = existing ? existing.text || "" : "";
+    updateAddLyricsOkState();
+    showLyricistSubView("new_lyrics");
+  }
+
+  function openAudioRefLyricsModal(ref) {
+    const modal = el("lyricistModal");
+    if (!modal || !ref) return;
+    ["lyricistFormError", "browseLyricsError", "newLyricsError"].forEach((id) => {
+      const node = el(id);
+      if (node) {
+        node.textContent = "";
+        node.classList.add("hidden");
+      }
+    });
+    const currentTxt = String(ref.lyricsText || "");
+    state.editingLyricistId = null;
+    state.editingDraftRefIndex = null;
+    state.newLyricsReturnView = "close";
+    state.editingRefTarget = {
+      mode: "audio_ref",
+      id: ref.id,
+      hadText: Boolean(currentTxt.trim()),
+    };
+    const textInput = el("inputNewRefText");
+    if (textInput) textInput.value = currentTxt;
+    updateAddLyricsOkState();
+    showLyricistSubView("new_lyrics");
+    modal.classList.remove("hidden");
+    const triggerBtn = el("btnOpenLyricist");
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "false");
+    if (textInput && typeof textInput.focus === "function") {
+      try {
+        textInput.focus();
+      } catch {}
+    }
+  }
+
+  function openMainInstrumentalLyricsModal() {
+    const modal = el("lyricistModal");
+    const inst = state.project?.instrumental;
+    if (!modal || !inst || inst.status !== "ready") return;
+    ["lyricistFormError", "browseLyricsError", "newLyricsError"].forEach((id) => {
+      const node = el(id);
+      if (node) {
+        node.textContent = "";
+        node.classList.add("hidden");
+      }
+    });
+    const currentTxt = String(inst.lyricsText || "");
+    state.editingLyricistId = null;
+    state.editingDraftRefIndex = null;
+    state.newLyricsReturnView = "close";
+    state.editingRefTarget = {
+      mode: "main_instrumental",
+      id: "main",
+      hadText: Boolean(currentTxt.trim()),
+    };
+    const textInput = el("inputNewRefText");
+    if (textInput) textInput.value = currentTxt;
+    updateAddLyricsOkState();
+    showLyricistSubView("new_lyrics");
+    modal.classList.remove("hidden");
+    const triggerBtn = el("btnOpenLyricist");
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "false");
+    if (textInput && typeof textInput.focus === "function") {
+      try {
+        textInput.focus();
+      } catch {}
+    }
+  }
+
+  function openLyricistModal(mode = "list", editItem = null) {
+    const modal = el("lyricistModal");
+    if (!modal) return;
+    ["lyricistFormError", "browseLyricsError", "newLyricsError"].forEach((id) => {
+      const node = el(id);
+      if (node) {
+        node.textContent = "";
+        node.classList.add("hidden");
+      }
+    });
+    const helpBox = el("personalityHelpBox");
+    if (helpBox) helpBox.classList.add("hidden");
+
+    if (mode === "form") {
+      state.editingLyricistId = editItem ? editItem.id : null;
+      state.browseCandidates = [];
+      state.editingDraftRefIndex = null;
+      state.editingRefTarget = null;
+      if (el("lyricistFormTitle")) {
+        el("lyricistFormTitle").textContent = editItem ? "Edit Lyricist" : "Create a Lyricist";
+      }
+      if (el("btnSaveLyricist")) {
+        el("btnSaveLyricist").textContent = editItem ? "Save Lyricist" : "Create Lyricist";
+      }
+      if (el("inputLyricistName")) {
+        el("inputLyricistName").value = editItem ? (editItem.name || "") : "";
+      }
+      if (el("inputLyricistPersonality")) {
+        const pText = editItem ? (editItem.personality ?? editItem.styleNotes ?? "") : "";
+        el("inputLyricistPersonality").value = String(pText).slice(0, 240);
+      }
+      if (editItem && Array.isArray(editItem.referenceLyrics) && editItem.referenceLyrics.length > 0) {
+        state.draftLyricistRefs = editItem.referenceLyrics.map((r, i) => ({
+          ...r,
+          id: r.id || `lref_${i + 1}`,
+          title: r.title || `Reference Lyrics ${i + 1}`,
+          source: r.source || "manual",
+          text: r.text || "",
+          lineCount: r.lineCount || countNonEmptyLines(r.text),
+        }));
+      } else if (editItem && String(editItem.sampleLyrics || "").trim()) {
+        const legacyTxt = String(editItem.sampleLyrics || "").trim();
+        state.draftLyricistRefs = [
+          {
+            id: "lref_legacy_1",
+            title: "Reference Lyrics",
+            source: "manual",
+            text: legacyTxt,
+            lineCount: countNonEmptyLines(legacyTxt),
+          },
+        ];
+      } else {
+        state.draftLyricistRefs = [];
+      }
+      updateLyricistFormState();
+      showLyricistSubView("form");
+    } else {
+      state.editingLyricistId = null;
+      showLyricistSubView("list");
+      renderLyricistModalList();
+    }
+
+    modal.classList.remove("hidden");
+    const triggerBtn = el("btnOpenLyricist");
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "true");
+  }
+
+  function closeLyricistModal() {
+    const modal = el("lyricistModal");
+    const target = state.editingRefTarget;
+    const isModalOpen = modal && modal.classList && !modal.classList.contains("hidden");
+    const currentDraft = String(el("inputNewRefText")?.value || "").trim();
+    if (
+      isModalOpen &&
+      target &&
+      (target.mode === "main_instrumental" || target.mode === "audio_ref") &&
+      currentDraft === "" &&
+      state.project?.id
+    ) {
+      const pid = state.project.id;
+      if (target.mode === "main_instrumental") {
+        if (state.project.instrumental) {
+          state.project.instrumental.lyricsText = "";
+        }
+        renderMainInstrumentalCard();
+        apiJson(`/api/projects/${pid}/instrumental`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lyricsText: "" }),
+        })
+          .then((updatedProj) => {
+            if (updatedProj && updatedProj.instrumental && state.project?.id === pid) {
+              state.project.instrumental = updatedProj.instrumental;
+              renderMainInstrumentalCard();
+            }
+          })
+          .catch(() => {});
+      } else if (target.mode === "audio_ref") {
+        state.project.audioReferences = (state.project.audioReferences || []).map((r) =>
+          r.id === target.id ? { ...r, lyricsText: "" } : r
+        );
+        renderAudioReferences();
+        apiJson(`/api/projects/${pid}/references/${target.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lyricsText: "" }),
+        })
+          .then((updatedProj) => {
+            if (updatedProj && Array.isArray(updatedProj.audioReferences) && state.project?.id === pid) {
+              state.project = updatedProj;
+              renderAudioReferences();
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    if (modal) modal.classList.add("hidden");
+    const triggerBtn = el("btnOpenLyricist");
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "false");
+    state.editingLyricistId = null;
+    state.editingDraftRefIndex = null;
+    state.editingRefTarget = null;
+  }
+
+  async function toggleApplyLyricist(lyricistId) {
+    if (!state.project) return;
+    const currentIds = getActiveLyricistIds();
+    const nextIds = currentIds.includes(lyricistId)
+      ? currentIds.filter((id) => id !== lyricistId)
+      : [...currentIds, lyricistId];
+    state.project.activeLyricistIds = nextIds;
+    state.project.activeLyricistId = nextIds[0] || null;
+    renderLyricistButton();
+    renderLyricistModalList();
+    await saveCurrentProject(false);
+  }
+
+  async function deleteLyricistById(lyricistId) {
+    try {
+      const resp = await apiJson(`/api/lyricists/${lyricistId}`, { method: "DELETE" });
+      state.lyricists = Array.isArray(resp.lyricists) ? resp.lyricists : state.lyricists.filter((l) => l.id !== lyricistId);
+      if (state.project) {
+        const nextIds = getActiveLyricistIds().filter((id) => id !== lyricistId);
+        state.project.activeLyricistIds = nextIds;
+        state.project.activeLyricistId = nextIds[0] || null;
+      }
+      renderLyricistButton();
+      renderLyricistModalList();
+    } catch (err) {
+      const errEl = el("lyricistFormError");
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    }
+  }
+
+  function renderLyricistModalList() {
+    const listEl = el("lyricistList");
+    const emptyEl = el("lyricistEmpty");
+    const hintEl = el("lyricistLimitHint");
+    if (!listEl || !emptyEl) return;
+
+    const items = state.lyricists || [];
+    const activeIds = new Set(getActiveLyricistIds());
+
+    if (items.length === 0) {
+      emptyEl.classList.remove("hidden");
+      listEl.classList.add("hidden");
+      if (hintEl) hintEl.classList.add("hidden");
+      listEl.innerHTML = "";
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    listEl.classList.remove("hidden");
+    if (hintEl) hintEl.classList.remove("hidden");
+    listEl.innerHTML = "";
+
+    for (const lyr of items) {
+      const isApplied = activeIds.has(lyr.id);
+      const card = document.createElement("div");
+      card.className = `lyricist-card${isApplied ? " active" : ""}`;
+
+      const top = document.createElement("div");
+      top.className = "lyricist-card-top";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "lyricist-card-name";
+      nameSpan.textContent = lyr.name || "Untitled Lyricist";
+      nameSpan.title = lyr.name || "";
+
+      const actions = document.createElement("div");
+      actions.className = "lyricist-card-actions";
+
+      const btnApply = document.createElement("button");
+      btnApply.type = "button";
+      btnApply.className = `btn btn-compact ${isApplied ? "btn-primary" : "btn-secondary"}`;
+      btnApply.textContent = isApplied ? "Applied ×" : "Apply";
+      btnApply.addEventListener("click", () => toggleApplyLyricist(lyr.id));
+
+      const btnEdit = document.createElement("button");
+      btnEdit.type = "button";
+      btnEdit.className = "btn btn-ghost btn-compact";
+      btnEdit.textContent = "Edit";
+      btnEdit.addEventListener("click", () => openLyricistModal("form", lyr));
+
+      const btnDelete = document.createElement("button");
+      btnDelete.type = "button";
+      btnDelete.className = "btn btn-ghost btn-compact";
+      btnDelete.textContent = "Delete";
+      btnDelete.addEventListener("click", () => deleteLyricistById(lyr.id));
+
+      actions.append(btnApply, btnEdit, btnDelete);
+      top.append(nameSpan, actions);
+
+      const profileEl = document.createElement("div");
+      profileEl.className = "lyricist-card-profile";
+      const persText = String(lyr.personality || lyr.styleNotes || "").trim();
+      profileEl.textContent = persText || lyr.voiceProfile || "Saved lyrics persona";
+
+      const refs = Array.isArray(lyr.referenceLyrics) ? lyr.referenceLyrics : [];
+      const sampleEl = document.createElement("div");
+      sampleEl.className = "lyricist-card-sample";
+      if (refs.length > 0) {
+        const titles = refs.map((r) => r.title || "Reference").join(", ");
+        sampleEl.textContent = `${refs.length} reference lyric(s): ${titles}${lyr.sampleLyrics ? ` — ${lyr.sampleLyrics}` : ""}`;
+      } else {
+        sampleEl.textContent = lyr.sampleLyrics || lyr.voiceProfile || "";
+      }
+
+      card.append(top, profileEl, sampleEl);
+      listEl.appendChild(card);
+    }
+  }
+
+  function renderCustomButtons() {
+    const dockContainer = el("dockCustomChips");
+    const manageList = el("customButtonsManageList");
+    const items = state.customButtons || [];
+
+    if (dockContainer) {
+      dockContainer.innerHTML = "";
+      for (const btnData of items) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "dock-chip dock-custom-chip";
+        chip.textContent = btnData.label || "Custom";
+        chip.title = btnData.instruction
+          ? `${btnData.label}: ${btnData.instruction} (Right-click to edit)`
+          : `${btnData.label} (Right-click to edit)`;
+        chip.addEventListener("click", () => {
+          const anchor = computeLineInsertAnchor(getActiveEditor());
+          state.activeMode = "custom";
+          requestAi("custom", {
+            ...anchor,
+            sheetId: state.activeSheetId,
+            buttonLabel: btnData.label || "",
+            buttonInstruction: btnData.instruction || "",
+          });
+        });
+        chip.addEventListener("contextmenu", (e) => {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          if (typeof e.stopPropagation === "function") e.stopPropagation();
+          openCustomButtonEditor(btnData);
+        });
+        dockContainer.appendChild(chip);
+      }
+    }
+
+    if (manageList) {
+      manageList.innerHTML = "";
+      manageList.classList.toggle("hidden", items.length === 0 || Boolean(state.editingCustomButtonId));
+      for (const btnData of items) {
+        const pill = document.createElement("span");
+        pill.className = "custom-btn-manage-pill";
+
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = btnData.label || "Custom";
+        if (btnData.instruction) labelSpan.title = btnData.instruction;
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "custom-btn-remove";
+        delBtn.textContent = "×";
+        delBtn.setAttribute("aria-label", `Remove button ${btnData.label}`);
+        delBtn.addEventListener("click", async () => {
+          try {
+            const resp = await apiJson(`/api/custom-buttons/${btnData.id}`, { method: "DELETE" });
+            state.customButtons = Array.isArray(resp.buttons)
+              ? resp.buttons
+              : state.customButtons.filter((b) => b.id !== btnData.id);
+          } catch {
+            state.customButtons = state.customButtons.filter((b) => b.id !== btnData.id);
+          }
+          renderCustomButtons();
+        });
+
+        pill.append(labelSpan, delBtn);
+        manageList.appendChild(pill);
+      }
+    }
+
+    if (typeof state.syncDockScrollbar === "function") {
+      state.syncDockScrollbar();
+    }
+  }
+
+  function applyTextToSheet(sheet, generatedText, applyMode, selStart, selEnd, opts = {}) {
+    if (!sheet || sheet.minimized) return false;
+    const editor = getEditorForSheet(sheet.id);
+    const current = editor ? editor.value || "" : sheet.lyricsText || "";
+    const modeLow = String(applyMode || "append").toLowerCase();
+
+    let updated = current;
+    let nextCaret = current.length;
+    if (modeLow === "replace_selection" && selEnd > selStart) {
+      updated = current.slice(0, selStart) + generatedText + current.slice(selEnd);
+      nextCaret = selStart + generatedText.length;
+    } else if (modeLow === "replace_all") {
+      updated = generatedText;
+      nextCaret = updated.length;
+    } else if (
+      opts.insertPos != null &&
+      opts.insertPos < current.length &&
+      (opts.mode === "next_line" || opts.mode === "continue")
+    ) {
+      const pos = Math.max(0, Math.min(current.length, opts.insertPos));
+      const before = current.slice(0, pos);
+      const after = current.slice(pos);
+      const sep = before.length === 0 || before.endsWith("\n") ? "" : "\n";
+      const trail = after && !after.startsWith("\n") && !generatedText.endsWith("\n") ? "\n" : "";
+      updated = before + sep + generatedText + trail + after;
+      nextCaret = (before + sep + generatedText).length;
+    } else {
+      const baseTrimmed = current.replace(/\s+$/, "");
+      updated = baseTrimmed ? `${baseTrimmed}\n${generatedText}` : generatedText;
+      nextCaret = updated.length;
+    }
+
+    sheet.lyricsText = updated;
+    sheet.lastSelection = { selStart: nextCaret, selEnd: nextCaret };
+    if (editor) {
+      editor.value = updated;
+      if (sheet.id === state.activeSheetId) {
+        if (typeof editor.focus === "function") editor.focus();
+        if (typeof editor.setSelectionRange === "function") editor.setSelectionRange(nextCaret, nextCaret);
+      }
+    }
+    return true;
+  }
+
+  function applyDirectLyricsResult(resp, selStart, selEnd, opts = {}) {
+    if (!state.project) return;
+    const dockErrEl = el("dockDirectError");
+    const targetSheet = getSheetById(opts.sheetId || state.activeSheetId) || getActiveSheet();
+    const visibleMap = new Map(getVisibleSheets().map((s) => [s.id, s]));
+
+    if (Array.isArray(resp.sheetUpdates) && resp.sheetUpdates.length > 0) {
+      const validUpdates = resp.sheetUpdates.filter((u) => u && visibleMap.has(u.sheetId) && String(u.lyrics || "").trim());
+      if (validUpdates.length > 0) {
+        for (const u of validUpdates) {
+          const sh = visibleMap.get(u.sheetId);
+          if (String(u.applyMode || "").toLowerCase() === "replace_selection") {
+            const ed = getEditorForSheet(sh.id);
+            const cur = ed ? ed.value || "" : sh.lyricsText || "";
+            const st = sh.id === targetSheet?.id ? selStart : sh.lastSelection?.selStart ?? 0;
+            const en = sh.id === targetSheet?.id ? selEnd : sh.lastSelection?.selEnd ?? 0;
+            if (en > st) {
+              const hit = selectionTouchesLocked(cur.slice(st, en), sh.lockedLines);
+              if (hit) {
+                if (dockErrEl) {
+                  dockErrEl.textContent = `Protected locked line cannot be replaced: "${hit}"`;
+                  dockErrEl.classList.remove("hidden");
+                }
+                return;
+              }
+            }
+          }
+        }
+        pushUndo();
+        for (const u of validUpdates) {
+          const sh = visibleMap.get(u.sheetId);
+          const st = sh.id === targetSheet?.id ? selStart : sh.lastSelection?.selStart ?? 0;
+          const en = sh.id === targetSheet?.id ? selEnd : sh.lastSelection?.selEnd ?? 0;
+          applyTextToSheet(sh, String(u.lyrics || "").trim(), u.applyMode, st, en, {
+            ...opts,
+            insertPos: sh.id === targetSheet?.id ? opts.insertPos : null,
+          });
+        }
+        syncPrimaryProjectFromSheets();
+        scheduleAutosave();
+        return;
+      }
+    }
+
+    const rawGenerated = String(resp.text || (resp.suggestions && resp.suggestions[0]) || "").trim();
+    if (!rawGenerated || !targetSheet || targetSheet.minimized) return;
+
+    const applyMode = String(resp.applyMode || "append").toLowerCase();
+    const editor = getEditorForSheet(targetSheet.id);
+    const current = editor ? editor.value || "" : targetSheet.lyricsText || "";
+
+    if (applyMode === "replace_selection" && selEnd > selStart) {
+      const targetSlice = current.slice(selStart, selEnd);
+      const lockedHit = selectionTouchesLocked(targetSlice, targetSheet.lockedLines);
+      if (lockedHit) {
+        if (dockErrEl) {
+          dockErrEl.textContent = `Protected locked line cannot be replaced: "${lockedHit}"`;
+          dockErrEl.classList.remove("hidden");
+        }
+        return;
+      }
+    }
+
+    pushUndo();
+    applyTextToSheet(targetSheet, rawGenerated, applyMode, selStart, selEnd, opts);
+    syncPrimaryProjectFromSheets();
+    scheduleAutosave();
+  }
+
+  async function requestAi(mode, opts = {}) {
+    if (!state.project) return;
+    const dockErrEl = el("dockDirectError");
+    if (dockErrEl) dockErrEl.classList.add("hidden");
+    el("aiError")?.classList.add("hidden");
+
+    const targetSheet = getSheetById(opts.sheetId || state.activeSheetId) || getActiveSheet();
+    const editor = (targetSheet && getEditorForSheet(targetSheet.id)) || getActiveEditor();
+    const editorVal = editor ? editor.value || "" : targetSheet?.lyricsText || "";
+    const selStart = opts.selStart ?? editor?.selectionStart ?? targetSheet?.lastSelection?.selStart ?? state.lastEditorSelection?.selStart ?? 0;
+    const selEnd = opts.selEnd ?? editor?.selectionEnd ?? targetSheet?.lastSelection?.selEnd ?? state.lastEditorSelection?.selEnd ?? 0;
+    const selectedText = selEnd > selStart ? editorVal.slice(selStart, selEnd) : "";
+
+    const insertPos = opts.insertPos ?? null;
+    const priorContext = opts.priorContext ?? "";
+    const activeLyricistIds = getActiveLyricistIds();
+    const activeLyricists = getActiveLyricists();
+    const activeLyricist = activeLyricists[0] || null;
+
+    const visibleSheetsPayload = getVisibleSheets().map((sh) => {
+      const shEd = getEditorForSheet(sh.id);
+      const txt = shEd ? shEd.value || "" : sh.lyricsText || "";
+      const s0 = sh.id === targetSheet?.id ? selStart : sh.lastSelection?.selStart ?? 0;
+      const s1 = sh.id === targetSheet?.id ? selEnd : sh.lastSelection?.selEnd ?? 0;
+      return {
+        id: sh.id,
+        sheetNumber: sh.sheetNumber,
+        lyricsText: txt,
+        lockedLines: [...(sh.lockedLines || [])],
+        selectedText: s1 > s0 ? txt.slice(s0, s1) : "",
+        minimized: false,
+      };
+    });
+
+    document.querySelectorAll(".dock-chip, #btnDockSend").forEach((b) => (b.disabled = true));
+    const sendBtnEl = el("btnDockSend");
+    if (sendBtnEl) sendBtnEl.classList.add("is-loading");
+    el("llamaBadge").textContent = "Thinking...";
+
+    try {
+      const resp = await apiJson("/api/lyrics/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode,
+          directApply: true,
+          buttonLabel: opts.buttonLabel || "",
+          buttonInstruction: opts.buttonInstruction || "",
+          brief: state.project.brief,
+          lyricsText: editorVal,
+          priorContext,
+          selectedText,
+          lockedLines: targetSheet ? targetSheet.lockedLines || [] : state.project.lockedLines || [],
+          visibleSheets: visibleSheetsPayload,
+          activeSheetId: targetSheet?.id || state.activeSheetId,
+          numAlternatives: 1,
+          instruction: opts.instruction !== undefined
+            ? opts.instruction
+            : mode === "prompt"
+            ? String(el("aiInstruction")?.value || "").trim()
+            : (opts.buttonLabel || ""),
+          syllableTarget: Number(state.project.brief.syllableTarget) || null,
+          emotionalIntensity: state.project.brief.emotionalIntensity || "Medium",
+          projectId: state.project.id,
+          activeLyricistId: activeLyricistIds[0] || null,
+          activeLyricistIds,
+          lyricist: activeLyricist,
+          lyricists: activeLyricists,
+          instrumental: state.project.instrumental,
+          audioReferences: state.project.audioReferences || [],
+          imageReference: state.project.imageReference || null,
+        }),
+      });
+
+      applyDirectLyricsResult(resp, selStart, selEnd, {
+        mode,
+        insertPos,
+        sheetId: targetSheet?.id || state.activeSheetId,
+      });
+      el("llamaBadge").textContent = `Ready (${resp.elapsed_ms} ms)`;
+    } catch (err) {
+      if (dockErrEl) {
+        dockErrEl.textContent = err.message;
+        dockErrEl.classList.remove("hidden");
+      }
+      await refreshDiagnostics();
+    } finally {
+      el("aiThinking")?.classList.add("hidden");
+      if (sendBtnEl) sendBtnEl.classList.remove("is-loading");
+      document.querySelectorAll(".dock-chip, #btnDockSend").forEach((b) => (b.disabled = false));
+    }
+  }
+
+  function insertSectionTag(tagName, explicitPos = null, targetSheetId = null) {
+    if (!state.project) return;
+    const sheet = getSheetById(targetSheetId || state.activeSheetId) || getActiveSheet();
+    const editor = (sheet && getEditorForSheet(sheet.id)) || getActiveEditor();
+    if (!editor || !sheet) return;
+    pushUndo();
+    const text = editor.value || "";
+    const existingCount = (text.match(new RegExp(`\\[${tagName}(?:\\s+\\d+)?\\]`, "gi")) || []).length;
+    const label = tagName === "Verse" || tagName === "Hook" ? `[${tagName} ${existingCount + 1}]` : `[${tagName}]`;
+
+    const pos = explicitPos != null ? explicitPos : (editor.selectionStart ?? text.length);
+    const before = text.slice(0, pos);
+    const after = text.slice(pos);
+    const prefix = before.length === 0 ? "" : before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+    const updated = before + prefix + label + "\n" + after;
+
+    sheet.lyricsText = updated;
+    editor.value = updated;
+    const nextPos = (before + prefix + label + "\n").length;
+    sheet.lastSelection = { selStart: nextPos, selEnd: nextPos };
+    syncPrimaryProjectFromSheets();
+    if (typeof editor.focus === "function") editor.focus();
+    if (typeof editor.setSelectionRange === "function") editor.setSelectionRange(nextPos, nextPos);
+    scheduleAutosave();
+  }
+
+  function lockSelectedLines(targetSheetId = null) {
+    if (!state.project) return;
+    const sheet = getSheetById(targetSheetId || state.activeSheetId) || getActiveSheet();
+    const editor = (sheet && getEditorForSheet(sheet.id)) || getActiveEditor();
+    if (!editor || !sheet) return;
+    const start = editor.selectionStart ?? 0;
+    const end = editor.selectionEnd ?? 0;
+    const text = editor.value || "";
+    if (!text.trim()) return;
+
+    const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    let lineEnd = text.indexOf("\n", end);
+    if (lineEnd === -1) lineEnd = text.length;
+
+    const chosen = text
+      .slice(lineStart, lineEnd)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^\[.+\]$/.test(l));
+
+    if (!chosen.length) return;
+    pushUndo();
+    const currentLocked = sheet.lockedLines || [];
+    for (const ln of chosen) {
+      if (!currentLocked.includes(ln)) currentLocked.push(ln);
+    }
+    sheet.lockedLines = currentLocked;
+    syncPrimaryProjectFromSheets();
+    renderLockedLines();
+    scheduleAutosave();
+  }
+
+  function computeLineInsertAnchor(editor) {
+    const val = editor?.value || "";
+    let selStart = Number.isFinite(editor?.selectionStart) ? editor.selectionStart : null;
+    let selEnd = Number.isFinite(editor?.selectionEnd) ? editor.selectionEnd : null;
+    const isFocused = typeof document !== "undefined" && document.activeElement === editor;
+    if (
+      !isFocused &&
+      (selStart === null || (selStart === 0 && (selEnd === null || selEnd === 0))) &&
+      state.lastEditorSelection &&
+      state.lastEditorSelection.selEnd > 0
+    ) {
+      selStart = Math.min(val.length, Math.max(0, state.lastEditorSelection.selStart));
+      selEnd = Math.min(val.length, Math.max(selStart, state.lastEditorSelection.selEnd ?? selStart));
+    }
+    if (selStart === null) selStart = val.length;
+    if (selEnd === null) selEnd = selStart;
+    const nextNl = val.indexOf("\n", selEnd);
+    const lineEnd = nextNl === -1 ? val.length : nextNl;
+    return {
+      selStart,
+      selEnd,
+      insertPos: lineEnd,
+      priorContext: val.slice(0, lineEnd),
+    };
+  }
+
+  function hideContextMenu() {
+    el("lyricContextMenu").classList.add("hidden");
+  }
+
+  function getMaxSetupWidth() {
+    const vw = Number(window.innerWidth) || 1280;
+    return Math.max(260, Math.min(680, Math.floor(vw * 0.56)));
+  }
+
+  function applySetupWidth(widthPx) {
+    const clamped = Math.round(Math.max(260, Math.min(getMaxSetupWidth(), Number(widthPx) || 260)));
+    state.setupWidth = clamped;
+    const layout = el("studioLayout");
+    if (layout && layout.style && typeof layout.style.setProperty === "function") {
+      layout.style.setProperty("--setup-width", `${clamped}px`);
+    }
+    if (typeof state.syncDockScrollbar === "function") {
+      state.syncDockScrollbar();
+    }
+    if (typeof state.syncResponsiveSheetLayout === "function") {
+      state.syncResponsiveSheetLayout();
+    }
+  }
+
+  const SETUP_VIEW_STORAGE_KEY = "songwriter_setup_view_state_v2";
+
+  function loadSavedSetupViewState() {
+    if (typeof localStorage !== "undefined") {
+      try {
+        const raw = localStorage.getItem(SETUP_VIEW_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            state.setupViewState = {
+              width: Number.isFinite(Number(parsed.width)) ? Number(parsed.width) : state.setupWidth || 260,
+              mainInstOpen: typeof parsed.mainInstOpen === "boolean" ? parsed.mainInstOpen : true,
+              refOpen: typeof parsed.refOpen === "boolean" ? parsed.refOpen : true,
+              imgOpen: typeof parsed.imgOpen === "boolean" ? parsed.imgOpen : true,
+              scrollTop: Number.isFinite(Number(parsed.scrollTop)) ? Number(parsed.scrollTop) : 0,
+            };
+            state.setupWidth = state.setupViewState.width;
+          }
+        }
+      } catch {}
+    }
+    return state.setupViewState;
+  }
+
+  function captureSetupViewState() {
+    const mainD = el("mainInstDetails");
+    const refD = el("refDetails");
+    const imgD = el("imgDetails");
+    const panel = el("panelSetup");
+    const prev = state.setupViewState || { width: 260, mainInstOpen: true, refOpen: true, imgOpen: true, scrollTop: 0 };
+    const next = {
+      width: state.setupWidth || prev.width || 260,
+      mainInstOpen: mainD ? Boolean(mainD.open) : prev.mainInstOpen,
+      refOpen: refD ? Boolean(refD.open) : prev.refOpen,
+      imgOpen: imgD ? Boolean(imgD.open) : prev.imgOpen,
+      scrollTop: state.setupOpen && panel ? Number(panel.scrollTop || 0) : prev.scrollTop || 0,
+    };
+    state.setupViewState = next;
+    if (typeof localStorage !== "undefined") {
+      try {
+        localStorage.setItem(SETUP_VIEW_STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+    }
+    return next;
+  }
+
+  function restoreSetupViewState() {
+    const snap = state.setupViewState || loadSavedSetupViewState();
+    const mainD = el("mainInstDetails");
+    const refD = el("refDetails");
+    const imgD = el("imgDetails");
+    const panel = el("panelSetup");
+    if (mainD) mainD.open = Boolean(snap.mainInstOpen);
+    if (refD) refD.open = Boolean(snap.refOpen);
+    if (imgD) imgD.open = Boolean(snap.imgOpen);
+    if (Number.isFinite(Number(snap.width))) {
+      state.setupWidth = Number(snap.width);
+    }
+    if (panel && Number.isFinite(Number(snap.scrollTop))) {
+      panel.scrollTop = Number(snap.scrollTop);
+    }
+  }
+
+  function applySetupVisibility() {
+    if (state.setupOpen) {
+      restoreSetupViewState();
+    }
+    el("studioLayout").classList.toggle("setup-collapsed", !state.setupOpen);
+    el("btnToggleSetup").setAttribute("aria-expanded", state.setupOpen ? "true" : "false");
+    const isNarrow = window.innerWidth <= 960;
+    el("drawerBackdrop").classList.toggle("hidden", !(isNarrow && state.setupOpen));
+    applySetupWidth(state.setupWidth);
+    if (state.setupOpen) {
+      const panel = el("panelSetup");
+      if (panel && state.setupViewState && Number.isFinite(Number(state.setupViewState.scrollTop))) {
+        panel.scrollTop = Number(state.setupViewState.scrollTop);
+      }
+    }
+    if (typeof state.syncResponsiveSheetLayout === "function") {
+      state.syncResponsiveSheetLayout();
+    }
+  }
+
+  async function refreshDiagnostics() {
+    try {
+      const diag = await apiJson("/api/diagnostics");
+      el("llamaBadge").textContent = diag.llama.state;
+
+      const tbody = el("diagTableBody");
+      tbody.innerHTML = "";
+      for (const c of diag.components) {
+        const tr = document.createElement("tr");
+        const td1 = document.createElement("td");
+        td1.textContent = c.name;
+        const td2 = document.createElement("td");
+        td2.textContent = c.status;
+        const td3 = document.createElement("td");
+        td3.textContent = c.detail;
+        tr.append(td1, td2, td3);
+        tbody.appendChild(tr);
+      }
+      el("diagReportPre").textContent = diag.text_report || "";
+      return diag;
+    } catch (err) {
+      el("llamaBadge").textContent = "Diagnostics unavailable";
+      return null;
+    }
+  }
+
+  function wireEvents() {
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hideContextMenu();
+        document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        el("tab-studio").classList.toggle("hidden", tab !== "studio");
+        el("tab-diagnostics").classList.toggle("hidden", tab !== "diagnostics");
+        if (tab === "diagnostics") refreshDiagnostics();
+      });
+    });
+
+    // Collapsible + right-edge draggable Song Setup with exact width/section/scroll memory
+    ["mainInstDetails", "refDetails", "imgDetails"].forEach((id) => {
+      const det = el(id);
+      if (det) {
+        det.addEventListener("toggle", () => {
+          captureSetupViewState();
+        });
+      }
+    });
+    const panelSetupEl = el("panelSetup");
+    if (panelSetupEl) {
+      panelSetupEl.addEventListener("scroll", () => {
+        if (state.setupOpen) captureSetupViewState();
+      });
+    }
+
+    el("btnToggleSetup").addEventListener("click", () => {
+      if (state.setupOpen) {
+        captureSetupViewState();
+        state.setupOpen = false;
+      } else {
+        state.setupOpen = true;
+      }
+      applySetupVisibility();
+    });
+    el("btnCloseSetup").addEventListener("click", () => {
+      captureSetupViewState();
+      state.setupOpen = false;
+      applySetupVisibility();
+    });
+    el("drawerBackdrop").addEventListener("click", () => {
+      captureSetupViewState();
+      state.setupOpen = false;
+      applySetupVisibility();
+    });
+    window.addEventListener("resize", () => {
+      applySetupVisibility();
+      if (state.dockMinimized && state.magicCirclePos) {
+        applyMagicCirclePos(state.magicCirclePos);
+      }
+    });
+
+    const setupHandle = el("setupResizeHandle");
+    if (setupHandle) {
+      let resizingSetup = false;
+      let startX = 0;
+      let startWidth = state.setupWidth || 260;
+
+      const xFromEv = (ev) =>
+        ev.touches && ev.touches.length ? ev.touches[0].clientX : Number(ev.clientX || 0);
+
+      const onSetupResizeStart = (ev) => {
+        if (!state.setupOpen || window.innerWidth <= 960) return;
+        if (ev.cancelable) ev.preventDefault();
+        resizingSetup = true;
+        startX = xFromEv(ev);
+        startWidth = state.setupWidth || 260;
+        if (document.body && document.body.classList) {
+          document.body.classList.add("is-resizing-setup");
+        }
+      };
+
+      const onSetupResizeMove = (ev) => {
+        if (!resizingSetup) return;
+        const dx = xFromEv(ev) - startX;
+        applySetupWidth(startWidth + dx);
+      };
+
+      const onSetupResizeEnd = () => {
+        if (!resizingSetup) return;
+        resizingSetup = false;
+        if (document.body && document.body.classList) {
+          document.body.classList.remove("is-resizing-setup");
+        }
+        captureSetupViewState();
+      };
+
+      setupHandle.addEventListener("mousedown", onSetupResizeStart);
+      setupHandle.addEventListener("touchstart", onSetupResizeStart, { passive: false });
+      document.addEventListener("mousemove", onSetupResizeMove);
+      document.addEventListener("touchmove", onSetupResizeMove, { passive: false });
+      document.addEventListener("mouseup", onSetupResizeEnd);
+      document.addEventListener("touchend", onSetupResizeEnd);
+    }
+
+    let typingSnapshotTimer = null;
+    let preTypingSnap = null;
+
+    let resizingSheetId = null;
+    let sheetStartX = 0;
+    let sheetStartY = 0;
+    let sheetStartWidth = 360;
+    let sheetStartHeight = 420;
+
+    let draggingSwapSheetId = null;
+    let swapStartX = 0;
+    let swapTriggeredDist = 0;
+
+    const getEffectiveSheetWidth = (sheet) => {
+      if (!sheet) return null;
+      const raw = state.lyricsPreviewFullscreen ? state.fullscreenSheetWidths?.[sheet.id] : sheet.width;
+      return Number.isFinite(raw) && raw > 0 ? raw : null;
+    };
+
+    const getEffectiveSharedHeight = () => {
+      const raw = state.lyricsPreviewFullscreen ? state.fullscreenSheetHeight : state.sharedSheetHeight;
+      return Number.isFinite(raw) && raw > 0 ? raw : null;
+    };
+
+    const getMaxSheetWidth = () => {
+      const stage = el("sheetsStage") || el("centerStage");
+      const rect = stage && typeof stage.getBoundingClientRect === "function" ? stage.getBoundingClientRect() : null;
+      const avail =
+        rect && rect.width > 200
+          ? Math.floor(rect.width - 24)
+          : stage && stage.clientWidth > 200
+          ? Math.floor(stage.clientWidth - 24)
+          : state.lyricsPreviewFullscreen
+          ? 1200
+          : 760;
+      const visCount = getVisibleSheets().length;
+      if (state.lyricsPreviewFullscreen) {
+        return Math.max(200, avail);
+      }
+      if (visCount <= 1) return Math.min(760, Math.max(200, avail));
+      return Math.max(320, Math.min(760, avail));
+    };
+
+    const xFromEv = (ev) =>
+      ev.touches && ev.touches.length ? ev.touches[0].clientX : Number(ev.clientX || 0);
+    const yFromEv = (ev) => {
+      if (ev && ev.touches && ev.touches.length) return Number(ev.touches[0].clientY);
+      return Number(ev?.clientY);
+    };
+
+    const applyResponsiveSheetLayout = () => {
+      const stage = el("sheetsStage");
+      const centerStage = el("centerStage");
+      const lyricCol = el("lyricColumn");
+      const visible = getVisibleSheets();
+      const stageRect =
+        stage && typeof stage.getBoundingClientRect === "function" ? stage.getBoundingClientRect() : null;
+      const centerRect =
+        centerStage && typeof centerStage.getBoundingClientRect === "function"
+          ? centerStage.getBoundingClientRect()
+          : null;
+      const availW =
+        stageRect && stageRect.width > 120
+          ? Math.floor(stageRect.width)
+          : centerRect && centerRect.width > 120
+          ? Math.max(200, Math.floor(centerRect.width - 48))
+          : Math.max(
+              260,
+              (Number(window.innerWidth) || 1280) -
+                (!state.lyricsPreviewFullscreen && state.setupOpen ? state.setupWidth || 260 : 0) -
+                64
+            );
+
+      const activeSharedH = getEffectiveSharedHeight();
+      const hasSharedH = Number.isFinite(activeSharedH) && activeSharedH > 0;
+      if (stage?.classList) {
+        stage.classList.toggle("single-sheet", visible.length <= 1);
+        stage.classList.toggle("has-custom-height", hasSharedH);
+      }
+
+      if (visible.length <= 1) {
+        const sh = visible[0];
+        const explicitW = getEffectiveSheetWidth(sh);
+        const clampedSingleW = explicitW ? Math.min(explicitW, Math.max(200, availW)) : null;
+        if (lyricCol?.style) {
+          lyricCol.style.maxWidth = clampedSingleW
+            ? `${clampedSingleW}px`
+            : state.lyricsPreviewFullscreen
+            ? "960px"
+            : "";
+        }
+        if (sh) {
+          const dom = state.sheetDomMap?.[sh.id];
+          if (dom?.card?.style) {
+            dom.card.style.width = clampedSingleW ? `${clampedSingleW}px` : "";
+            dom.card.style.flex = clampedSingleW ? "0 1 auto" : "";
+            dom.card.style.maxWidth = "100%";
+            dom.card.style.height = hasSharedH ? `${activeSharedH}px` : "";
+          }
+        }
+        return;
+      }
+
+      if (lyricCol?.style) {
+        lyricCol.style.maxWidth = "100%";
+      }
+      const gapTotal = 10 * Math.max(0, visible.length - 1);
+      const availCardsW = Math.max(120, availW - gapTotal);
+      const fallbackPrefW = Math.min(
+        state.lyricsPreviewFullscreen ? 680 : 420,
+        Math.max(180, Math.floor(availCardsW / Math.max(1, visible.length)))
+      );
+      const prefWidths = visible.map((s) => {
+        const w = getEffectiveSheetWidth(s);
+        return Number.isFinite(w) && w > 0 ? w : fallbackPrefW;
+      });
+      const sumPrefW = prefWidths.reduce((a, b) => a + b, 0);
+      const fitScale = sumPrefW > availCardsW ? availCardsW / sumPrefW : 1;
+
+      visible.forEach((sh, i) => {
+        const dom = state.sheetDomMap?.[sh.id];
+        if (!dom?.card?.style) return;
+        const prefW = prefWidths[i];
+        const scaledW = Math.max(80, Math.floor(prefW * fitScale));
+        dom.card.style.width = `${prefW}px`;
+        dom.card.style.flex = `0 1 ${prefW}px`;
+        dom.card.style.maxWidth = fitScale < 1 ? `${scaledW}px` : "100%";
+        dom.card.style.height = hasSharedH ? `${activeSharedH}px` : "";
+      });
+    };
+    state.syncResponsiveSheetLayout = applyResponsiveSheetLayout;
+
+    const syncActiveCardHighlight = () => {
+      for (const sh of state.sheets || []) {
+        const d = state.sheetDomMap?.[sh.id];
+        if (d?.card?.classList) {
+          d.card.classList.toggle("active", sh.id === state.activeSheetId && !sh.minimized);
+        }
+      }
+    };
+
+    const openContextMenuForSheet = (sheetId, e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      state.activeSheetId = sheetId;
+      state.contextTargetSheetId = sheetId;
+      const sheet = getSheetById(sheetId);
+      const ed = getEditorForSheet(sheetId);
+      if (!ed) return;
+      if (sheet && typeof ed.value === "string" && ed.value !== (sheet.lyricsText || "")) {
+        sheet.lyricsText = ed.value;
+      }
+      setTimeout(() => {
+        const anchor = computeLineInsertAnchor(ed);
+        state.contextCursorPos = anchor;
+        const hasSel = anchor.selEnd > anchor.selStart;
+        el("ctxCut").disabled = !hasSel;
+        el("ctxCopy").disabled = !hasSel;
+        el("ctxRewriteSelection").disabled = !hasSel;
+
+        const menu = el("lyricContextMenu");
+        menu.classList.remove("hidden");
+        const menuW = menu.offsetWidth || 215;
+        const menuH = menu.offsetHeight || 380;
+        const maxX = Math.max(8, (Number(window.innerWidth) || 1280) - menuW - 8);
+        const maxY = Math.max(8, (Number(window.innerHeight) || 800) - menuH - 8);
+        menu.style.left = `${Math.max(8, Math.min(Number(e?.clientX || 0), maxX))}px`;
+        menu.style.top = `${Math.max(8, Math.min(Number(e?.clientY || 0), maxY))}px`;
+        if (sheet) syncActiveCardHighlight();
+      }, 0);
+    };
+
+    const bindSheetEvents = (sheetId, dom) => {
+      if (!dom || dom.bound) return;
+      dom.bound = true;
+      const ed = dom.textarea;
+      const captureSheetSelection = () => {
+        const sh = getSheetById(sheetId);
+        if (!sh || !ed) return;
+        if (Number.isFinite(ed.selectionStart)) {
+          const sel = {
+            selStart: ed.selectionStart,
+            selEnd: Number.isFinite(ed.selectionEnd) ? ed.selectionEnd : ed.selectionStart,
+          };
+          sh.lastSelection = sel;
+          if (sheetId === state.activeSheetId) {
+            state.lastEditorSelection = sel;
+          }
+        }
+      };
+      const activateThisSheet = () => {
+        const prev = state.activeSheetId;
+        state.activeSheetId = sheetId;
+        captureSheetSelection();
+        if (prev !== sheetId) {
+          syncActiveCardHighlight();
+          renderLockedLines();
+        }
+      };
+      ["focus", "click"].forEach((evt) => {
+        ed.addEventListener(evt, activateThisSheet);
+      });
+      ["keyup", "mouseup", "select", "blur"].forEach((evt) => {
+        ed.addEventListener(evt, captureSheetSelection);
+      });
+      ed.addEventListener("input", () => {
+        state.activeSheetId = sheetId;
+        captureSheetSelection();
+        const sh = getSheetById(sheetId);
+        if (!state.project || !sh) return;
+        if (!preTypingSnap) preTypingSnap = snapshotEditor();
+        sh.lyricsText = ed.value;
+        syncPrimaryProjectFromSheets();
+        clearTimeout(typingSnapshotTimer);
+        typingSnapshotTimer = setTimeout(() => {
+          if (preTypingSnap) {
+            state.undoStack.push(preTypingSnap);
+            if (state.undoStack.length > 60) state.undoStack.shift();
+            state.redoStack = [];
+            updateHistoryButtons();
+          }
+          preTypingSnap = null;
+        }, 600);
+        scheduleAutosave();
+      });
+      ed.addEventListener("contextmenu", (e) => openContextMenuForSheet(sheetId, e));
+
+      if (dom.resizeBtn) {
+        const onStartResize = (ev) => {
+          if (ev.cancelable) ev.preventDefault();
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const sh = getSheetById(sheetId);
+          const rect =
+            dom.card && typeof dom.card.getBoundingClientRect === "function"
+              ? dom.card.getBoundingClientRect()
+              : null;
+          const effectiveW = getEffectiveSheetWidth(sh);
+          const effectiveH = getEffectiveSharedHeight();
+          sheetStartWidth =
+            rect && rect.width > 0
+              ? rect.width
+              : effectiveW
+              ? effectiveW
+              : getVisibleSheets().length === 1
+              ? state.lyricsPreviewFullscreen
+                ? 960
+                : 760
+              : 360;
+          sheetStartHeight =
+            rect && rect.height > 0
+              ? rect.height
+              : effectiveH
+              ? effectiveH
+              : 420;
+          sheetStartX = xFromEv(ev);
+          sheetStartY = yFromEv(ev);
+          resizingSheetId = sheetId;
+          if (document.body?.classList) {
+            document.body.classList.add("is-resizing-lyric-width");
+          }
+        };
+        dom.resizeBtn.addEventListener("mousedown", onStartResize);
+        dom.resizeBtn.addEventListener("touchstart", onStartResize, { passive: false });
+      }
+
+      if (dom.bar) {
+        const onStartSwap = (ev) => {
+          if (getVisibleSheets().length < 2) return;
+          const target = ev.target;
+          if (target && dom.actions && (target === dom.minBtn || target === dom.delBtn || dom.actions.contains?.(target))) {
+            return;
+          }
+          if (ev.cancelable) ev.preventDefault();
+          draggingSwapSheetId = sheetId;
+          swapStartX = xFromEv(ev);
+          swapTriggeredDist = 0;
+        };
+        dom.bar.addEventListener("mousedown", onStartSwap);
+        dom.bar.addEventListener("touchstart", onStartSwap, { passive: false });
+      }
+
+      if (dom.minBtn) {
+        dom.minBtn.addEventListener("click", (ev) => {
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          minimizeSheetById(sheetId);
+        });
+      }
+      if (dom.delBtn) {
+        dom.delBtn.addEventListener("click", (ev) => {
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          deleteSheetById(sheetId);
+        });
+      }
+    };
+
+    const ensureSheetDom = (sheet) => {
+      if (!sheet) return null;
+      if (state.sheetDomMap[sheet.id]) {
+        return state.sheetDomMap[sheet.id];
+      }
+      if (sheet.id === "sheet-1") {
+        const card = el("sheetCard-sheet-1");
+        const bar = el("sheetBar-sheet-1");
+        const textarea = el("lyricsEditor");
+        const resizeBtn = el("lyricWidthResizeHandle");
+        const minBtn = card ? card.querySelector?.(".sheet-min-btn") || document.querySelectorAll?.(`.sheet-min-btn[data-sheet-id="sheet-1"]`)?.[0] : null;
+        const delBtn = card ? card.querySelector?.(".sheet-del-btn") || document.querySelectorAll?.(`.sheet-del-btn[data-sheet-id="sheet-1"]`)?.[0] : null;
+        const actions = card ? card.querySelector?.(".sheet-card-actions") : null;
+        const dom = {
+          card,
+          bar,
+          title: bar?.children?.[0] || null,
+          actions,
+          minBtn,
+          delBtn,
+          textarea,
+          resizeBtn,
+          bound: false,
+        };
+        state.sheetDomMap[sheet.id] = dom;
+        bindSheetEvents(sheet.id, dom);
+        return dom;
+      }
+
+      const card = document.createElement("div");
+      card.id = `sheetCard-${sheet.id}`;
+      card.className = "sheet-card";
+      card.setAttribute("data-sheet-id", sheet.id);
+
+      const bar = document.createElement("div");
+      bar.id = `sheetBar-${sheet.id}`;
+      bar.className = "sheet-card-bar";
+      bar.title = "Drag left or right to swap sheet position";
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "sheet-card-title";
+      titleSpan.textContent = `Sheet ${sheet.sheetNumber}`;
+
+      const actions = document.createElement("div");
+      actions.className = "sheet-card-actions";
+
+      const minBtn = document.createElement("button");
+      minBtn.id = `sheetMinBtn-${sheet.id}`;
+      minBtn.type = "button";
+      minBtn.className = "sheet-card-btn sheet-min-btn";
+      minBtn.setAttribute("data-sheet-id", sheet.id);
+      minBtn.title = "Minimize sheet";
+      minBtn.setAttribute("aria-label", `Minimize Sheet ${sheet.sheetNumber}`);
+      minBtn.textContent = "−";
+
+      const delBtn = document.createElement("button");
+      delBtn.id = `sheetDelBtn-${sheet.id}`;
+      delBtn.type = "button";
+      delBtn.className = "sheet-card-btn sheet-del-btn";
+      delBtn.setAttribute("data-sheet-id", sheet.id);
+      delBtn.title = "Delete sheet";
+      delBtn.setAttribute("aria-label", `Delete Sheet ${sheet.sheetNumber}`);
+      delBtn.textContent = "×";
+
+      actions.append(minBtn, delBtn);
+      bar.append(titleSpan, actions);
+
+      const wrap = document.createElement("div");
+      wrap.className = "editor-wrap";
+
+      const textarea = document.createElement("textarea");
+      textarea.id = `lyricsEditor-${sheet.id}`;
+      textarea.className = "lyrics-textarea";
+      textarea.setAttribute("data-sheet-id", sheet.id);
+      textarea.setAttribute("aria-label", `Sheet ${sheet.sheetNumber} lyrics editor`);
+      textarea.placeholder = el("lyricsEditor")?.placeholder || "";
+      textarea.value = sheet.lyricsText || "";
+
+      const resizeBtn = document.createElement("button");
+      resizeBtn.id = `lyricWidthResizeHandle-${sheet.id}`;
+      resizeBtn.type = "button";
+      resizeBtn.className = "lyric-width-resize-handle";
+      resizeBtn.setAttribute("data-sheet-id", sheet.id);
+      resizeBtn.title = `Drag left/right to resize Sheet ${sheet.sheetNumber} width, or up/down to resize all sheets' height`;
+      resizeBtn.setAttribute("aria-label", `Resize Sheet ${sheet.sheetNumber} width`);
+      resizeBtn.innerHTML =
+        '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><line x1="12" y1="4" x2="4" y2="12" stroke="#f4f4f5" stroke-width="1.35" stroke-linecap="round" /><line x1="12" y1="8.5" x2="8.5" y2="12" stroke="#f4f4f5" stroke-width="1.35" stroke-linecap="round" /></svg>';
+
+      wrap.append(textarea, resizeBtn);
+      card.append(bar, wrap);
+
+      const dom = {
+        card,
+        bar,
+        title: titleSpan,
+        actions,
+        minBtn,
+        delBtn,
+        textarea,
+        resizeBtn,
+        bound: false,
+      };
+      state.sheetDomMap[sheet.id] = dom;
+      bindSheetEvents(sheet.id, dom);
+      return dom;
+    };
+
+    renderSheetsStage = function renderSheetsStageImpl() {
+      const stage = el("sheetsStage");
+      const lyricCol = el("lyricColumn");
+      const badge = el("sheetCountBadge");
+      const addBtn = el("btnAddLyricSheet");
+      const visible = getVisibleSheets();
+      const minimized = (state.sheets || []).filter((s) => s.minimized);
+
+      if (badge) {
+        badge.textContent = `${visible.length}/3`;
+      }
+      if (addBtn) {
+        addBtn.disabled = visible.length >= 3 && minimized.length === 0;
+        addBtn.title =
+          minimized.length > 0
+            ? "Restore minimized lyrics sheet"
+            : visible.length >= 3
+            ? "Maximum 3 lyrics sheets displayed"
+            : "Add another lyrics sheet side-by-side";
+      }
+      if (stage) {
+        stage.classList.toggle("single-sheet", visible.length <= 1);
+        stage.innerHTML = "";
+      }
+      if (lyricCol && lyricCol.style) {
+        if (visible.length <= 1) {
+          const singleW = getEffectiveSheetWidth(visible[0]);
+          lyricCol.style.maxWidth = Number.isFinite(singleW) && singleW > 0 ? `${singleW}px` : state.lyricsPreviewFullscreen ? "960px" : "";
+        } else {
+          lyricCol.style.maxWidth = "100%";
+        }
+      }
+
+      for (const sh of state.sheets || []) {
+        const dom = ensureSheetDom(sh);
+        if (!dom) continue;
+        if (dom.textarea && dom.textarea.value !== (sh.lyricsText || "")) {
+          dom.textarea.value = sh.lyricsText || "";
+        }
+        if (dom.title) {
+          dom.title.textContent = `Sheet ${sh.sheetNumber}`;
+        }
+        if (dom.card) {
+          dom.card.classList.toggle("hidden", Boolean(sh.minimized));
+          dom.card.classList.toggle("active", sh.id === state.activeSheetId && !sh.minimized);
+          if (dom.card.style) {
+            const effW = getEffectiveSheetWidth(sh);
+            if (visible.length <= 1) {
+              dom.card.style.width = Number.isFinite(effW) && effW > 0 ? `${effW}px` : "";
+            } else {
+              dom.card.style.width = `${Number.isFinite(effW) && effW > 0 ? effW : state.lyricsPreviewFullscreen ? 680 : 420}px`;
+            }
+          }
+          if (stage) stage.appendChild(dom.card);
+        }
+        if (dom.bar) {
+          dom.bar.classList.toggle("hidden", visible.length < 2);
+        }
+      }
+
+      for (const knownId of Object.keys(state.sheetDomMap)) {
+        if (!state.sheets.some((s) => s.id === knownId) && knownId !== "sheet-1") {
+          delete state.sheetDomMap[knownId];
+        }
+      }
+      applyResponsiveSheetLayout();
+    };
+
+    function minimizeSheetById(sheetId) {
+      if (getVisibleSheets().length < 2) return;
+      const sh = getSheetById(sheetId);
+      if (!sh || sh.minimized) return;
+      pushUndo();
+      sh.minimized = true;
+      sh.minimizedAt = Date.now();
+      if (state.activeSheetId === sheetId) {
+        const rem = getVisibleSheets();
+        state.activeSheetId = rem[0]?.id || state.sheets[0]?.id || "sheet-1";
+      }
+      syncPrimaryProjectFromSheets();
+      renderSheetsStage();
+      renderLockedLines();
+      scheduleAutosave();
+    }
+
+    function deleteSheetById(sheetId) {
+      if (getVisibleSheets().length < 2) return;
+      const idx = (state.sheets || []).findIndex((s) => s.id === sheetId);
+      if (idx === -1) return;
+      pushUndo();
+      state.sheets.splice(idx, 1);
+      if (state.activeSheetId === sheetId) {
+        const rem = getVisibleSheets();
+        state.activeSheetId = rem[0]?.id || state.sheets[0]?.id || "sheet-1";
+      }
+      syncPrimaryProjectFromSheets();
+      renderSheetsStage();
+      renderLockedLines();
+      scheduleAutosave();
+    }
+
+    function handleAddOrRestoreSheet() {
+      const minimizedList = (state.sheets || [])
+        .filter((s) => s.minimized)
+        .sort((a, b) => (b.minimizedAt || 0) - (a.minimizedAt || 0));
+      if (minimizedList.length > 0) {
+        pushUndo();
+        const target = minimizedList[0];
+        target.minimized = false;
+        target.minimizedAt = null;
+        state.activeSheetId = target.id;
+        syncPrimaryProjectFromSheets();
+        renderSheetsStage();
+        renderLockedLines();
+        scheduleAutosave();
+        return;
+      }
+
+      const visible = getVisibleSheets();
+      if (visible.length >= 3) return;
+      pushUndo();
+
+      const mainSheet = getSheetById("sheet-1") || visible[0];
+      const mainDom = mainSheet ? state.sheetDomMap[mainSheet.id] : null;
+      const mainRect =
+        mainDom?.card && typeof mainDom.card.getBoundingClientRect === "function"
+          ? mainDom.card.getBoundingClientRect()
+          : null;
+      const inheritedNormalWidth =
+        mainSheet && Number.isFinite(mainSheet.width) && mainSheet.width > 0
+          ? mainSheet.width
+          : !state.lyricsPreviewFullscreen && mainRect && mainRect.width > 0
+          ? Math.round(mainRect.width)
+          : 360;
+
+      const usedNums = new Set((state.sheets || []).map((s) => Number(s.sheetNumber)));
+      let nextNum = 2;
+      for (const n of [1, 2, 3]) {
+        if (!usedNums.has(n)) {
+          nextNum = n;
+          break;
+        }
+      }
+      const nextId = `sheet-${nextNum}`;
+      const newSheet = {
+        id: nextId,
+        sheetNumber: nextNum,
+        lyricsText: "",
+        lockedLines: [],
+        width: inheritedNormalWidth,
+        minimized: false,
+        minimizedAt: null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      };
+      if (state.lyricsPreviewFullscreen) {
+        const fsMainW = mainSheet ? state.fullscreenSheetWidths?.[mainSheet.id] : null;
+        if (Number.isFinite(fsMainW) && fsMainW > 0) {
+          state.fullscreenSheetWidths[nextId] = fsMainW;
+          persistFullscreenSheetsToLocalStorage();
+        }
+      } else if (mainSheet && (!Number.isFinite(mainSheet.width) || mainSheet.width <= 0)) {
+        mainSheet.width = inheritedNormalWidth;
+      }
+      state.sheets.push(newSheet);
+      state.activeSheetId = nextId;
+      syncPrimaryProjectFromSheets();
+      renderSheetsStage();
+      renderLockedLines();
+      const newEd = getEditorForSheet(nextId);
+      if (newEd && typeof newEd.focus === "function") newEd.focus();
+      scheduleAutosave();
+    }
+
+    el("btnAddLyricSheet")?.addEventListener("click", handleAddOrRestoreSheet);
+
+    const onStagePointerMove = (ev) => {
+      if (resizingSheetId) {
+        const sh = getSheetById(resizingSheetId);
+        if (!sh) return;
+        const vis = getVisibleSheets();
+        const hasX = Boolean(ev.touches?.length) || Number.isFinite(ev.clientX);
+        const dx = hasX ? xFromEv(ev) - sheetStartX : 0;
+        if (hasX && Math.abs(dx) >= 1) {
+          const mult = vis.length === 1 ? 2 : 1;
+          const maxW = getMaxSheetWidth();
+          const clamped = Math.round(Math.max(200, Math.min(maxW, sheetStartWidth + dx * mult)));
+          if (state.lyricsPreviewFullscreen) {
+            state.fullscreenSheetWidths = { ...(state.fullscreenSheetWidths || {}), [sh.id]: clamped };
+          } else {
+            sh.width = clamped;
+          }
+        }
+        const curY = yFromEv(ev);
+        const hasY = Number.isFinite(curY) && Number.isFinite(sheetStartY);
+        const dy = hasY ? curY - sheetStartY : 0;
+        if (hasY && Math.abs(dy) >= 2) {
+          const clampedH = Math.round(Math.max(150, Math.min(1200, sheetStartHeight + dy)));
+          if (state.lyricsPreviewFullscreen) {
+            state.fullscreenSheetHeight = clampedH;
+          } else {
+            state.sharedSheetHeight = clampedH;
+          }
+        }
+        applyResponsiveSheetLayout();
+        return;
+      }
+
+      if (draggingSwapSheetId) {
+        const curX = xFromEv(ev);
+        const visible = getVisibleSheets();
+        const curVisIdx = visible.findIndex((s) => s.id === draggingSwapSheetId);
+        if (curVisIdx === -1 || visible.length < 2) return;
+
+        let swapTargetIdx = -1;
+        for (let i = 0; i < visible.length; i++) {
+          if (i === curVisIdx) continue;
+          const dom = state.sheetDomMap[visible[i].id];
+          const rect =
+            dom?.card && typeof dom.card.getBoundingClientRect === "function"
+              ? dom.card.getBoundingClientRect()
+              : null;
+          if (rect && rect.width > 0) {
+            const center = rect.left + rect.width / 2;
+            if ((i < curVisIdx && curX < center) || (i > curVisIdx && curX > center)) {
+              swapTargetIdx = i;
+              break;
+            }
+          }
+        }
+        if (swapTargetIdx === -1) {
+          const dx = curX - swapStartX;
+          if (dx > 50 && curVisIdx + 1 < visible.length && swapTriggeredDist <= 0) {
+            swapTargetIdx = curVisIdx + 1;
+            swapTriggeredDist = 1;
+            swapStartX = curX;
+          } else if (dx < -50 && curVisIdx - 1 >= 0 && swapTriggeredDist >= 0) {
+            swapTargetIdx = curVisIdx - 1;
+            swapTriggeredDist = -1;
+            swapStartX = curX;
+          }
+        }
+        if (swapTargetIdx !== -1) {
+          const idA = visible[curVisIdx].id;
+          const idB = visible[swapTargetIdx].id;
+          const idxA = state.sheets.findIndex((s) => s.id === idA);
+          const idxB = state.sheets.findIndex((s) => s.id === idB);
+          if (idxA !== -1 && idxB !== -1) {
+            const tmp = state.sheets[idxA];
+            state.sheets[idxA] = state.sheets[idxB];
+            state.sheets[idxB] = tmp;
+            persistSheetsToLocalStorage();
+            renderSheetsStage();
+          }
+        }
+      }
+    };
+
+    const onStagePointerEnd = () => {
+      if (resizingSheetId) {
+        resizingSheetId = null;
+        if (document.body?.classList) {
+          document.body.classList.remove("is-resizing-lyric-width");
+        }
+        if (state.lyricsPreviewFullscreen) {
+          persistFullscreenSheetsToLocalStorage();
+        } else {
+          persistSheetsToLocalStorage();
+        }
+      }
+      if (draggingSwapSheetId) {
+        draggingSwapSheetId = null;
+        swapTriggeredDist = 0;
+      }
+    };
+
+    document.addEventListener("mousemove", onStagePointerMove);
+    document.addEventListener("touchmove", onStagePointerMove, { passive: false });
+    document.addEventListener("mouseup", onStagePointerEnd);
+    document.addEventListener("touchend", onStagePointerEnd);
+
+    // Ensure initial Sheet 1 & Sheet 2 DOM are wired immediately
+    for (const sh of state.sheets || []) {
+      ensureSheetDom(sh);
+    }
+
+    document.addEventListener("click", (e) => {
+      const menu = el("lyricContextMenu");
+      if (!menu.classList.contains("hidden") && !menu.contains(e.target)) {
+        hideContextMenu();
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (state.artworkModalEditingField) {
+          state.artworkModalEditingField = null;
+          renderArtworkModalMeta();
+          e.stopPropagation();
+          return;
+        }
+        if (state.lyricsPreviewFullscreen) {
+          setLyricsPreviewFullscreen(false);
+        }
+        hideContextMenu();
+        closeArtworkModal();
+        closeLyricistModal();
+        return;
+      }
+
+      if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        const active = document.activeElement;
+        const activeTag = String(active?.tagName || "").toUpperCase();
+        if (
+          activeTag === "INPUT" ||
+          activeTag === "TEXTAREA" ||
+          activeTag === "SELECT" ||
+          active?.isContentEditable
+        ) {
+          return;
+        }
+        if (state.artworkHoverTarget === "thumb" || state.artworkHoverTarget === "full") {
+          const cur = state.artworkCrop || { zoom: 1, panX: 0, panY: 0 };
+          if (cur.zoom > 1) {
+            if (e.preventDefault) e.preventDefault();
+            const step = 0.06;
+            const dx = e.key === "ArrowLeft" ? step : e.key === "ArrowRight" ? -step : 0;
+            const dy = e.key === "ArrowUp" ? step : e.key === "ArrowDown" ? -step : 0;
+            setArtworkCrop(cur.zoom, (cur.panX || 0) + dx, (cur.panY || 0) + dy, true);
+          }
+        }
+      }
+    });
+
+    async function writeClipboardText(txt, edOverride = null) {
+      state.internalClipboard = txt;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(txt);
+          return;
+        }
+      } catch {}
+      try {
+        (edOverride || getActiveEditor())?.focus();
+        document.execCommand("copy");
+      } catch {}
+    }
+
+    const getCtxTarget = () => {
+      const tid = state.contextTargetSheetId || state.activeSheetId;
+      const sh = getSheetById(tid) || getActiveSheet();
+      const ed = (sh && getEditorForSheet(sh.id)) || getActiveEditor();
+      return { sheet: sh, editor: ed };
+    };
+
+    el("ctxCut").addEventListener("click", async () => {
+      hideContextMenu();
+      if (!state.project) return;
+      const { sheet, editor: targetEd } = getCtxTarget();
+      if (!sheet || !targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      if (anchor.selEnd <= anchor.selStart) return;
+      const current = targetEd.value;
+      const selected = current.slice(anchor.selStart, anchor.selEnd);
+      pushUndo();
+      await writeClipboardText(selected, targetEd);
+      const updated = current.slice(0, anchor.selStart) + current.slice(anchor.selEnd);
+      sheet.lyricsText = updated;
+      targetEd.value = updated;
+      syncPrimaryProjectFromSheets();
+      targetEd.focus();
+      targetEd.setSelectionRange(anchor.selStart, anchor.selStart);
+      scheduleAutosave();
+    });
+
+    el("ctxCopy").addEventListener("click", async () => {
+      hideContextMenu();
+      const { editor: targetEd } = getCtxTarget();
+      if (!targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      if (anchor.selEnd <= anchor.selStart) return;
+      const selected = targetEd.value.slice(anchor.selStart, anchor.selEnd);
+      targetEd.focus();
+      targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+      await writeClipboardText(selected, targetEd);
+    });
+
+    el("ctxPaste").addEventListener("click", async () => {
+      hideContextMenu();
+      if (!state.project) return;
+      const { sheet, editor: targetEd } = getCtxTarget();
+      if (!sheet || !targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      let pasteText = "";
+      let readFromBrowser = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+          pasteText = await navigator.clipboard.readText();
+          readFromBrowser = true;
+        }
+      } catch {
+        readFromBrowser = false;
+      }
+      if ((!readFromBrowser || !pasteText) && state.internalClipboard) {
+        pasteText = state.internalClipboard;
+      }
+      if (!pasteText) {
+        targetEd.focus();
+        targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+        if (!readFromBrowser) {
+          setSaveStatus("Clipboard access blocked; use Ctrl+V");
+        }
+        return;
+      }
+      state.internalClipboard = pasteText;
+      pushUndo();
+      const current = targetEd.value;
+      const updated = current.slice(0, anchor.selStart) + pasteText + current.slice(anchor.selEnd);
+      const nextCaret = anchor.selStart + pasteText.length;
+      sheet.lyricsText = updated;
+      targetEd.value = updated;
+      syncPrimaryProjectFromSheets();
+      targetEd.focus();
+      targetEd.setSelectionRange(nextCaret, nextCaret);
+      scheduleAutosave();
+    });
+
+    el("ctxSelectAll").addEventListener("click", () => {
+      hideContextMenu();
+      const { editor: targetEd } = getCtxTarget();
+      if (!targetEd) return;
+      targetEd.focus();
+      targetEd.setSelectionRange(0, targetEd.value.length);
+    });
+
+    el("ctxGenerateNext").addEventListener("click", () => {
+      hideContextMenu();
+      const { sheet, editor: targetEd } = getCtxTarget();
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      requestAi("next_line", {
+        ...anchor,
+        sheetId: sheet?.id || state.activeSheetId,
+        buttonLabel: "Generate next line",
+        instruction: "Generate next line",
+      });
+    });
+    el("ctxRewriteSelection").addEventListener("click", () => {
+      hideContextMenu();
+      const { sheet, editor: targetEd } = getCtxTarget();
+      if (!targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      targetEd.focus();
+      targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+      requestAi("rewrite", {
+        ...anchor,
+        sheetId: sheet?.id || state.activeSheetId,
+        buttonLabel: "Rewrite Selection",
+        instruction: "Rewrite Selection",
+      });
+    });
+    el("ctxSuggestRhymes").addEventListener("click", () => {
+      hideContextMenu();
+      const { sheet, editor: targetEd } = getCtxTarget();
+      if (!targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      targetEd.focus();
+      targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+      requestAi("rhymes", {
+        ...anchor,
+        sheetId: sheet?.id || state.activeSheetId,
+        buttonLabel: "Suggest Rhymes",
+        instruction: "Suggest Rhymes",
+      });
+    });
+    el("ctxLockLine").addEventListener("click", () => {
+      hideContextMenu();
+      const { sheet, editor: targetEd } = getCtxTarget();
+      if (!targetEd) return;
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      targetEd.focus();
+      targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+      lockSelectedLines(sheet?.id || state.activeSheetId);
+    });
+    document.querySelectorAll(".ctx-insert-tag").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hideContextMenu();
+        const { sheet } = getCtxTarget();
+        insertSectionTag(
+          btn.dataset.tag,
+          state.contextCursorPos?.insertPos ?? null,
+          sheet?.id || state.activeSheetId
+        );
+      });
+    });
+
+    function setLyricsPreviewFullscreen(enabled) {
+      const next = Boolean(enabled);
+      state.lyricsPreviewFullscreen = next;
+      if (document.body?.classList) {
+        document.body.classList.toggle("is-lyrics-fullscreen", next);
+      }
+      const btn = el("btnLyricsPreview");
+      if (btn) {
+        btn.setAttribute("aria-pressed", next ? "true" : "false");
+        btn.title = next ? "Exit fullscreen lyrics Preview" : "Preview displayed lyrics sheets fullscreen";
+        if (btn.classList) btn.classList.toggle("is-active", next);
+      }
+      if (typeof renderSheetsStage === "function") renderSheetsStage();
+      if (typeof state.syncResponsiveSheetLayout === "function") state.syncResponsiveSheetLayout();
+    }
+
+    el("btnUndo").addEventListener("click", performUndo);
+    el("btnRedo").addEventListener("click", performRedo);
+    el("btnSave").addEventListener("click", () => saveCurrentProject(false));
+    el("btnLockSelection").addEventListener("click", () => lockSelectedLines());
+    el("btnLyricsPreview")?.addEventListener("click", () => {
+      setLyricsPreviewFullscreen(!state.lyricsPreviewFullscreen);
+    });
+    el("btnExportTxt").addEventListener("click", () => {
+      if (!state.project) return;
+      window.location.href = `/api/projects/${state.project.id}/export`;
+    });
+
+    document.querySelectorAll(".sec-insert-btn").forEach((btn) => {
+      btn.addEventListener("click", () => insertSectionTag(btn.dataset.tag));
+    });
+
+    // Lyricist modal & dropdown bar controls
+    el("btnOpenLyricist")?.addEventListener("click", () => openLyricistModal("list"));
+    el("btnCloseLyricistModal")?.addEventListener("click", closeLyricistModal);
+    el("lyricistModal")?.addEventListener("click", (e) => {
+      if (e.target === el("lyricistModal")) closeLyricistModal();
+    });
+    el("btnStartCreateLyricist")?.addEventListener("click", () => openLyricistModal("form", null));
+    el("btnLyricistBack")?.addEventListener("click", () => openLyricistModal("list"));
+
+    el("inputLyricistName")?.addEventListener("input", updateLyricistFormState);
+    el("inputLyricistName")?.addEventListener("change", updateLyricistFormState);
+    el("inputLyricistPersonality")?.addEventListener("input", updateLyricistFormState);
+    el("inputLyricistPersonality")?.addEventListener("change", updateLyricistFormState);
+    el("btnPersonalityHelp")?.addEventListener("click", () => {
+      el("personalityHelpBox")?.classList.toggle("hidden");
+    });
+
+    el("btnBrowseLyricist")?.addEventListener("click", openBrowseSubView);
+    el("btnBrowseBack")?.addEventListener("click", () => showLyricistSubView("form"));
+    el("btnBrowseTabLyrics")?.addEventListener("click", () => {
+      state.browseTab = "lyrics";
+      renderBrowseCandidates();
+    });
+    el("btnBrowseTabSongs")?.addEventListener("click", () => {
+      state.browseTab = "songs";
+      renderBrowseCandidates();
+    });
+    el("inputBrowseSearch")?.addEventListener("input", (e) => {
+      state.browseSearch = String(e.target.value || "");
+      renderBrowseCandidates();
+    });
+    el("btnBrowseUploadFiles")?.addEventListener("click", () => {
+      el("inputLyricistTxtFiles")?.click();
+    });
+    el("btnAddOrWriteNewLyrics")?.addEventListener("click", () => {
+      openNewLyricsSubView(null, "browse");
+    });
+    el("inputLyricistTxtFiles")?.addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      await ingestLyricistFiles(files);
+      e.target.value = "";
+    });
+
+    const wireDropTarget = (node) => {
+      if (!node) return;
+      node.addEventListener("dragover", (e) => {
+        e.preventDefault();
+      });
+      node.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length > 0) {
+          await ingestLyricistFiles(files);
+          if (node === el("lyricistNewLyricsView") || node === el("inputNewRefText")) {
+            showLyricistSubView("browse");
+          }
+        }
+      });
+    };
+    wireDropTarget(el("lyricistBrowseView"));
+    wireDropTarget(el("lyricistNewLyricsView"));
+
+    el("btnBrowseConfirmApply")?.addEventListener("click", () => {
+      const errEl = el("browseLyricsError");
+      const chosen = (state.browseCandidates || []).filter((c) => c.checked);
+      if (chosen.length === 0) {
+        if (errEl) {
+          errEl.textContent = "Please select or upload at least one reference item, then click Apply.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      const nextRefs = [...(state.draftLyricistRefs || [])];
+      for (const c of chosen) {
+        const refId = c.libraryId || c.id;
+        const dup = nextRefs.some(
+          (r) =>
+            (r.libraryId && r.libraryId === refId) ||
+            r.id === refId ||
+            (r.title === c.title && r.text === c.text)
+        );
+        if (!dup) {
+          nextRefs.push({
+            id: `lref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            libraryId: c.source !== "library" ? c.id : undefined,
+            title: c.title,
+            source: c.source || "file",
+            text: c.text,
+            vibeSummary: c.vibeSummary || "",
+            ocrText: c.ocrText || "",
+            imageUrl: c.imageUrl || "",
+            mediaFile: c.mediaFile || "",
+            lineCount: c.lineCount || countNonEmptyLines(c.text),
+          });
+        }
+      }
+      state.draftLyricistRefs = nextRefs;
+      updateLyricistFormState();
+      showLyricistSubView("form");
+    });
+
+    el("btnNewLyricistLyrics")?.addEventListener("click", () => openNewLyricsSubView(null, "form"));
+    el("btnNewLyricsBack")?.addEventListener("click", () => {
+      if (
+        state.editingRefTarget?.mode === "audio_ref" ||
+        state.editingRefTarget?.mode === "main_instrumental" ||
+        state.newLyricsReturnView === "close"
+      ) {
+        closeLyricistModal();
+        return;
+      }
+      showLyricistSubView(state.newLyricsReturnView === "browse" ? "browse" : "form");
+    });
+    el("inputNewRefText")?.addEventListener("input", updateAddLyricsOkState);
+    el("inputNewRefText")?.addEventListener("change", updateAddLyricsOkState);
+
+    el("btnNewLyricsConfirmOk")?.addEventListener("click", async () => {
+      const target = state.editingRefTarget;
+      const rawTxt = String(el("inputNewRefText")?.value || "");
+      const txt = rawTxt.trim().slice(0, 24000);
+      const errEl = el("newLyricsError");
+      const allowEmptyClear = Boolean(
+        target && (target.mode === "audio_ref" || target.mode === "main_instrumental") && target.hadText
+      );
+      if (!txt && !allowEmptyClear) {
+        if (errEl) {
+          errEl.textContent = "Please write or paste reference lyrics before clicking OK.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+
+      const autoTitle = deriveLyricsTitle(txt, "New lyrics");
+
+      try {
+        if (target && target.mode === "main_instrumental" && state.project) {
+          const exactTxt = txt ? rawTxt.slice(0, 24000) : "";
+          const updatedProj = await apiJson(`/api/projects/${state.project.id}/instrumental`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lyricsText: exactTxt }),
+          });
+          if (updatedProj && updatedProj.instrumental) {
+            state.project.instrumental = updatedProj.instrumental;
+          } else {
+            state.project.instrumental = { ...(state.project.instrumental || {}), lyricsText: exactTxt };
+          }
+          renderMainInstrumentalCard();
+          closeLyricistModal();
+          return;
+        }
+
+        if (target && target.mode === "audio_ref" && state.project) {
+          const exactTxt = txt ? rawTxt.slice(0, 24000) : "";
+          const updatedProj = await apiJson(`/api/projects/${state.project.id}/references/${target.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lyricsText: exactTxt }),
+          });
+          if (updatedProj && Array.isArray(updatedProj.audioReferences)) {
+            state.project = updatedProj;
+          } else {
+            state.project.audioReferences = (state.project.audioReferences || []).map((r) =>
+              r.id === target.id ? { ...r, lyricsText: exactTxt } : r
+            );
+          }
+          renderAudioReferences();
+          closeLyricistModal();
+          return;
+        }
+
+        if (target && target.mode === "library") {
+          const existingLib =
+            (state.browseCandidates || []).find((c) => c.id === target.id) ||
+            (state.savedLyricistRefs || []).find((r) => r.id === target.id);
+          const nextTitle = existingLib?.fileName || existingLib?.title || autoTitle;
+          let updatedItem = {
+            ...(existingLib || {}),
+            id: target.id,
+            title: nextTitle,
+            text: txt,
+            lineCount: countNonEmptyLines(txt),
+          };
+          if (String(target.id).startsWith("libref_")) {
+            updatedItem = await apiJson(`/api/lyricist-references/${target.id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: nextTitle, text: txt }),
+            });
+          }
+          state.savedLyricistRefs = (state.savedLyricistRefs || []).map((r) =>
+            r.id === updatedItem.id ? updatedItem : r
+          );
+          state.browseCandidates = (state.browseCandidates || []).map((c) =>
+            c.id === updatedItem.id ? { ...updatedItem, checked: c.checked } : c
+          );
+          state.draftLyricistRefs = (state.draftLyricistRefs || []).map((r) =>
+            r.libraryId === updatedItem.id || r.id === updatedItem.id
+              ? { ...r, title: updatedItem.title, text: txt, lineCount: countNonEmptyLines(txt) }
+              : r
+          );
+          state.editingRefTarget = null;
+          state.editingDraftRefIndex = null;
+          updateLyricistFormState();
+          renderBrowseCandidates();
+          showLyricistSubView(state.newLyricsReturnView === "browse" ? "browse" : "form");
+          return;
+        }
+
+        if (target && target.mode === "draft" && state.draftLyricistRefs[target.index]) {
+          const existingDraft = state.draftLyricistRefs[target.index];
+          const nextTitle = existingDraft.fileName || existingDraft.title || autoTitle;
+          if (existingDraft.libraryId && String(existingDraft.libraryId).startsWith("libref_")) {
+            const updatedLib = await apiJson(`/api/lyricist-references/${existingDraft.libraryId}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: nextTitle, text: txt }),
+            });
+            state.savedLyricistRefs = (state.savedLyricistRefs || []).map((r) =>
+              r.id === updatedLib.id ? updatedLib : r
+            );
+          }
+          state.draftLyricistRefs[target.index] = {
+            ...existingDraft,
+            title: nextTitle,
+            text: txt,
+            lineCount: countNonEmptyLines(txt),
+          };
+          state.editingRefTarget = null;
+          state.editingDraftRefIndex = null;
+          updateLyricistFormState();
+          showLyricistSubView("form");
+          return;
+        }
+
+        // Creating brand-new manual lyrics reference
+        const created = await apiJson("/api/lyricist-references", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: autoTitle, source: "manual", text: txt }),
+        });
+        state.savedLyricistRefs = [
+          created,
+          ...(state.savedLyricistRefs || []).filter((r) => r.id !== created.id),
+        ];
+
+        if (state.newLyricsReturnView === "browse") {
+          state.browseCandidates = [
+            { ...created, checked: true },
+            ...(state.browseCandidates || []),
+          ];
+          state.browseTab = "lyrics";
+          state.editingRefTarget = null;
+          state.editingDraftRefIndex = null;
+          renderBrowseCandidates();
+          showLyricistSubView("browse");
+        } else {
+          state.draftLyricistRefs = [
+            ...(state.draftLyricistRefs || []),
+            {
+              id: `lref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              libraryId: created.id,
+              title: created.title,
+              source: created.source || "manual",
+              text: created.text,
+              lineCount: created.lineCount || countNonEmptyLines(txt),
+            },
+          ];
+          state.editingRefTarget = null;
+          state.editingDraftRefIndex = null;
+          updateLyricistFormState();
+          showLyricistSubView("form");
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message || "Could not save reference lyrics.";
+          errEl.classList.remove("hidden");
+        }
+      }
+    });
+
+    el("btnSaveLyricist")?.addEventListener("click", async () => {
+      const name = (el("inputLyricistName")?.value || "").trim().slice(0, 80);
+      const personality = (el("inputLyricistPersonality")?.value || "").trim().slice(0, 240);
+      const refs = state.draftLyricistRefs || [];
+      const joinedSamples = refs.map((r) => r.text).join("\n\n").trim();
+      const errEl = el("lyricistFormError");
+      if (!name) {
+        if (errEl) {
+          errEl.textContent = "Please enter a Name for your Lyricist.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (!personality && refs.length === 0) {
+        if (errEl) {
+          errEl.textContent = "Please describe Personality or add reference lyrics.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      try {
+        const payload = {
+          name,
+          personality,
+          styleNotes: personality,
+          referenceLyrics: refs,
+          sampleLyrics: joinedSamples,
+        };
+        let saved;
+        if (state.editingLyricistId) {
+          saved = await apiJson(`/api/lyricists/${state.editingLyricistId}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          state.lyricists = state.lyricists.map((l) => (l.id === saved.id ? saved : l));
+        } else {
+          saved = await apiJson("/api/lyricists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          state.lyricists = [saved, ...state.lyricists];
+          if (state.project) {
+            state.project.activeLyricistId = saved.id;
+            state.project.activeLyricistIds = [saved.id];
+            await saveCurrentProject(false);
+          }
+        }
+        renderLyricistButton();
+        openLyricistModal("list");
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+      }
+    });
+
+    const wireDockScrollbar = () => {
+      const row = el("dockChipsRow");
+      const track = el("dockScrollTrack");
+      const thumb = el("dockScrollThumb");
+      if (!row || !track || !thumb) return;
+
+      const sync = () => {
+        const sw = row.scrollWidth || 0;
+        const cw = row.clientWidth || 0;
+        if (sw <= cw + 1) {
+          thumb.style.width = "100%";
+          thumb.style.left = "0%";
+          return;
+        }
+        const visibleRatio = Math.max(0.18, Math.min(1, cw / sw));
+        const maxScroll = Math.max(1, sw - cw);
+        const scrollRatio = Math.max(0, Math.min(1, (row.scrollLeft || 0) / maxScroll));
+        const thumbPct = visibleRatio * 100;
+        const leftPct = scrollRatio * (100 - thumbPct);
+        thumb.style.width = `${thumbPct.toFixed(2)}%`;
+        thumb.style.left = `${leftPct.toFixed(2)}%`;
+      };
+
+      let dragging = false;
+      let dragStartX = 0;
+      let dragStartScrollLeft = 0;
+
+      const clientXFrom = (ev) =>
+        ev.touches && ev.touches.length ? ev.touches[0].clientX : Number(ev.clientX || 0);
+
+      const getRect = () =>
+        typeof track.getBoundingClientRect === "function"
+          ? track.getBoundingClientRect()
+          : { left: 0, width: row.clientWidth || 320 };
+
+      const onStart = (ev) => {
+        const sw = row.scrollWidth || 0;
+        const cw = row.clientWidth || 0;
+        if (sw <= cw) return;
+        if (ev.cancelable) ev.preventDefault();
+        const x = clientXFrom(ev);
+        const rect = getRect();
+        const trackW = Math.max(1, rect.width || cw || 320);
+        if (ev.target === track) {
+          const ratio = Math.max(0, Math.min(1, (x - (rect.left || 0)) / trackW));
+          row.scrollLeft = ratio * Math.max(0, sw - cw);
+          sync();
+        }
+        dragging = true;
+        dragStartX = x;
+        dragStartScrollLeft = row.scrollLeft || 0;
+        track.classList.add("is-dragging");
+      };
+
+      const onMove = (ev) => {
+        if (!dragging) return;
+        const sw = row.scrollWidth || 0;
+        const cw = row.clientWidth || 0;
+        const maxScroll = Math.max(0, sw - cw);
+        if (maxScroll <= 0) return;
+        const rect = getRect();
+        const trackW = Math.max(1, rect.width || cw || 320);
+        const thumbPx = Math.max(24, (cw / Math.max(1, sw)) * trackW);
+        const usableTrack = Math.max(1, trackW - thumbPx);
+        const dx = clientXFrom(ev) - dragStartX;
+        row.scrollLeft = Math.max(0, Math.min(maxScroll, dragStartScrollLeft + (dx / usableTrack) * maxScroll));
+        sync();
+      };
+
+      const onEnd = () => {
+        if (!dragging) return;
+        dragging = false;
+        track.classList.remove("is-dragging");
+      };
+
+      track.addEventListener("mousedown", onStart);
+      track.addEventListener("touchstart", onStart, { passive: false });
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("touchmove", onMove, { passive: false });
+      document.addEventListener("mouseup", onEnd);
+      document.addEventListener("touchend", onEnd);
+      row.addEventListener("scroll", sync);
+      row.addEventListener(
+        "wheel",
+        (ev) => {
+          if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+            row.scrollLeft = Math.max(0, (row.scrollLeft || 0) + ev.deltaY);
+            sync();
+          }
+        },
+        { passive: true }
+      );
+      window.addEventListener("resize", sync);
+      state.syncDockScrollbar = sync;
+      sync();
+    };
+    wireDockScrollbar();
+
+    const resizeAutoExpandTextarea = (node) => {
+      if (!node || !node.style) return;
+      node.style.height = "auto";
+      const h = Number(node.scrollHeight || 0);
+      if (h > 0) node.style.height = `${Math.max(54, h)}px`;
+    };
+
+    const handleAddCustomButton = async () => {
+      const labelEl = el("inputCustomBtnLabel");
+      const instrEl = el("inputCustomBtnInstruction");
+      const errEl = el("customButtonsError");
+      const label = String(labelEl?.value || "").trim().slice(0, 64);
+      const instruction = String(instrEl?.value || "").trim().slice(0, 24000);
+      if (!label) {
+        if (errEl) {
+          errEl.textContent = "Please enter a Title first.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      const editId = state.editingCustomButtonId || null;
+      try {
+        if (editId) {
+          const resp = await apiJson(`/api/custom-buttons/${editId}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ label, instruction }),
+          });
+          if (Array.isArray(resp.buttons)) {
+            state.customButtons = resp.buttons;
+          } else {
+            state.customButtons = (state.customButtons || []).map((b) =>
+              b.id === editId ? { ...b, label, instruction } : b
+            );
+          }
+        } else {
+          const created = await apiJson("/api/custom-buttons", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ label, instruction }),
+          });
+          state.customButtons = [...(state.customButtons || []), created];
+        }
+        if (labelEl) labelEl.value = "";
+        if (instrEl) {
+          instrEl.value = "";
+          if (instrEl.style) instrEl.style.height = "";
+        }
+        state.editingCustomButtonId = null;
+        renderCustomButtons();
+        closeDropdown();
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message || "Could not save custom button.";
+          errEl.classList.remove("hidden");
+        }
+      }
+    };
+    el("btnAddCustomAiButton")?.addEventListener("click", handleAddCustomButton);
+    el("inputCustomBtnLabel")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        handleAddCustomButton();
+      }
+    });
+    el("inputCustomBtnInstruction")?.addEventListener("input", (e) => {
+      resizeAutoExpandTextarea(e.target);
+    });
+    el("inputCustomBtnInstruction")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        handleAddCustomButton();
+      }
+    });
+
+    el("btnToggleCowriterDropdown").addEventListener("click", () => {
+      const dropdown = el("cowriterDropdown");
+      if (dropdown.classList.contains("hidden") || state.editingCustomButtonId) {
+        if (state.editingCustomButtonId) {
+          state.editingCustomButtonId = null;
+          const labelEl = el("inputCustomBtnLabel");
+          const instrEl = el("inputCustomBtnInstruction");
+          if (labelEl) labelEl.value = "";
+          if (instrEl) {
+            instrEl.value = "";
+            if (instrEl.style) instrEl.style.height = "";
+          }
+        }
+        const submitBtn = el("btnAddCustomAiButton");
+        if (submitBtn) submitBtn.textContent = "+ Add Button";
+        renderCustomButtons();
+        openDropdown();
+      } else {
+        closeDropdown();
+      }
+    });
+    el("btnCloseDropdown").addEventListener("click", closeDropdown);
+
+    el("btnMinimizeDock")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      minimizeDockToMagicCircle();
+    });
+
+    const magicBtn = el("floatingMagicDockBtn");
+    if (magicBtn) {
+      let draggingMagic = false;
+      let movedMagic = false;
+      let suppressMagicClick = false;
+      let magicStartX = 0;
+      let magicStartY = 0;
+      let magicOrigLeft = 0;
+      let magicOrigTop = 0;
+
+      const coordsFromEvent = (ev) => {
+        if (ev.touches && ev.touches.length) {
+          return { x: ev.touches[0].clientX, y: ev.touches[0].clientY };
+        }
+        return { x: Number(ev.clientX || 0), y: Number(ev.clientY || 0) };
+      };
+
+      const onMagicStart = (ev) => {
+        if (ev.cancelable) ev.preventDefault();
+        const pt = coordsFromEvent(ev);
+        const rect = typeof magicBtn.getBoundingClientRect === "function" ? magicBtn.getBoundingClientRect() : null;
+        const fallback = state.magicCirclePos || {
+          left: (Number(window.innerWidth) || 1280) / 2 - 22,
+          top: (Number(window.innerHeight) || 720) - 106,
+        };
+        magicOrigLeft =
+          rect && rect.width > 0 ? rect.left : (parseFloat(magicBtn.style.left) || fallback.left);
+        magicOrigTop =
+          rect && rect.height > 0 ? rect.top : (parseFloat(magicBtn.style.top) || fallback.top);
+        magicStartX = pt.x;
+        magicStartY = pt.y;
+        draggingMagic = true;
+        movedMagic = false;
+        suppressMagicClick = false;
+        magicBtn.classList.add("is-dragging");
+      };
+
+      const onMagicMove = (ev) => {
+        if (!draggingMagic) return;
+        const pt = coordsFromEvent(ev);
+        const dx = pt.x - magicStartX;
+        const dy = pt.y - magicStartY;
+        if (Math.hypot(dx, dy) > 4) {
+          movedMagic = true;
+          suppressMagicClick = true;
+        }
+        applyMagicCirclePos({
+          left: magicOrigLeft + dx,
+          top: magicOrigTop + dy,
+        });
+      };
+
+      const onMagicEnd = () => {
+        if (!draggingMagic) return;
+        draggingMagic = false;
+        magicBtn.classList.remove("is-dragging");
+        if (movedMagic) {
+          setTimeout(() => {
+            suppressMagicClick = false;
+          }, 60);
+        }
+        movedMagic = false;
+      };
+
+      magicBtn.addEventListener("mousedown", onMagicStart);
+      magicBtn.addEventListener("touchstart", onMagicStart, { passive: false });
+      document.addEventListener("mousemove", onMagicMove);
+      document.addEventListener("touchmove", onMagicMove, { passive: false });
+      document.addEventListener("mouseup", onMagicEnd);
+      document.addEventListener("touchend", onMagicEnd);
+      magicBtn.addEventListener("click", () => {
+        if (suppressMagicClick) {
+          suppressMagicClick = false;
+          return;
+        }
+        restoreDockFromMagicCircle();
+      });
+    }
+
+    document.querySelectorAll(".mode-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-chip").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.activeMode = btn.dataset.mode || "continue";
+      });
+    });
+
+    // Independent horizontal width resize along the AI magic rectangle itself (never alters lyrics sheets)
+    const dockElForResize = el("cowriterDock");
+    if (dockElForResize) {
+      let resizingDockWidth = false;
+      let dockStartX = 0;
+      let dockStartW = 760;
+      let dockDir = 1;
+
+      const onDockResizeStart = (ev) => {
+        const tgt = ev.target;
+        if (tgt && tgt !== dockElForResize) {
+          const tag = String(tgt.tagName || "").toUpperCase();
+          if (tag === "BUTTON" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "A") {
+            return;
+          }
+          const chipsRow = el("dockChipsRow");
+          const scrollTrack = el("dockScrollTrack");
+          if ((chipsRow && chipsRow.contains?.(tgt)) || (scrollTrack && scrollTrack.contains?.(tgt))) {
+            return;
+          }
+        }
+        if (ev.cancelable) ev.preventDefault();
+        const anchorEl = el("dockAnchor");
+        const rect =
+          (anchorEl && typeof anchorEl.getBoundingClientRect === "function" ? anchorEl.getBoundingClientRect() : null) ||
+          (typeof dockElForResize.getBoundingClientRect === "function" ? dockElForResize.getBoundingClientRect() : null);
+        dockStartW = rect && rect.width > 0 ? rect.width : Number(state.dockWidth) || 760;
+        dockStartX = xFromEv(ev);
+        if (rect && rect.width > 0) {
+          const midX = rect.left + rect.width / 2;
+          dockDir = dockStartX < midX ? -1 : 1;
+        } else {
+          dockDir = 1;
+        }
+        resizingDockWidth = true;
+        if (document.body?.classList) {
+          document.body.classList.add("is-resizing-dock-width");
+        }
+      };
+
+      const onDockResizeMove = (ev) => {
+        if (!resizingDockWidth) return;
+        const centerStage = el("centerStage");
+        const stageRect =
+          centerStage && typeof centerStage.getBoundingClientRect === "function"
+            ? centerStage.getBoundingClientRect()
+            : null;
+        const maxDockW =
+          stageRect && stageRect.width > 200
+            ? Math.min(920, Math.floor(stageRect.width - 32))
+            : 920;
+        const dx = xFromEv(ev) - dockStartX;
+        const nextW = Math.round(Math.max(300, Math.min(maxDockW, dockStartW + dx * 2 * dockDir)));
+        state.dockWidth = nextW;
+        const anchorEl = el("dockAnchor");
+        if (anchorEl?.style) {
+          anchorEl.style.maxWidth = `${nextW}px`;
+        }
+        if (typeof state.syncDockScrollbar === "function") {
+          state.syncDockScrollbar();
+        }
+      };
+
+      const onDockResizeEnd = () => {
+        if (!resizingDockWidth) return;
+        resizingDockWidth = false;
+        if (document.body?.classList) {
+          document.body.classList.remove("is-resizing-dock-width");
+        }
+      };
+
+      dockElForResize.addEventListener("mousedown", onDockResizeStart);
+      dockElForResize.addEventListener("touchstart", onDockResizeStart, { passive: false });
+      document.addEventListener("mousemove", onDockResizeMove);
+      document.addEventListener("touchmove", onDockResizeMove, { passive: false });
+      document.addEventListener("mouseup", onDockResizeEnd);
+      document.addEventListener("touchend", onDockResizeEnd);
+    }
+
+    document.querySelectorAll(".dock-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.action || "continue";
+        state.activeMode = mode;
+        document.querySelectorAll(".mode-chip").forEach((b) => {
+          b.classList.toggle("active", b.dataset.mode === mode);
+        });
+        const labelMap = {
+          continue: "Continue",
+          rewrite: "Rewrite Selection",
+          rhymes: "Suggest Rhymes",
+          hook: "Write Hook",
+          shorten: "Shorten",
+          emotion: "Adjust Emotion",
+        };
+        const anchor = computeLineInsertAnchor(getActiveEditor());
+        requestAi(mode, {
+          ...anchor,
+          sheetId: state.activeSheetId,
+          buttonLabel: labelMap[mode] || mode,
+          instruction: labelMap[mode] || mode,
+        });
+      });
+    });
+
+    el("btnDockSend").addEventListener("click", () => {
+      const promptTxt = String(el("aiInstruction")?.value || "").trim();
+      const anchor = computeLineInsertAnchor(getActiveEditor());
+      requestAi(promptTxt ? "prompt" : state.activeMode, anchor);
+    });
+    el("aiInstruction").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const promptTxt = String(el("aiInstruction")?.value || "").trim();
+        const anchor = computeLineInsertAnchor(getActiveEditor());
+        requestAi(promptTxt ? "prompt" : state.activeMode, anchor);
+      }
+    });
+
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.numAlternatives = Number(btn.dataset.alts) || 1;
+      });
+    });
+
+    el("btnClearSuggestions")?.addEventListener("click", () => {
+      state.suggestions = [];
+      renderSuggestions();
+    });
+
+    // Projects & brief
+    el("projectSelect").addEventListener("change", (e) => loadProject(e.target.value));
+    el("btnNewProject").addEventListener("click", async () => {
+      const created = await apiJson("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "" }),
+      });
+      await refreshProjectList(created.id);
+      await loadProject(created.id);
+    });
+
+    const commitBriefTitle = async () => {
+      if (!state.project) return;
+      const cleanTitle = (el("briefTitle").value || state.project.brief.title || "").trim();
+      el("briefTitle").value = cleanTitle;
+      state.project.brief.title = cleanTitle;
+      renderTitleLockSummary();
+      await saveCurrentProject(false);
+    };
+
+    const clearBriefTitle = async () => {
+      if (!state.project) return;
+      el("briefTitle").value = "";
+      state.project.brief.title = "";
+      renderTitleLockSummary();
+      if (typeof el("briefTitle").focus === "function") el("briefTitle").focus();
+      await saveCurrentProject(false);
+    };
+
+    el("briefTitle").addEventListener("keydown", async (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        await commitBriefTitle();
+        e.target.blur();
+      }
+    });
+    el("btnClearTitleLock").addEventListener("click", clearBriefTitle);
+
+    const commitManualTempoAndKey = async () => {
+      if (!state.project) return;
+      const cleanBpm = (el("inputManualBpm").value || state.project.instrumental.manualBpm || "")
+        .trim()
+        .replace(/\s*bpm$/i, "");
+      const cleanKey = (el("inputManualKey").value || state.project.instrumental.manualKey || "").trim();
+      el("inputManualBpm").value = cleanBpm;
+      el("inputManualKey").value = cleanKey;
+      state.project.instrumental.manualBpm = cleanBpm;
+      state.project.instrumental.manualKey = cleanKey;
+      renderTempoKeySummary();
+      await saveCurrentProject(false);
+    };
+
+    const clearManualBpm = async () => {
+      if (!state.project) return;
+      el("inputManualBpm").value = "";
+      state.project.instrumental.manualBpm = "";
+      renderTempoKeySummary();
+      if (typeof el("inputManualBpm").focus === "function") el("inputManualBpm").focus();
+      await saveCurrentProject(false);
+    };
+
+    const clearManualKey = async () => {
+      if (!state.project) return;
+      el("inputManualKey").value = "";
+      state.project.instrumental.manualKey = "";
+      renderTempoKeySummary();
+      if (typeof el("inputManualKey").focus === "function") el("inputManualKey").focus();
+      await saveCurrentProject(false);
+    };
+
+    el("btnClearBpmLock").addEventListener("click", clearManualBpm);
+    el("btnClearKeyLock").addEventListener("click", clearManualKey);
+
+    el("inputManualBpm").addEventListener("keydown", async (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        await commitManualTempoAndKey();
+        e.target.blur();
+      }
+    });
+    el("inputManualKey").addEventListener("keydown", async (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        await commitManualTempoAndKey();
+        e.target.blur();
+      }
+    });
+
+    // Audio upload & remove + Main Instrumental card interactive controls
+    el("audioFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file || !state.project) return;
+      el("audioStatus").classList.remove("hidden");
+      el("audioStatus").textContent = "Analyzing BPM/Key & saving instrumental to D:...";
+      try {
+        const analysis = await analyzeAudioReferenceFile(file);
+        const headers = {
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Audio-Type": file.type || "application/octet-stream",
+        };
+        if (analysis) {
+          headers["X-Instrumental-Analysis"] = encodeURIComponent(JSON.stringify(analysis));
+        }
+        const resp = await fetch(`/api/projects/${state.project.id}/instrumental`, {
+          method: "POST",
+          headers,
+          body: file,
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Upload failed");
+        state.project = data;
+        renderProject();
+      } catch (err) {
+        el("audioStatus").textContent = `Upload error: ${err.message}`;
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    el("btnRemoveAudio").addEventListener("click", async () => {
+      if (!state.project) return;
+      try {
+        const updated = await apiJson(`/api/projects/${state.project.id}/instrumental`, {
+          method: "DELETE",
+        });
+        state.project = updated;
+        state.loopEnabled = false;
+        renderProject();
+      } catch (err) {
+        el("audioStatus").textContent = `Remove error: ${err.message}`;
+      }
+    });
+
+    el("btnMainCardLyrics")?.addEventListener("click", openMainInstrumentalLyricsModal);
+
+    let committingMainVibe = false;
+    const commitMainInstrumentalVibe = async () => {
+      if (committingMainVibe || !state.editingMainVibe || !state.project) return;
+      committingMainVibe = true;
+      const vibeInput = el("mainCardVibeInput");
+      const nextVal = String(vibeInput?.value || "").trim().slice(0, 300);
+      state.editingMainVibe = false;
+      if (!nextVal) {
+        renderMainInstrumentalCard();
+        committingMainVibe = false;
+        return;
+      }
+      state.project.instrumental = {
+        ...(state.project.instrumental || {}),
+        vibeSummary: nextVal,
+        userLockedVibe: true,
+        analysis: {
+          ...((state.project.instrumental && state.project.instrumental.analysis) || {}),
+          vibeSummary: nextVal,
+        },
+      };
+      renderMainInstrumentalCard();
+      try {
+        const updated = await apiJson(`/api/projects/${state.project.id}/instrumental`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ vibeSummary: nextVal, userLockedVibe: true }),
+        });
+        if (updated && updated.instrumental) {
+          state.project.instrumental = updated.instrumental;
+          renderMainInstrumentalCard();
+        }
+      } catch {}
+      committingMainVibe = false;
+    };
+
+    el("mainCardVibeBtn")?.addEventListener("click", () => {
+      const inst = state.project?.instrumental;
+      if (!inst || inst.status !== "ready") return;
+      state.editingMainVibe = true;
+      const vibeInput = el("mainCardVibeInput");
+      if (vibeInput) vibeInput.value = getMainInstrumentalVibeDisplay(inst);
+      renderMainInstrumentalCard();
+      if (vibeInput) autoResizeVibeTextarea(vibeInput);
+      if (vibeInput && typeof vibeInput.focus === "function") vibeInput.focus();
+      if (vibeInput && typeof vibeInput.select === "function") vibeInput.select();
+    });
+
+    el("mainCardVibeInput")?.addEventListener("input", () => {
+      autoResizeVibeTextarea(el("mainCardVibeInput"));
+    });
+
+    el("mainCardVibeInput")?.addEventListener("keydown", async (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        await commitMainInstrumentalVibe();
+        if (typeof e.target.blur === "function") e.target.blur();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        state.editingMainVibe = false;
+        renderMainInstrumentalCard();
+      }
+    });
+
+    el("mainCardVibeInput")?.addEventListener("blur", () => {
+      commitMainInstrumentalVibe();
+    });
+
+    // Audio References upload (supports selecting 1, 2, or up to all 3 files at once)
+    el("refFileInput").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length || !state.project) {
+        e.target.value = "";
+        return;
+      }
+      const existingCount = Array.isArray(state.project.audioReferences)
+        ? state.project.audioReferences.length
+        : 0;
+      const remainingSlots = Math.max(0, 3 - existingCount);
+      if (remainingSlots <= 0) {
+        el("refStatus").textContent = "Maximum 3 audio references allowed per project.";
+        e.target.value = "";
+        return;
+      }
+      const filesToUpload = files.slice(0, remainingSlots);
+      try {
+        for (let i = 0; i < filesToUpload.length; i++) {
+          const file = filesToUpload[i];
+          const analysis = await analyzeAudioReferenceFile(file);
+          const headers = {
+            "X-Filename": encodeURIComponent(file.name),
+            "X-Audio-Type": file.type || "application/octet-stream",
+          };
+          if (analysis) {
+            headers["X-Reference-Analysis"] = encodeURIComponent(JSON.stringify(analysis));
+          }
+          const resp = await fetch(`/api/projects/${state.project.id}/references`, {
+            method: "POST",
+            headers,
+            body: file,
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || "Reference upload failed");
+          state.project = data;
+        }
+        renderAudioReferences();
+      } catch (err) {
+        const statusEl = el("refStatus");
+        if (statusEl) {
+          statusEl.textContent = `Reference error: ${err.message}`;
+          statusEl.classList.remove("hidden");
+        }
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    // Image Reference (Album Artwork) upload, remove in header, 2D omnidirectional crop + hover arrow pan + fullscreen metadata editing & reorder
+    el("imgFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file || !state.project) return;
+      el("imgStatus").classList.remove("hidden");
+      el("imgStatus").textContent = "Analyzing artwork vibe & saving to D:...";
+      try {
+        const analysis = await analyzeImageReferenceFile(file);
+        const headers = {
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Image-Type": file.type || "application/octet-stream",
+        };
+        if (analysis) {
+          headers["X-Image-Analysis"] = encodeURIComponent(JSON.stringify(analysis));
+        }
+        const resp = await fetch(`/api/projects/${state.project.id}/image`, {
+          method: "POST",
+          headers,
+          body: file,
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Image upload failed");
+        const oldKey = artworkCropStorageKey(state.project);
+        if (oldKey && typeof localStorage !== "undefined") {
+          try { localStorage.removeItem(oldKey); } catch {}
+        }
+        state.project = data;
+        setArtworkCrop(1, 0, 0, false);
+        renderImageReference();
+      } catch (err) {
+        el("imgStatus").classList.remove("hidden");
+        el("imgStatus").textContent = `Artwork error: ${err.message}`;
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    el("btnRemoveImg").addEventListener("click", async (e) => {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      if (!state.project) return;
+      if (state.artworkCropSyncTimer) {
+        clearTimeout(state.artworkCropSyncTimer);
+        state.artworkCropSyncTimer = null;
+      }
+      try {
+        const oldKey = artworkCropStorageKey(state.project);
+        if (oldKey && typeof localStorage !== "undefined") {
+          try { localStorage.removeItem(oldKey); } catch {}
+        }
+        const updated = await apiJson(`/api/projects/${state.project.id}/image`, {
+          method: "DELETE",
+        });
+        state.project = updated;
+        setArtworkCrop(1, 0, 0, false);
+        renderImageReference();
+      } catch (err) {
+        el("imgStatus").classList.remove("hidden");
+        el("imgStatus").textContent = `Remove error: ${err.message}`;
+      }
+    });
+
+    const thumbBtnEl = el("artworkThumbBtn");
+    const fullStageEl = el("artworkFullStage");
+    let artworkDragState = {
+      dragging: false,
+      moved: false,
+      startX: 0,
+      startY: 0,
+      startPanX: 0,
+      startPanY: 0,
+      boxWidth: 240,
+      boxHeight: 240,
+      sourceEl: null,
+    };
+
+    const startArtworkDrag = (sourceEl, clientX, clientY) => {
+      const rect =
+        sourceEl && typeof sourceEl.getBoundingClientRect === "function"
+          ? sourceEl.getBoundingClientRect()
+          : null;
+      const defaultSide = sourceEl === fullStageEl ? 520 : 240;
+      const bw = rect && rect.width > 0 ? rect.width : defaultSide;
+      const bh = rect && rect.height > 0 ? rect.height : bw;
+      artworkDragState = {
+        dragging: true,
+        moved: false,
+        startX: Number(clientX || 0),
+        startY: Number(clientY || 0),
+        startPanX: (state.artworkCrop && state.artworkCrop.panX) || 0,
+        startPanY: (state.artworkCrop && state.artworkCrop.panY) || 0,
+        boxWidth: bw,
+        boxHeight: bh,
+        sourceEl,
+      };
+      if (state.artworkCrop && state.artworkCrop.zoom > 1 && sourceEl?.classList) {
+        sourceEl.classList.add("is-dragging");
+      }
+    };
+
+    const onArtworkDragMove = (ev) => {
+      if (!artworkDragState.dragging) return;
+      const clientX =
+        ev.touches && ev.touches.length ? ev.touches[0].clientX : Number(ev.clientX || 0);
+      const clientY =
+        ev.touches && ev.touches.length ? ev.touches[0].clientY : Number(ev.clientY ?? artworkDragState.startY);
+      const dx = clientX - artworkDragState.startX;
+      const dy = clientY - artworkDragState.startY;
+      if (Math.hypot(dx, dy) > 4) {
+        artworkDragState.moved = true;
+        state.suppressArtworkClick = true;
+      }
+      const curZoom = (state.artworkCrop && state.artworkCrop.zoom) || 1;
+      if (curZoom > 1) {
+        if (ev.cancelable) ev.preventDefault();
+        const boxW = Math.max(80, artworkDragState.boxWidth || 240);
+        const boxH = Math.max(80, artworkDragState.boxHeight || boxW);
+        setArtworkCrop(
+          curZoom,
+          artworkDragState.startPanX + dx / boxW,
+          artworkDragState.startPanY + dy / boxH,
+          true
+        );
+      }
+    };
+
+    const onArtworkDragEnd = () => {
+      if (!artworkDragState.dragging) return;
+      const wasMoved = artworkDragState.moved;
+      const src = artworkDragState.sourceEl;
+      artworkDragState.dragging = false;
+      artworkDragState.moved = false;
+      artworkDragState.sourceEl = null;
+      if (src?.classList) src.classList.remove("is-dragging");
+      if (wasMoved) {
+        setTimeout(() => {
+          state.suppressArtworkClick = false;
+        }, 60);
+      } else {
+        state.suppressArtworkClick = false;
+      }
+    };
+
+    document.addEventListener("mousemove", onArtworkDragMove);
+    document.addEventListener("touchmove", onArtworkDragMove, { passive: false });
+    document.addEventListener("mouseup", onArtworkDragEnd);
+    document.addEventListener("touchend", onArtworkDragEnd);
+
+    const bindArtworkInteract = (targetEl, hoverKey) => {
+      if (!targetEl) return;
+      targetEl.addEventListener("mouseenter", () => {
+        state.artworkHoverTarget = hoverKey;
+      });
+      targetEl.addEventListener("mouseleave", () => {
+        if (state.artworkHoverTarget === hoverKey) state.artworkHoverTarget = null;
+      });
+      targetEl.addEventListener(
+        "wheel",
+        (e) => {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+          state.artworkHoverTarget = hoverKey;
+          handleArtworkWheel(e.deltaY);
+        },
+        { passive: false }
+      );
+      targetEl.addEventListener("mousedown", (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.stopPropagation) e.stopPropagation();
+        state.artworkBackdropDownTarget = targetEl;
+        state.artworkHoverTarget = hoverKey;
+        startArtworkDrag(targetEl, e.clientX, e.clientY);
+      });
+      targetEl.addEventListener(
+        "touchstart",
+        (e) => {
+          if (!e.touches || !e.touches.length) return;
+          if (e.stopPropagation) e.stopPropagation();
+          state.artworkHoverTarget = hoverKey;
+          startArtworkDrag(targetEl, e.touches[0].clientX, e.touches[0].clientY);
+        },
+        { passive: true }
+      );
+    };
+
+    bindArtworkInteract(thumbBtnEl, "thumb");
+    bindArtworkInteract(fullStageEl, "full");
+    if (fullStageEl) {
+      fullStageEl.addEventListener("click", (e) => e.stopPropagation());
+    }
+
+    thumbBtnEl.addEventListener("click", () => {
+      if (state.suppressArtworkClick) {
+        state.suppressArtworkClick = false;
+        return;
+      }
+      openArtworkModal();
+    });
+    el("btnCloseArtworkModal").addEventListener("click", closeArtworkModal);
+    el("artworkModal").addEventListener("mousedown", (e) => {
+      state.artworkBackdropDownTarget = e.target;
+    });
+    el("artworkModal").addEventListener("click", (e) => {
+      const clickedModalBackdrop =
+        e.target === el("artworkModal") && state.artworkBackdropDownTarget === el("artworkModal");
+      state.artworkBackdropDownTarget = null;
+      if (clickedModalBackdrop) closeArtworkModal();
+    });
+
+    // Fullscreen modal inline Title editing (Enter saves & locks into Song Setup + AI context)
+    const modalTitleBtn = el("artworkModalTitle");
+    const modalTitleInput = el("artworkModalTitleInput");
+    if (modalTitleBtn && modalTitleInput) {
+      modalTitleBtn.addEventListener("click", (e) => {
+        if (e.stopPropagation) e.stopPropagation();
+        if (state.suppressArtworkMetaClick) {
+          state.suppressArtworkMetaClick = false;
+          return;
+        }
+        if (!state.project) return;
+        state.artworkModalEditingField = "title";
+        modalTitleInput.value = String((state.project.brief && state.project.brief.title) || "").trim();
+        renderArtworkModalMeta();
+        if (typeof modalTitleInput.focus === "function") modalTitleInput.focus();
+        if (typeof modalTitleInput.select === "function") modalTitleInput.select();
+      });
+      modalTitleInput.addEventListener("keydown", async (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (e.stopPropagation) e.stopPropagation();
+          if (!state.project) return;
+          const cleanTitle = String(modalTitleInput.value || "").trim().slice(0, 120);
+          state.project.brief.title = cleanTitle;
+          el("briefTitle").value = cleanTitle;
+          renderTitleLockSummary();
+          state.artworkModalEditingField = null;
+          renderArtworkModalMeta();
+          await saveCurrentProject(false);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          if (e.stopPropagation) e.stopPropagation();
+          state.artworkModalEditingField = null;
+          renderArtworkModalMeta();
+        }
+      });
+    }
+
+    // Fullscreen modal inline Description editing (Enter saves & locks into image reference + AI context; Dimensions stay read-only)
+    const modalDescBtn = el("artworkModalDescText");
+    const modalDescInput = el("artworkModalDescInput");
+    if (modalDescBtn && modalDescInput) {
+      modalDescBtn.addEventListener("click", (e) => {
+        if (e.stopPropagation) e.stopPropagation();
+        if (state.suppressArtworkMetaClick) {
+          state.suppressArtworkMetaClick = false;
+          return;
+        }
+        if (!state.project?.imageReference) return;
+        state.artworkModalEditingField = "description";
+        modalDescInput.value = getImageEditableDescription(state.project.imageReference);
+        renderArtworkModalMeta();
+        resizeArtworkModalDescInput();
+        if (typeof modalDescInput.focus === "function") modalDescInput.focus();
+        if (typeof modalDescInput.select === "function") modalDescInput.select();
+      });
+      modalDescInput.addEventListener("input", () => {
+        resizeArtworkModalDescInput();
+      });
+      modalDescInput.addEventListener("keydown", async (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          if (e.stopPropagation) e.stopPropagation();
+          if (!state.project?.imageReference) return;
+          const cleanDesc = String(modalDescInput.value || "").trim().slice(0, 1500);
+          const locked = Boolean(cleanDesc);
+          try {
+            const updated = await apiJson(`/api/projects/${state.project.id}/image`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                description: cleanDesc,
+                userLockedDescription: locked,
+              }),
+            });
+            state.project = updated;
+          } catch {
+            const a = state.project.imageReference.analysis || {};
+            const dims = getImageDimensionsText(state.project.imageReference);
+            a.description = cleanDesc;
+            a.vibeSummary = `${cleanDesc}${dims ? ` ${dims}` : ""}`.trim();
+            state.project.imageReference.analysis = a;
+            state.project.imageReference.userLockedDescription = locked;
+          }
+          state.artworkModalEditingField = null;
+          renderImageReference();
+          renderArtworkModalMeta();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          if (e.stopPropagation) e.stopPropagation();
+          state.artworkModalEditingField = null;
+          renderArtworkModalMeta();
+        }
+      });
+    }
+
+    // Fullscreen modal metadata row pointer drag-to-reorder across Above/Below zones (Title, Filename, Description)
+    let metaReorderState = {
+      dragging: false,
+      moved: false,
+      key: null,
+      startY: 0,
+      startAbove: [],
+      startBelow: ["title", "filename", "description"],
+      activeRowEl: null,
+    };
+
+    const persistMetaLayout = async (nextLayout) => {
+      const cleanLayout = normalizeArtworkModalLayout(nextLayout);
+      const cleanOrder = metaOrderFromLayout(cleanLayout);
+      state.artworkModalLayout = cleanLayout;
+      state.artworkMetaOrder = cleanOrder;
+      if (state.project?.imageReference) {
+        state.project.imageReference.metaLayout = cleanLayout;
+        state.project.imageReference.metaOrder = cleanOrder;
+      }
+      const layoutKey = artworkMetaLayoutStorageKey(state.project);
+      const orderKey = artworkMetaOrderStorageKey(state.project);
+      if (typeof localStorage !== "undefined") {
+        try {
+          if (layoutKey) localStorage.setItem(layoutKey, JSON.stringify(cleanLayout));
+          if (orderKey) localStorage.setItem(orderKey, JSON.stringify(cleanOrder));
+        } catch {}
+      }
+      renderArtworkModalMeta();
+      if (state.project?.id && state.project?.imageReference) {
+        apiJson(`/api/projects/${state.project.id}/image`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metaLayout: cleanLayout, metaOrder: cleanOrder }),
+        }).catch(() => {});
+      }
+    };
+
+    const startMetaReorder = (rowEl, key, clientY, target) => {
+      if (target === el("artworkModalTitleInput") || target === el("artworkModalDescInput")) return;
+      const curLayout = restoreArtworkModalLayoutForProject(state.project);
+      metaReorderState = {
+        dragging: true,
+        moved: false,
+        key,
+        startY: Number(clientY || 0),
+        startAbove: [...curLayout.above],
+        startBelow: [...curLayout.below],
+        activeRowEl: rowEl,
+      };
+    };
+
+    const onMetaReorderMove = (ev) => {
+      if (!metaReorderState.dragging || !metaReorderState.key) return;
+      const k = metaReorderState.key;
+      const clientY =
+        ev.touches && ev.touches.length ? ev.touches[0].clientY : Number(ev.clientY || 0);
+      const dy = clientY - metaReorderState.startY;
+      if (Math.abs(dy) > 5) {
+        metaReorderState.moved = true;
+        state.suppressArtworkMetaClick = true;
+        if (metaReorderState.activeRowEl?.classList) {
+          metaReorderState.activeRowEl.classList.add("is-dragging");
+        }
+      }
+      if (Math.abs(dy) >= 8) {
+        const cur = restoreArtworkModalLayoutForProject(state.project);
+        const fullStage = el("artworkFullStage");
+        const stageRect =
+          fullStage && typeof fullStage.getBoundingClientRect === "function"
+            ? fullStage.getBoundingClientRect()
+            : null;
+        let nextAbove = [...cur.above];
+        let nextBelow = [...cur.below];
+
+        if (stageRect && stageRect.height > 40) {
+          const stageMidY = stageRect.top + stageRect.height / 2;
+          const targetZone = clientY < stageMidY ? "above" : "below";
+          const cleanAbove = cur.above.filter((x) => x !== k);
+          const cleanBelow = cur.below.filter((x) => x !== k);
+          const zoneItems = targetZone === "above" ? [...cleanAbove] : [...cleanBelow];
+          const rowMap = {
+            title: el("artworkModalTitleRow"),
+            filename: el("artworkModalFilenameRow"),
+            description: el("artworkModalDescRow"),
+          };
+          let insertAt = 0;
+          for (let i = 0; i < zoneItems.length; i++) {
+            const rowEl = rowMap[zoneItems[i]];
+            const r = rowEl && typeof rowEl.getBoundingClientRect === "function" ? rowEl.getBoundingClientRect() : null;
+            if (r && r.height > 0 && clientY > r.top + r.height / 2) {
+              insertAt = i + 1;
+            }
+          }
+          zoneItems.splice(insertAt, 0, k);
+          nextAbove = targetZone === "above" ? zoneItems : cleanAbove;
+          nextBelow = targetZone === "below" ? zoneItems : cleanBelow;
+        } else {
+          const flat = [...metaReorderState.startAbove, "__IMAGE__", ...metaReorderState.startBelow];
+          const startIdx = flat.indexOf(k);
+          if (startIdx !== -1) {
+            const steps = Math.trunc(dy / 16);
+            if (steps !== 0) {
+              const targetIdx = Math.max(0, Math.min(flat.length - 1, startIdx + steps));
+              const reordered = flat.filter((x) => x !== k);
+              reordered.splice(targetIdx, 0, k);
+              const imgSep = reordered.indexOf("__IMAGE__");
+              nextAbove = reordered.slice(0, imgSep).filter((x) => x !== "__IMAGE__");
+              nextBelow = reordered.slice(imgSep + 1).filter((x) => x !== "__IMAGE__");
+            }
+          }
+        }
+
+        if (nextAbove.join(",") !== cur.above.join(",") || nextBelow.join(",") !== cur.below.join(",")) {
+          persistMetaLayout({ above: nextAbove, below: nextBelow });
+        }
+      }
+    };
+
+    const onMetaReorderEnd = () => {
+      if (!metaReorderState.dragging) return;
+      const wasMoved = metaReorderState.moved;
+      if (metaReorderState.activeRowEl?.classList) {
+        metaReorderState.activeRowEl.classList.remove("is-dragging");
+      }
+      metaReorderState = {
+        dragging: false,
+        moved: false,
+        key: null,
+        startY: 0,
+        startAbove: [],
+        startBelow: ["title", "filename", "description"],
+        activeRowEl: null,
+      };
+      if (wasMoved) {
+        setTimeout(() => {
+          state.suppressArtworkMetaClick = false;
+        }, 60);
+      } else {
+        state.suppressArtworkMetaClick = false;
+      }
+    };
+
+    const bindMetaRowReorder = (rowEl, key) => {
+      if (!rowEl) return;
+      rowEl.addEventListener("mousedown", (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        startMetaReorder(rowEl, key, e.clientY, e.target);
+      });
+      rowEl.addEventListener(
+        "touchstart",
+        (e) => {
+          if (!e.touches || !e.touches.length) return;
+          startMetaReorder(rowEl, key, e.touches[0].clientY, e.target);
+        },
+        { passive: true }
+      );
+    };
+
+    bindMetaRowReorder(el("artworkModalTitleRow"), "title");
+    bindMetaRowReorder(el("artworkModalFilenameRow"), "filename");
+    bindMetaRowReorder(el("artworkModalDescRow"), "description");
+    document.addEventListener("mousemove", onMetaReorderMove);
+    document.addEventListener("touchmove", onMetaReorderMove, { passive: true });
+    document.addEventListener("mouseup", onMetaReorderEnd);
+    document.addEventListener("touchend", onMetaReorderEnd);
+
+    // Audio player (direct native stereo output at max volume by default)
+    const audio = el("audioPlayer");
+    el("volumeBar").value = "1";
+    audio.volume = 1;
+    audio.playbackRate = 1.0;
+    audio.defaultPlaybackRate = 1.0;
+    audio.loop = state.loopEnabled;
+
+    const toggleMainInstrumentalPlay = () => {
+      if (state.project?.instrumental?.status !== "ready") return;
+      if (audio.paused) {
+        pauseAllReferenceAudio();
+        syncRefPlayButtons();
+        audio.play();
+      } else {
+        audio.pause();
+      }
+      syncMainInstrumentalPlaybackUi();
+    };
+
+    el("btnPlayPause").addEventListener("click", toggleMainInstrumentalPlay);
+    el("btnMainCardPlayPause")?.addEventListener("click", toggleMainInstrumentalPlay);
+    audio.addEventListener("play", () => {
+      syncMainInstrumentalPlaybackUi();
+    });
+    audio.addEventListener("pause", () => {
+      syncMainInstrumentalPlaybackUi();
+    });
+    audio.addEventListener("ended", () => {
+      if (state.loopEnabled) {
+        audio.currentTime = 0;
+        audio.play().catch(() => {});
+      } else {
+        syncMainInstrumentalPlaybackUi();
+      }
+    });
+    audio.addEventListener("loadedmetadata", () => {
+      el("seekBar").max = String(audio.duration || 100);
+      el("timeDuration").textContent = fmtTime(audio.duration);
+      syncMainInstrumentalPlaybackUi();
+    });
+    audio.addEventListener("timeupdate", () => {
+      el("seekBar").value = String(audio.currentTime || 0);
+      el("timeCurrent").textContent = fmtTime(audio.currentTime);
+      syncMainInstrumentalPlaybackUi();
+    });
+    el("seekBar").addEventListener("input", () => {
+      audio.currentTime = Number(el("seekBar").value);
+      el("timeCurrent").textContent = fmtTime(audio.currentTime);
+      syncMainInstrumentalPlaybackUi();
+    });
+    el("mainCardSeekSlider")?.addEventListener("input", () => {
+      const nextTime = Number(el("mainCardSeekSlider").value);
+      audio.currentTime = nextTime;
+      el("seekBar").value = String(nextTime);
+      el("timeCurrent").textContent = fmtTime(nextTime);
+      syncMainInstrumentalPlaybackUi();
+    });
+    el("volumeBar").addEventListener("input", () => {
+      const vol = Number(el("volumeBar").value);
+      audio.volume = vol;
+      for (const rAudio of Object.values(state.refAudioMap)) {
+        if (rAudio) rAudio.volume = vol;
+      }
+    });
+
+    el("btnToggleLoop").addEventListener("click", () => {
+      state.loopEnabled = !state.loopEnabled;
+      audio.loop = state.loopEnabled;
+      updateLoopButton();
+    });
+
+    // Diagnostics & Copy Diagnostic Report
+    const copyReport = async () => {
+      const diag = await refreshDiagnostics();
+      if (diag && diag.text_report) {
+        await navigator.clipboard.writeText(diag.text_report);
+        const msg = el("diagActionMessage");
+        if (msg) {
+          msg.textContent = "Diagnostic report copied (private lyrics and audio filenames excluded).";
+          msg.classList.remove("hidden");
+        }
+        el("saveStatus").textContent = "Diagnostic report copied";
+      }
+    };
+
+    el("btnCopyDiagTop").addEventListener("click", copyReport);
+    el("btnCopyDiag").addEventListener("click", copyReport);
+    el("btnRefreshDiag").addEventListener("click", refreshDiagnostics);
+    el("btnExportSourceReview").addEventListener("click", () => {
+      window.location.href = "/api/source-review";
+    });
+    el("btnTestInference").addEventListener("click", async () => {
+      const msg = el("diagActionMessage");
+      msg.textContent = "Running real inference test against local llama-server...";
+      msg.classList.remove("hidden");
+      try {
+        const res = await apiJson("/api/diagnostics/test-inference", { method: "POST" });
+        msg.textContent = `Real inference passed in ${res.elapsed_ms} ms (${res.sample_length_chars} chars).`;
+      } catch (err) {
+        msg.textContent = `Inference test failed: ${err.message}`;
+      }
+      await refreshDiagnostics();
+    });
+    el("btnCleanTemp").addEventListener("click", async () => {
+      const res = await apiJson("/api/diagnostics/clean-temp", { method: "POST" });
+      const msg = el("diagActionMessage");
+      msg.textContent = `Cleaned ${res.cleaned_files} temporary file(s) from D:\\SongwriterAI\\temp.`;
+      msg.classList.remove("hidden");
+      await refreshDiagnostics();
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    loadSavedSetupViewState();
+    applySetupVisibility();
+    wireEvents();
+    await initProjects();
+    await refreshDiagnostics();
+  });
+})();

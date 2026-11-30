@@ -1,0 +1,6356 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  FolderOpen,
+  Lock,
+  Minus,
+  Pause,
+  Play,
+  Redo2,
+  Search,
+  SquarePen,
+  Unlock,
+  X,
+} from 'lucide-react';
+
+type MainTab = 'preview' | 'setup' | 'tests' | 'files';
+type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
+
+interface PreviewCustomButton {
+  id: string;
+  label: string;
+  instruction: string;
+}
+
+interface BundleFileInfo {
+  path: string;
+  bytes: number;
+}
+
+interface PreviewAudioRef {
+  id: string;
+  name: string;
+  url: string;
+  vibeSummary: string;
+  userLockedVibe?: boolean;
+  estimatedBpm?: number | null;
+  estimatedKey?: string;
+  lyricsText?: string;
+  currentTime: number;
+  duration: number;
+}
+
+interface PreviewLyricSheet {
+  id: string;
+  sheetNumber: number;
+  lyricsText: string;
+  lockedLines: string[];
+  width: number | null;
+  minimized: boolean;
+  minimizedAt: number | null;
+  lastSelection: { selStart: number; selEnd: number };
+}
+
+interface PreviewHistorySnapshot {
+  sheets: PreviewLyricSheet[];
+  activeSheetId: string;
+}
+
+function clonePreviewSheets(items: PreviewLyricSheet[]): PreviewLyricSheet[] {
+  return items.map((s) => ({
+    ...s,
+    lockedLines: [...s.lockedLines],
+    lastSelection: { ...s.lastSelection },
+  }));
+}
+
+function parseBpmAndKeyFromVibeText(text: string): { bpm: number | null; key: string } {
+  const raw = String(text || '').trim();
+  let bpm: number | null = null;
+  const bpmMatch = raw.match(/\b(\d{2,3})\s*bpm\b/i);
+  if (bpmMatch) {
+    const n = Number(bpmMatch[1]);
+    if (n >= 35 && n <= 260) bpm = n;
+  }
+  let key = '';
+  const tokens = raw.split(/[·,|/]+/).map((t) => t.trim()).filter(Boolean);
+  for (const tok of tokens) {
+    if (/^\d{2,3}\s*bpm$/i.test(tok)) continue;
+    const km = tok.match(/^([A-G](?:#|b)?(?:\s*(?:major|minor|maj|min|m))?)$/i);
+    if (km) {
+      key = km[1].replace(/\s+/g, ' ');
+      break;
+    }
+  }
+  return { bpm, key };
+}
+
+interface PreviewImageRef {
+  name: string;
+  url: string;
+  description: string;
+  dimensionsText: string;
+  width: number;
+  height: number;
+  regionNotes: Record<string, string>;
+  vibeSummary: string;
+  userLockedDescription: boolean;
+  imageBase64?: string;
+  mimeType?: string;
+  aiAnalyzing?: boolean;
+}
+
+interface PreviewLyricistRefItem {
+  id: string;
+  libraryId?: string;
+  title: string;
+  fileName?: string;
+  source: 'file' | 'manual' | 'library' | 'image';
+  text: string;
+  vibeSummary?: string;
+  ocrText?: string;
+  imageUrl?: string;
+  lineCount: number;
+}
+
+interface PreviewBrowseCandidate {
+  id: string;
+  title: string;
+  fileName?: string;
+  source: 'file' | 'manual' | 'library' | 'image';
+  text: string;
+  vibeSummary?: string;
+  ocrText?: string;
+  imageUrl?: string;
+  lineCount: number;
+  checked: boolean;
+}
+
+interface PreviewLyricist {
+  id: string;
+  name: string;
+  personality: string;
+  referenceLyrics: PreviewLyricistRefItem[];
+  sampleLyrics: string;
+  styleNotes: string;
+  voiceProfile: string;
+}
+
+function countPreviewLines(text: string): number {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean).length;
+}
+
+function derivePreviewLyricsTitle(text: string, fallback = 'New lyrics'): string {
+  const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const firstLyric = lines.find((ln) => !/^\[.+\]$/.test(ln)) || lines[0] || '';
+  return firstLyric ? firstLyric.slice(0, 42) : fallback;
+}
+
+function isPreviewImageCandidate(file: File): boolean {
+  const fname = file.name.toLowerCase();
+  const ftype = file.type.toLowerCase();
+  return ftype.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico|tiff?|heic|heif)$/i.test(fname);
+}
+
+function analyzePreviewLyricistSamples(
+  sampleLyrics: string,
+  personality = '',
+  referenceLyrics: PreviewLyricistRefItem[] = []
+): string {
+  const combinedText =
+    sampleLyrics.trim() ||
+    referenceLyrics
+      .map((r) => (r.source === 'image' ? r.ocrText || '' : r.text).trim())
+      .filter(Boolean)
+      .join('\n\n');
+  const rawLines = combinedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\[.+\]$/.test(l));
+  const cleanPersonality = personality.trim();
+  const imgVibes = referenceLyrics
+    .filter((r) => r.source === 'image' && r.vibeSummary)
+    .map((r) => r.vibeSummary as string);
+  if (rawLines.length === 0) {
+    const parts = [imgVibes[0] ? `Visual mood: ${imgVibes[0]}` : '', cleanPersonality].filter(Boolean);
+    return parts.join(' · ') || 'Custom lyrics persona';
+  }
+  const wordCounts = rawLines.map((l) => (l.match(/[A-Za-z0-9']+/g) || []).length);
+  const avgWords = wordCounts.reduce((a, b) => a + b, 0) / Math.max(1, wordCounts.length);
+  const cadence =
+    avgWords <= 5.5
+      ? 'short punchy lines'
+      : avgWords <= 9.0
+      ? 'mid-length conversational phrasing'
+      : 'detailed narrative lines';
+
+  const endWords = rawLines
+    .map((l) => {
+      const m = l.match(/([A-Za-z']+)(?:[^A-Za-z']*)$/);
+      return m ? m[1].toLowerCase() : '';
+    })
+    .filter(Boolean);
+  let rhymePairs = 0;
+  for (let i = 1; i < endWords.length; i++) {
+    const a = endWords[i - 1];
+    const b = endWords[i];
+    if (a && b && a !== b && a.slice(-2) === b.slice(-2)) rhymePairs++;
+  }
+  const rhymeStyle = rhymePairs > 0 ? 'tight end-rhyme structure' : 'natural / slant-rhyme flow';
+  const lowered = ` ${rawLines.join(' ').toLowerCase()} `;
+  const firstPersonHits = [' i ', " i'm ", " i've ", ' my ', ' me '].reduce(
+    (acc, w) => acc + (lowered.includes(w) ? 1 : 0),
+    0
+  );
+  const pov = firstPersonHits >= 2 ? 'intimate first-person voice' : 'vivid observational voice';
+  const base = `${rawLines.length} reference line${rawLines.length === 1 ? '' : 's'} · ${cadence} · ${rhymeStyle} · ${pov}`;
+  return cleanPersonality ? `${cleanPersonality} · ${base}` : base;
+}
+
+interface PreviewProject {
+  title: string;
+  subject: string;
+  perspective: string;
+  emotionalDirection: string;
+  emotionalIntensity: 'Low' | 'Medium' | 'High';
+  syllableTarget: number;
+  acceptedReferences: string;
+  manualBpm: string;
+  manualKey: string;
+  lyricsText: string;
+  lockedLines: string[];
+}
+
+const INITIAL_PREVIEW: PreviewProject = {
+  title: '',
+  subject: '',
+  perspective: 'First person (I)',
+  emotionalDirection: '',
+  emotionalIntensity: 'Medium',
+  syllableTarget: 8,
+  acceptedReferences: '',
+  manualBpm: '',
+  manualKey: '',
+  lyricsText: '',
+  lockedLines: [],
+};
+
+const DOWNLOAD_ITEMS = [
+  {
+    name: 'Portable Python 3.12 (Windows x86_64)',
+    pattern: 'cpython-3.12.*-x86_64-pc-windows-msvc-install_only.tar.gz',
+    url: 'https://github.com/astral-sh/python-build-standalone/releases',
+    downloadSize: '~28 MB',
+    installedSize: '~90 MB',
+    license: 'PSF-2.0',
+    purpose: 'Self-contained 64-bit Python 3.12 runtime on D:\\SongwriterAI\\runtime\\python.',
+    requiredM1: true,
+  },
+  {
+    name: 'llama.cpp Windows x64 CPU (Pinned b12628)',
+    pattern: 'llama-b12628-bin-win-cpu-x64.zip',
+    url: 'https://github.com/ggml-org/llama.cpp/releases/download/b12628/llama-b12628-bin-win-cpu-x64.zip',
+    downloadSize: '~35 MB',
+    installedSize: '~85 MB',
+    license: 'MIT',
+    purpose: 'Pinned Windows x64 CPU llama-server.exe process bound to 127.0.0.1.',
+    requiredM1: true,
+  },
+  {
+    name: 'Qwen3-4B Q4_K_M GGUF Weights',
+    pattern: 'Qwen3-4B-Q4_K_M.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf',
+    downloadSize: '~2.50 GB',
+    installedSize: '~2.50 GB (~3.5-5.5 GB RAM)',
+    license: 'Apache-2.0',
+    purpose: 'Default offline lyric generation model (CPU-first; avoids 3 GB GTX 1060 VRAM overflow).',
+    requiredM1: true,
+  },
+  {
+    name: 'FFmpeg Essentials Windows x64',
+    pattern: 'ffmpeg-release-essentials.zip',
+    url: 'https://www.gyan.dev/ffmpeg/builds/',
+    downloadSize: '~85 MB',
+    installedSize: '~140 MB',
+    license: 'GPL-3.0',
+    purpose: 'Optional in Milestone 1; required in Milestone 2 for BPM/key & audio analysis.',
+    requiredM1: false,
+  },
+];
+
+const TEST_LEDGER = [
+  {
+    category: '1. Unit Tests',
+    scope: 'D: storage & cache env scoping, Lyricist CRUD/validation/240-char Personality/unlimited refs & Reference Library + Image OCR/vibe & legacy migration, 7-mode Lyricist prompt matrix, blank defaults, universal audio validation, BPM/Key DSP accuracy, tempo/key/rhyme helpers, Qwen <think> stripping, exact HTML/Preview placeholders & Window 1/2/3/4 copy, upload labels/icons & menu order',
+    status: 'PASS',
+    evidence: '17 unit & HTML/preview structure tests passed via python3 -m unittest',
+  },
+  {
+    category: '2. Mocked Interface & DOM Tests',
+    scope: 'ThreadingHTTPServer + mocked llama-server bridge + Node VM live app.js DOM harness: Song Title Enter-lock/unlock, BPM/Key x-unlock, Window 1 -> Window 2 Create a Lyricist -> Window 3 Reference lyrics & songs (unlimited .txt/.md/.lrc/.srt/.rtf + image files, Songs tab, search, Edit .txt, corner x delete, Apply) -> Window 4 Add lyrics (OK) + multi-Lyricist songwriting matrix',
+    status: 'PASS',
+    evidence: '4 end-to-end HTTP + multi-Lyricist interactive DOM tests passed in sandbox',
+  },
+  {
+    category: '3. Real Model Integration Tests',
+    scope: 'Actual llama-server.exe (b12628) loading Qwen3-4B-Q4_K_M.gguf and generating lyric completions on CPU',
+    status: 'NOT RUN',
+    evidence: 'Requires Windows PC execution with Qwen3-4B-Q4_K_M.gguf in D:\\SongwriterAI\\models',
+  },
+  {
+    category: '4. Windows Acceptance Tests',
+    scope: 'D:\\SongwriterAI writability, zero C: fallback, SETUP.bat / START_APP.bat / CHECK_APP.bat exit codes, disconnected operation',
+    status: 'BLOCKED',
+    evidence: 'Cloud preview runs on Linux sandbox; skipped cleanly in test_windows_acceptance.py',
+  },
+  {
+    category: '5. Human Writing-Quality Review',
+    scope: 'Singability, rhyme adherence, right-click next-line flow, and lyric naturalness with your real instrumental',
+    status: 'NOT RUN',
+    evidence: 'Awaits your hands-on evaluation on Windows',
+  },
+];
+
+function formatClock(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function previewFftMag(re: Float32Array, im: Float32Array): Float32Array {
+  const n = re.length;
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    if (i < j) {
+      [re[i], re[j]] = [re[j], re[i]];
+      [im[i], im[j]] = [im[j], im[i]];
+    }
+    let m = n >> 1;
+    while (m >= 1 && j >= m) {
+      j -= m;
+      m >>= 1;
+    }
+    j += m;
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const step = (-2 * Math.PI) / size;
+    for (let i = 0; i < n; i += size) {
+      for (let k = 0; k < half; k++) {
+        const angle = k * step;
+        const wr = Math.cos(angle);
+        const wi = Math.sin(angle);
+        const idx = i + k + half;
+        const tr = wr * re[idx] - wi * im[idx];
+        const ti = wr * im[idx] + wi * re[idx];
+        re[idx] = re[i + k] - tr;
+        im[idx] = im[i + k] - ti;
+        re[i + k] += tr;
+        im[i + k] += ti;
+      }
+    }
+  }
+  const mag = new Float32Array(n >> 1);
+  for (let i = 0; i < mag.length; i++) {
+    mag[i] = Math.hypot(re[i], im[i]);
+  }
+  return mag;
+}
+
+const PREVIEW_KEY_MAJ = ['C maj', 'C# maj', 'D maj', 'Eb maj', 'E maj', 'F maj', 'F# maj', 'G maj', 'Ab maj', 'A maj', 'Bb maj', 'B maj'];
+const PREVIEW_KEY_MIN = ['Cm', 'C#m', 'Dm', 'Ebm', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am', 'Bbm', 'Bm'];
+const PREVIEW_KS_MAJ = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+const PREVIEW_KS_MIN = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+function previewPearsonCorr(a: number[], b: number[]): number {
+  let ma = 0;
+  let mb = 0;
+  for (let i = 0; i < 12; i++) {
+    ma += a[i];
+    mb += b[i];
+  }
+  ma /= 12;
+  mb /= 12;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < 12; i++) {
+    const xa = a[i] - ma;
+    const xb = b[i] - mb;
+    num += xa * xb;
+    da += xa * xa;
+    db += xb * xb;
+  }
+  const den = Math.sqrt(da * db);
+  return den > 1e-12 ? num / den : 0;
+}
+
+function previewDetectKey(mono: Float32Array, sr: number): string {
+  if (mono.length < 2048 || sr <= 0) return '';
+  const ds = Math.max(1, Math.round(sr / 22050));
+  const workLen = Math.floor(mono.length / ds);
+  const workSr = sr / ds;
+  let fftSize = 4096;
+  if (workLen < fftSize) fftSize = workLen >= 2048 ? 2048 : 1024;
+  if (workLen < fftSize) return '';
+
+  const binHz = workSr / fftSize;
+  const minBin = Math.max(1, Math.floor(55 / binHz));
+  const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(2200 / binHz));
+  if (maxBin <= minBin) return '';
+
+  const re = new Float32Array(fftSize);
+  const im = new Float32Array(fftSize);
+  const hann = new Float32Array(fftSize);
+  for (let k = 0; k < fftSize; k++) hann[k] = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
+
+  const binIdx: number[] = [];
+  const binPc: number[] = [];
+  const binW: number[] = [];
+  for (let b = minBin; b <= maxBin; b++) {
+    const hz = b * binHz;
+    const midi = 69 + 12 * Math.log2(hz / 440);
+    const rounded = Math.round(midi);
+    const pc = ((rounded % 12) + 12) % 12;
+    const w = Math.max(0, 1 - Math.abs(midi - rounded) * 1.4);
+    if (w > 0) {
+      binIdx.push(b);
+      binPc.push(pc);
+      binW.push(w);
+    }
+  }
+
+  const maxFrames = 32;
+  const step = Math.max(fftSize >> 1, Math.floor((workLen - fftSize) / maxFrames));
+  const chroma = new Float64Array(12);
+  let used = 0;
+  for (let pos = 0; pos + fftSize <= workLen && used < maxFrames; pos += step) {
+    let frameE = 0;
+    for (let k = 0; k < fftSize; k++) {
+      const s = mono[(pos + k) * ds];
+      frameE += s * s;
+      re[k] = s * hann[k];
+      im[k] = 0;
+    }
+    if (frameE / fftSize < 1e-7) continue;
+    const mag = previewFftMag(re, im);
+    for (let i = 0; i < binIdx.length; i++) chroma[binPc[i]] += mag[binIdx[i]] * binW[i];
+    used++;
+  }
+
+  let tot = 0;
+  for (let i = 0; i < 12; i++) tot += chroma[i];
+  if (tot <= 1e-9) return '';
+  const chromaNorm = Array.from(chroma, (c) => c / tot);
+
+  let bestScore = -2;
+  let bestKey = '';
+  for (let tonic = 0; tonic < 12; tonic++) {
+    const rot: number[] = [];
+    for (let i = 0; i < 12; i++) rot.push(chromaNorm[(tonic + i) % 12]);
+    const sMaj = previewPearsonCorr(rot, PREVIEW_KS_MAJ);
+    if (sMaj > bestScore) { bestScore = sMaj; bestKey = PREVIEW_KEY_MAJ[tonic]; }
+    const sMin = previewPearsonCorr(rot, PREVIEW_KS_MIN);
+    if (sMin > bestScore) { bestScore = sMin; bestKey = PREVIEW_KEY_MIN[tonic]; }
+  }
+  return bestScore >= 0.25 ? bestKey : '';
+}
+
+function previewDetectBpm(mono: Float32Array, sr: number): number | null {
+  if (mono.length < sr || sr <= 0) return null;
+  const hop = Math.max(128, Math.round(sr * 0.01));
+  const envRate = sr / hop;
+  const alpha = Math.min(0.9, (2 * Math.PI * 240) / (sr + 2 * Math.PI * 240));
+  const betaEnv = Math.min(0.9, (2 * Math.PI * 22) / (sr + 2 * Math.PI * 22));
+  const limit = Math.min(mono.length, Math.round(sr * 60));
+  const lowLog: number[] = [];
+  const fullLog: number[] = [];
+  let lp = 0;
+  let eLow = 0;
+  let eFull = 0;
+  for (let i = 0; i < limit; i++) {
+    const v = mono[i];
+    lp += alpha * (v - lp);
+    eLow += betaEnv * (lp * lp - eLow);
+    eFull += betaEnv * (v * v - eFull);
+    if ((i + 1) % hop === 0) {
+      lowLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eLow))));
+      fullLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eFull))));
+    }
+  }
+  const nFrames = fullLog.length;
+  if (nFrames < 120) return null;
+
+  const odf = new Float64Array(nFrames);
+  for (let t = 1; t < nFrames; t++) {
+    const dl = Math.max(0, lowLog[t] - lowLog[t - 1]);
+    const df = Math.max(0, fullLog[t] - fullLog[t - 1]);
+    odf[t] = 1.6 * dl + df;
+  }
+
+  const win = 10;
+  const centered = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    const lo = Math.max(0, t - win);
+    const hi = Math.min(nFrames, t + win + 1);
+    let m = 0;
+    for (let k = lo; k < hi; k++) m += odf[k];
+    centered[t] = Math.max(0, odf[t] - m / (hi - lo));
+  }
+
+  const minLag = Math.max(4, Math.round((envRate * 60) / 210));
+  const maxLag = Math.min(nFrames >> 1, Math.round((envRate * 60) / 35));
+  if (maxLag <= minLag) return null;
+
+  const acf = new Float64Array(maxLag + 2);
+  let meanAcf = 0;
+  let lagCount = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let s = 0;
+    const limitI = nFrames - lag;
+    for (let i = 0; i < limitI; i++) s += centered[i] * centered[i + lag];
+    const val = s / Math.max(1, limitI);
+    acf[lag] = val;
+    meanAcf += val;
+    lagCount++;
+  }
+  meanAcf /= Math.max(1, lagCount);
+
+  const acfInterp = (lagF: number) => {
+    if (lagF < minLag || lagF >= maxLag) return 0;
+    const i0 = Math.floor(lagF);
+    const frac = lagF - i0;
+    return acf[i0] * (1 - frac) + acf[i0 + 1] * frac;
+  };
+
+  let bestBpm = 0;
+  let bestScore = 0;
+  for (let stepIdx = 60 * 2; stepIdx <= 175 * 2; stepIdx++) {
+    const bpm = stepIdx / 2;
+    const lag = (envRate * 60) / bpm;
+    const c1 = acfInterp(lag);
+    const c2 = acfInterp(lag * 2);
+    const c3 = acfInterp(lag * 3);
+    const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpm / 108) / 0.62, 2));
+    const score = (c1 + 0.5 * c2 + 0.25 * c3) * (0.85 + 0.15 * prior);
+    if (score > bestScore) {
+      bestScore = score;
+      bestBpm = bpm;
+    }
+  }
+  const directBest = acfInterp((envRate * 60) / Math.max(1, bestBpm));
+  if (bestBpm <= 0 || directBest < Math.max(1e-7, meanAcf * 1.35)) return null;
+
+  if (bestBpm < 82 && bestBpm * 2 <= 175) {
+    if (acfInterp((envRate * 60) / (bestBpm * 2)) > 0.72 * directBest) bestBpm *= 2;
+  } else if (bestBpm > 142) {
+    if (acfInterp((envRate * 60) / (bestBpm * 0.5)) > 1.12 * directBest) bestBpm *= 0.5;
+  }
+  return Math.round(bestBpm);
+}
+
+interface PreviewAudioAnalysis {
+  estimatedBpm: number | null;
+  estimatedKey: string;
+  vibeSummary: string;
+}
+
+const PREVIEW_NON_AUDIO_EXTS = /\.(txt|md|json|csv|xml|html|htm|css|js|ts|tsx|py|bat|sh|exe|dll|zip|pdf|png|jpg|jpeg|webp|gif|svg)$/i;
+
+function isPreviewAudioFile(file: File): boolean {
+  if (PREVIEW_NON_AUDIO_EXTS.test(file.name)) return false;
+  if (file.type && file.type.startsWith('audio/')) return true;
+  return /\.(mp3|wav|m4a|flac|ogg|oga|opus|aac|aiff|aif|wma|alac|caf|webm|mka|mp2|ac3|amr|3gp|m4b|m4r|wv|mpc|mid|midi|spx|au|snd|dts|tta|dsf|dff|ra|rm)$/i.test(
+    file.name
+  );
+}
+
+async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis> {
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded audio (${file.name})` };
+  let ctx: AudioContext | null = null;
+  try {
+    const buf = await file.arrayBuffer();
+    ctx = new AudioCtx();
+    const decoded = await ctx.decodeAudioData(buf);
+    const sr = decoded.sampleRate || 44100;
+    const channels = decoded.numberOfChannels || 1;
+    const total = decoded.length;
+    const dur = decoded.duration || 0;
+    if (total < 1024) return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)` };
+
+    const c0 = decoded.getChannelData(0);
+    const c1 = channels > 1 ? decoded.getChannelData(1) : null;
+    const mono = new Float32Array(total);
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < total; i++) {
+      const v = c1 ? (c0[i] + c1[i]) * 0.5 : c0[i];
+      mono[i] = v;
+      sumSq += v * v;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+    }
+    const rms = Math.sqrt(sumSq / total);
+    const crest = peak / Math.max(rms, 1e-6);
+
+    const fftSize = 1024;
+    const frames = 24;
+    const step = Math.max(fftSize, Math.floor((total - fftSize) / frames));
+    let lowE = 0;
+    let midE = 0;
+    let highE = 0;
+    const re = new Float32Array(fftSize);
+    const im = new Float32Array(fftSize);
+    const binHz = sr / fftSize;
+    for (let f = 0; f < frames && f * step + fftSize <= total; f++) {
+      const offset = f * step;
+      for (let k = 0; k < fftSize; k++) {
+        const hann = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
+        re[k] = mono[offset + k] * hann;
+        im[k] = 0;
+      }
+      const mag = previewFftMag(re, im);
+      for (let b = 1; b < mag.length; b++) {
+        const hz = b * binHz;
+        const pwr = mag[b] * mag[b];
+        if (hz < 250) lowE += pwr;
+        else if (hz < 2500) midE += pwr;
+        else highE += pwr;
+      }
+    }
+    const totE = lowE + midE + highE || 1;
+    const lowRatio = lowE / totE;
+    const highRatio = highE / totE;
+
+    const bestBpm = previewDetectBpm(mono, sr);
+    const bestKey = previewDetectKey(mono, sr);
+
+    let energyLabel = 'balanced mid-energy';
+    if (rms < 0.045) energyLabel = 'intimate / soft dynamics';
+    else if (rms >= 0.14) energyLabel = 'punchy / high-energy';
+    if (crest > 6.8 && rms >= 0.03) energyLabel += ' (dynamic build)';
+
+    let toneLabel = 'midrange chord/vocal-forward';
+    if (lowRatio > 0.55 && highRatio < 0.08) toneLabel = 'deep / bass-heavy warm';
+    else if (lowRatio > 0.45) toneLabel = 'warm / low-mid rich';
+    else if (highRatio > 0.22) toneLabel = 'bright / crisp top-end';
+
+    let paceLabel = 'steady groove';
+    if (bestBpm !== null) {
+      if (bestBpm < 84) paceLabel = 'slow / atmospheric';
+      else if (bestBpm <= 116) paceLabel = 'mid-tempo groove';
+      else paceLabel = 'driving / upbeat pulse';
+    }
+
+    const parts = [
+      ...(bestBpm !== null ? [`${bestBpm} BPM`] : []),
+      ...(bestKey ? [bestKey] : []),
+      paceLabel,
+      toneLabel,
+      energyLabel,
+    ];
+    return {
+      estimatedBpm: bestBpm,
+      estimatedKey: bestKey,
+      vibeSummary: `${parts.join(' · ')} (${dur.toFixed(1)}s ${channels > 1 ? 'stereo' : 'mono'})`,
+    };
+  } catch {
+    return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded reference (${file.name})` };
+  } finally {
+    if (ctx && typeof ctx.close === 'function') {
+      ctx.close().catch(() => {});
+    }
+  }
+}
+
+interface PreviewImageAnalysisDetails {
+  description: string;
+  dimensionsText: string;
+  width: number;
+  height: number;
+  regionNotes: Record<string, string>;
+  vibeSummary: string;
+  imageBase64?: string;
+  mimeType?: string;
+}
+
+async function analyzePreviewImageFileDetailed(file: File): Promise<PreviewImageAnalysisDetails> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width || 0;
+        const h = img.naturalHeight || img.height || 0;
+        const dimensionsText = w && h ? `(${w}x${h})` : '';
+        const sz = 64;
+        const canvas = document.createElement('canvas');
+        canvas.width = sz;
+        canvas.height = sz;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          const desc = `Uploaded Album Artwork (${file.name})`;
+          resolve({
+            description: desc,
+            dimensionsText,
+            width: w,
+            height: h,
+            regionNotes: {},
+            vibeSummary: `${desc}${dimensionsText ? ` ${dimensionsText}` : ''}`.trim(),
+          });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, sz, sz);
+        const px = ctx.getImageData(0, 0, sz, sz).data;
+        const n = sz * sz;
+        let sR = 0, sG = 0, sB = 0, sL = 0, sS = 0;
+        const lumas: number[] = [];
+        const grid = Array.from({ length: 9 }, () => ({ n: 0, r: 0, g: 0, b: 0, l: 0, s: 0 }));
+        for (let y = 0; y < sz; y++) {
+          const gy = Math.min(2, Math.floor((y * 3) / sz));
+          for (let x = 0; x < sz; x++) {
+            const gx = Math.min(2, Math.floor((x * 3) / sz));
+            const i = (y * sz + x) * 4;
+            const r = px[i], g = px[i + 1], b = px[i + 2];
+            sR += r; sG += g; sB += b;
+            const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            sL += luma;
+            lumas.push(luma);
+            const mx = Math.max(r, g, b);
+            const mn = Math.min(r, g, b);
+            const sat = mx === 0 ? 0 : (mx - mn) / mx;
+            sS += sat;
+            const cell = grid[gy * 3 + gx];
+            cell.n += 1; cell.r += r; cell.g += g; cell.b += b; cell.l += luma; cell.s += sat;
+          }
+        }
+        const avgR = sR / n, avgG = sG / n, avgB = sB / n, avgL = sL / n, avgS = sS / n;
+        let vL = 0;
+        for (const l of lumas) vL += (l - avgL) * (l - avgL);
+        const stdL = Math.sqrt(vL / n);
+
+        const describeCell = (r: number, g: number, b: number, l: number, s: number) => {
+          const light = l < 58 ? 'deep shadow' : l < 110 ? 'dim moody light' : l > 185 ? 'bright glow' : 'balanced light';
+          let hue = 'neutral tones';
+          if (s < 0.14) hue = 'monochrome tones';
+          else if (r > b + 28 && r >= g) hue = g > 110 ? 'warm amber & gold' : 'crimson & warm red';
+          else if (b > r + 24 && b >= g) hue = 'cool blue & cyan';
+          else if (r > g + 20 && b > g + 20) hue = 'violet & magenta';
+          else if (g >= r && g >= b) hue = 'emerald & forest green';
+          return `${light}, ${hue}`;
+        };
+        const regionKeys = [
+          'top-left', 'top-center', 'top-right',
+          'middle-left', 'center', 'middle-right',
+          'bottom-left', 'bottom-center', 'bottom-right',
+        ];
+        const regionNotes: Record<string, string> = {};
+        regionKeys.forEach((k, idx) => {
+          const c = grid[idx];
+          if (c.n > 0) regionNotes[k] = describeCell(c.r / c.n, c.g / c.n, c.b / c.n, c.l / c.n, c.s / c.n);
+        });
+
+        let brightness = 'twilight / balanced lighting';
+        if (avgL < 58) brightness = 'dark / nocturnal shadow';
+        else if (avgL < 105) brightness = 'moody / dim atmosphere';
+        else if (avgL > 185) brightness = 'bright / sunlit clarity';
+
+        let palette = 'neutral balanced tones';
+        if (avgS < 0.14) palette = 'monochrome / muted grayscale';
+        else if (avgR > avgB + 28 && avgR >= avgG) palette = avgG > 110 ? 'warm amber & golden glow' : 'fiery crimson & warm red';
+        else if (avgB > avgR + 24 && avgB >= avgG) palette = 'cool midnight blue & cyan';
+        else if (avgR > avgG + 20 && avgB > avgG + 20) palette = 'neon violet & magenta dusk';
+        else if (avgG >= avgR && avgG >= avgB) palette = 'earthy forest & emerald';
+
+        let contrast = 'soft hazy texture';
+        if (stdL > 68) contrast = 'high-contrast dramatic';
+        else if (avgS > 0.45) contrast = 'vivid saturated mood';
+
+        let imageBase64: string | undefined;
+        let mimeType = 'image/jpeg';
+        try {
+          const maxSide = 768;
+          const scale = w > 0 && h > 0 ? Math.min(1, maxSide / Math.max(w, h)) : 1;
+          const encCanvas = document.createElement('canvas');
+          encCanvas.width = Math.max(64, Math.round((w || 512) * scale));
+          encCanvas.height = Math.max(64, Math.round((h || 512) * scale));
+          const encCtx = encCanvas.getContext('2d');
+          if (encCtx) {
+            encCtx.drawImage(img, 0, 0, encCanvas.width, encCanvas.height);
+            const dataUrl = encCanvas.toDataURL('image/jpeg', 0.85);
+            imageBase64 = dataUrl.split(',')[1];
+          }
+        } catch {}
+
+        URL.revokeObjectURL(url);
+        const description = `${brightness} · ${palette} · ${contrast}`;
+        const vibeSummary = `${description}${dimensionsText ? ` ${dimensionsText}` : ''}`;
+        resolve({
+          description,
+          dimensionsText,
+          width: w,
+          height: h,
+          regionNotes,
+          vibeSummary,
+          imageBase64,
+          mimeType,
+        });
+      } catch {
+        URL.revokeObjectURL(url);
+        const desc = `Uploaded Album Artwork (${file.name})`;
+        resolve({
+          description: desc,
+          dimensionsText: '',
+          width: 0,
+          height: 0,
+          regionNotes: {},
+          vibeSummary: desc,
+        });
+      }
+    };
+    img.onerror = async () => {
+      URL.revokeObjectURL(url);
+      try {
+        const buf = await file.slice(0, 65536).arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const ext = (file.name.split('.').pop() || 'image').toUpperCase();
+        let sum = 0;
+        const limit = Math.min(bytes.length, 4096);
+        for (let i = 0; i < limit; i++) sum += bytes[i];
+        const mean = limit ? sum / limit : 128;
+        const brightness =
+          mean < 88
+            ? 'dark / moody shadow'
+            : mean > 170
+            ? 'bright / crisp exposure'
+            : 'twilight / balanced atmosphere';
+        const words = file.name.replace(/\.[^.]+$/, '').split(/[_\-\s.]+/).filter((w) => w.length >= 3);
+        const motif = words.length ? `inspired by "${words.slice(0, 4).join(' ')}"` : `${ext} visual artwork`;
+        const desc = `${brightness} · ${motif}`;
+        resolve({
+          description: desc,
+          dimensionsText: '',
+          width: 0,
+          height: 0,
+          regionNotes: {},
+          vibeSummary: desc,
+        });
+      } catch {
+        const desc = `Visual artwork reference (${file.name})`;
+        resolve({
+          description: desc,
+          dimensionsText: '',
+          width: 0,
+          height: 0,
+          regionNotes: {},
+          vibeSummary: desc,
+        });
+      }
+    };
+    img.src = url;
+  });
+}
+
+async function analyzePreviewImageFile(file: File): Promise<string> {
+  const res = await analyzePreviewImageFileDetailed(file);
+  return res.vibeSummary;
+}
+
+async function renderCroppedImageBase64(
+  imageUrl: string,
+  crop: { zoom: number; panX: number; panY: number }
+): Promise<string | null> {
+  if (!imageUrl || crop.zoom <= 1.01) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const side = 512;
+        const canvas = document.createElement('canvas');
+        canvas.width = side;
+        canvas.height = side;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, side, side);
+        const nw = img.naturalWidth || img.width || side;
+        const nh = img.naturalHeight || img.height || side;
+        const fitScale = Math.min(side / nw, side / nh);
+        const dw = nw * fitScale;
+        const dh = nh * fitScale;
+        ctx.save();
+        ctx.translate(side / 2 + crop.panX * side, side / 2 + crop.panY * side);
+        ctx.scale(crop.zoom, crop.zoom);
+        ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+        ctx.restore();
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        resolve(dataUrl.split(',')[1] || null);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = imageUrl;
+  });
+}
+
+function computePreviewViewportLocked(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return true;
+  const doc = document as Document & { webkitFullscreenElement?: Element | null };
+  if (doc.fullscreenElement || doc.webkitFullscreenElement) return true;
+  if (window.matchMedia?.('(display-mode: fullscreen)')?.matches) return true;
+  const ow = Number(window.outerWidth) || 0;
+  const oh = Number(window.outerHeight) || 0;
+  const aw = Number(window.screen?.availWidth) || 0;
+  const ah = Number(window.screen?.availHeight) || 0;
+  const sw = Number(window.screen?.width) || aw;
+  const sh = Number(window.screen?.height) || ah;
+  if (sw > 0 && sh > 0 && ow >= sw - 16 && oh >= sh - 16) return true;
+  if (aw > 0 && ah > 0 && ow > 0 && oh > 0) {
+    return ow >= aw - 40 && oh >= ah - 130;
+  }
+  return (Number(window.innerWidth) || 1280) >= 1024;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<MainTab>('preview');
+  const [bundleFiles, setBundleFiles] = useState<BundleFileInfo[]>([]);
+  const [selectedFile, setSelectedFile] = useState<string>('SETUP.bat');
+  const [selectedContent, setSelectedContent] = useState<string>('');
+  const [fileLoading, setFileLoading] = useState<boolean>(false);
+  const [copiedPath, setCopiedPath] = useState<boolean>(false);
+  const [diagCopied, setDiagCopied] = useState<boolean>(false);
+
+  // Studio preview state
+  const [preview, setPreview] = useState<PreviewProject>(INITIAL_PREVIEW);
+  const [sheets, setSheets] = useState<PreviewLyricSheet[]>([
+    {
+      id: 'sheet-1',
+      sheetNumber: 1,
+      lyricsText: INITIAL_PREVIEW.lyricsText,
+      lockedLines: [...INITIAL_PREVIEW.lockedLines],
+      width: null,
+      minimized: false,
+      minimizedAt: null,
+      lastSelection: { selStart: 0, selEnd: 0 },
+    },
+    {
+      id: 'sheet-2',
+      sheetNumber: 2,
+      lyricsText: '',
+      lockedLines: [],
+      width: null,
+      minimized: false,
+      minimizedAt: null,
+      lastSelection: { selStart: 0, selEnd: 0 },
+    },
+  ]);
+  const [activeSheetId, setActiveSheetId] = useState<string>('sheet-1');
+  const [undoStack, setUndoStack] = useState<PreviewHistorySnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<PreviewHistorySnapshot[]>([]);
+  const [draggingSwapSheetId, setDraggingSwapSheetId] = useState<string | null>(null);
+  const sheetSwapDragRef = useRef<{ dragging: boolean; sheetId: string | null; startX: number }>({
+    dragging: false,
+    sheetId: null,
+    startX: 0,
+  });
+  const sheetResizeRef = useRef<{
+    resizing: boolean;
+    sheetId: string | null;
+    startX: number;
+    startY: number;
+    startWidth: number;
+    startHeight: number;
+  }>({
+    resizing: false,
+    sheetId: null,
+    startX: 0,
+    startY: 0,
+    startWidth: 760,
+    startHeight: 420,
+  });
+  const [resizingSheetId, setResizingSheetId] = useState<string | null>(null);
+  const [sharedSheetHeight, setSharedSheetHeight] = useState<number | null>(null);
+  const [lyricsPreviewFullscreen, setLyricsPreviewFullscreen] = useState<boolean>(false);
+  const lyricsPreviewFullscreenRef = useRef<boolean>(false);
+  lyricsPreviewFullscreenRef.current = lyricsPreviewFullscreen;
+  const [fullscreenSheetWidths, setFullscreenSheetWidths] = useState<Record<string, number>>(() => {
+    try {
+      const raw = window.localStorage.getItem('songwriter_preview_fs_sheet_widths');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const clean: Record<string, number> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            const num = Number(v);
+            if (Number.isFinite(num) && num >= 160 && num <= 2400) {
+              clean[k] = Math.round(num);
+            }
+          }
+          return clean;
+        }
+      }
+    } catch {}
+    return {};
+  });
+  const fullscreenSheetWidthsRef = useRef<Record<string, number>>(fullscreenSheetWidths);
+  fullscreenSheetWidthsRef.current = fullscreenSheetWidths;
+  const [fullscreenSheetHeight, setFullscreenSheetHeight] = useState<number | null>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem('songwriter_preview_fs_sheet_height'));
+      if (Number.isFinite(raw) && raw >= 150 && raw <= 1600) return Math.round(raw);
+    } catch {}
+    return null;
+  });
+  const fullscreenSheetHeightRef = useRef<number | null>(fullscreenSheetHeight);
+  fullscreenSheetHeightRef.current = fullscreenSheetHeight;
+  const [stageAvailWidth, setStageAvailWidth] = useState<number>(800);
+  const sheetTextareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const sheetCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const sheetsRef = useRef<PreviewLyricSheet[]>(sheets);
+  sheetsRef.current = sheets;
+  const activeSheetIdRef = useRef<string>(activeSheetId);
+  activeSheetIdRef.current = activeSheetId;
+
+  const [setupOpen, setSetupOpen] = useState<boolean>(true);
+  const [setupWidth, setSetupWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem('songwriter_preview_setup_width'));
+      if (Number.isFinite(raw) && raw >= 195 && raw <= 680) return Math.round(raw);
+    } catch {}
+    return 260;
+  });
+  const [setupSections, setSetupSections] = useState<{ mainInst: boolean; audioRefs: boolean; imageRef: boolean }>({
+    mainInst: true,
+    audioRefs: true,
+    imageRef: true,
+  });
+  const setupAsideRef = useRef<HTMLElement | null>(null);
+  const setupScrollTopRef = useRef<number>(0);
+  const [isResizingSetup, setIsResizingSetup] = useState<boolean>(false);
+  const setupResizeRef = useRef<{ resizing: boolean; startX: number; startWidth: number }>({
+    resizing: false,
+    startX: 0,
+    startWidth: 260,
+  });
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280
+  );
+  const [isPreviewViewportLocked, setIsPreviewViewportLocked] = useState<boolean>(() =>
+    computePreviewViewportLocked()
+  );
+  const [dockWidth, setDockWidth] = useState<number | null>(null);
+  const [isResizingDockWidth, setIsResizingDockWidth] = useState<boolean>(false);
+  const dockWidthResizeRef = useRef<{ resizing: boolean; startX: number; startWidth: number; dir: 1 | -1 }>({
+    resizing: false,
+    startX: 0,
+    startWidth: 760,
+    dir: 1,
+  });
+  const centerStageRef = useRef<HTMLElement | null>(null);
+  const lyricColumnRef = useRef<HTMLDivElement | null>(null);
+  const [cowriterDropdownOpen, setCowriterDropdownOpen] = useState<boolean>(false);
+  const [activeMode, setActiveMode] = useState<CoWriterMode>('continue');
+  const numAlternatives = 1;
+  const [aiRequest, setAiRequest] = useState<string>('');
+  const [previewAiLoading, setPreviewAiLoading] = useState<boolean>(false);
+  const [previewAiError, setPreviewAiError] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState<string>('');
+  const [lyricists, setLyricists] = useState<PreviewLyricist[]>([]);
+  const [activeLyricistIds, setActiveLyricistIds] = useState<string[]>([]);
+  const [customButtons, setCustomButtons] = useState<PreviewCustomButton[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('songwriter_custom_buttons');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((b) => b && typeof b.label === 'string' && b.label.trim());
+        }
+      }
+    } catch {}
+    return [];
+  });
+  const [editingCustomButtonId, setEditingCustomButtonId] = useState<string | null>(null);
+  const [customBtnLabelDraft, setCustomBtnLabelDraft] = useState<string>('');
+  const [customBtnInstrDraft, setCustomBtnInstrDraft] = useState<string>('');
+  const [customBtnError, setCustomBtnError] = useState<string | null>(null);
+  const customBtnInstrRef = useRef<HTMLTextAreaElement | null>(null);
+  const [lastPreviewSelection, setLastPreviewSelection] = useState<{ selStart: number; selEnd: number }>({
+    selStart: 0,
+    selEnd: 0,
+  });
+  const [dockScrollMetrics, setDockScrollMetrics] = useState<{ widthPct: number; leftPct: number }>({
+    widthPct: 100,
+    leftPct: 0,
+  });
+  const [dockTrackDragging, setDockTrackDragging] = useState<boolean>(false);
+  const dockDragRef = useRef<{ dragging: boolean; startX: number; startScrollLeft: number }>({
+    dragging: false,
+    startX: 0,
+    startScrollLeft: 0,
+  });
+  const dockChipsRowRef = useRef<HTMLDivElement | null>(null);
+  const dockScrollTrackRef = useRef<HTMLDivElement | null>(null);
+  const dockCardRef = useRef<HTMLDivElement | null>(null);
+  const [dockMinimized, setDockMinimized] = useState<boolean>(false);
+  const [magicCirclePos, setMagicCirclePos] = useState<{ left: number; top: number } | null>(null);
+  const [isDraggingMagic, setIsDraggingMagic] = useState<boolean>(false);
+  const magicDragRef = useRef<{
+    dragging: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origTop: number;
+    suppressClick: boolean;
+  }>({
+    dragging: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    origLeft: 0,
+    origTop: 0,
+    suppressClick: false,
+  });
+
+  const [lyricistModalOpen, setLyricistModalOpen] = useState<boolean>(false);
+  const [lyricistModalView, setLyricistModalView] = useState<'list' | 'form' | 'browse' | 'new_lyrics'>('list');
+  const [editingLyricistId, setEditingLyricistId] = useState<string | null>(null);
+  const [lyricistNameDraft, setLyricistNameDraft] = useState<string>('');
+  const [lyricistPersonalityDraft, setLyricistPersonalityDraft] = useState<string>('');
+  const [personalityHelpOpen, setPersonalityHelpOpen] = useState<boolean>(false);
+  const [draftLyricistRefs, setDraftLyricistRefs] = useState<PreviewLyricistRefItem[]>([]);
+  const [savedLibraryRefs, setSavedLibraryRefs] = useState<PreviewBrowseCandidate[]>([]);
+  const [editingDraftRefIdx, setEditingDraftRefIdx] = useState<number | null>(null);
+  const [editingLibraryRefId, setEditingLibraryRefId] = useState<string | null>(null);
+  const [editingAudioRefId, setEditingAudioRefId] = useState<string | null>(null);
+  const [newLyricsReturnView, setNewLyricsReturnView] = useState<'form' | 'browse' | 'close_audio_ref'>('form');
+  const [browseTab, setBrowseTab] = useState<'lyrics' | 'songs'>('lyrics');
+  const [browseSearch, setBrowseSearch] = useState<string>('');
+  const [browseCandidates, setBrowseCandidates] = useState<PreviewBrowseCandidate[]>([]);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [newRefTextDraft, setNewRefTextDraft] = useState<string>('');
+  const [newLyricsError, setNewLyricsError] = useState<string | null>(null);
+  const [lyricistFormError, setLyricistFormError] = useState<string | null>(null);
+  const browseFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    sheetId: string;
+    hasSelection: boolean;
+    selStart: number;
+    selEnd: number;
+    insertPos: number;
+  } | null>(null);
+  const [internalClipboard, setInternalClipboard] = useState<string>('');
+
+  // Audio player state
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioName, setAudioName] = useState<string>('No instrumental loaded');
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [detectedBpm, setDetectedBpm] = useState<number | null>(null);
+  const [detectedKey, setDetectedKey] = useState<string>('');
+  const [detectedInstVibe, setDetectedInstVibe] = useState<string>('');
+  const [mainInstUserLockedVibe, setMainInstUserLockedVibe] = useState<boolean>(false);
+  const [mainInstNotes, setMainInstNotes] = useState<string>('');
+  const [manualBpmDraft, setManualBpmDraft] = useState<string>('');
+  const [manualKeyDraft, setManualKeyDraft] = useState<string>('');
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [duration, setDuration] = useState<number>(0);
+  const [volume, setVolume] = useState<number>(1);
+  const [loopActive, setLoopActive] = useState<boolean>(false);
+  const [audioRefs, setAudioRefs] = useState<PreviewAudioRef[]>([]);
+  const [playingRefId, setPlayingRefId] = useState<string | null>(null);
+  const [refPaused, setRefPaused] = useState<boolean>(true);
+  const [refError, setRefError] = useState<string | null>(null);
+  const [editingMainInstVibe, setEditingMainInstVibe] = useState<boolean>(false);
+  const [mainInstVibeDraft, setMainInstVibeDraft] = useState<string>('');
+  const [editingRefVibeId, setEditingRefVibeId] = useState<string | null>(null);
+  const [refVibeDraft, setRefVibeDraft] = useState<string>('');
+  const [imageRef, setImageRef] = useState<PreviewImageRef | null>(null);
+  const [artworkModalOpen, setArtworkModalOpen] = useState<boolean>(false);
+  const [artworkCrop, setArtworkCrop] = useState<{ zoom: number; panX: number; panY: number }>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const [isDraggingArtwork, setIsDraggingArtwork] = useState<boolean>(false);
+  const [artworkModalEditingField, setArtworkModalEditingField] = useState<'title' | 'description' | null>(null);
+  const [modalTitleDraft, setModalTitleDraft] = useState<string>('');
+  const [modalDescDraft, setModalDescDraft] = useState<string>('');
+  type ArtworkMetaKey = 'title' | 'filename' | 'description';
+  interface ArtworkModalLayout {
+    above: ArtworkMetaKey[];
+    below: ArtworkMetaKey[];
+  }
+  const ALL_ARTWORK_META_KEYS: ArtworkMetaKey[] = ['title', 'filename', 'description'];
+  const normalizeArtworkModalLayout = (raw: unknown): ArtworkModalLayout => {
+    const seen = new Set<ArtworkMetaKey>();
+    const pick = (arr: unknown): ArtworkMetaKey[] => {
+      const out: ArtworkMetaKey[] = [];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const k = String(item || '').trim().toLowerCase() as ArtworkMetaKey;
+          if ((k === 'title' || k === 'filename' || k === 'description') && !seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+          }
+        }
+      }
+      return out;
+    };
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const above = pick(obj.above);
+    const below = pick(obj.below);
+    for (const k of ALL_ARTWORK_META_KEYS) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        below.push(k);
+      }
+    }
+    return { above, below };
+  };
+
+  const [artworkModalLayout, setArtworkModalLayout] = useState<ArtworkModalLayout>(() => {
+    try {
+      const rawLayout = window.localStorage.getItem('songwriter_preview_art_layout');
+      if (rawLayout) {
+        return normalizeArtworkModalLayout(JSON.parse(rawLayout));
+      }
+      const legacy = window.localStorage.getItem('songwriter_preview_artmeta_order');
+      if (legacy) {
+        const parsed = JSON.parse(legacy);
+        if (Array.isArray(parsed)) {
+          return normalizeArtworkModalLayout({ above: [], below: ['title', ...parsed] });
+        }
+      }
+    } catch {}
+    return { above: [], below: ['title', 'filename', 'description'] };
+  });
+  const [draggingMetaKey, setDraggingMetaKey] = useState<ArtworkMetaKey | null>(null);
+  const artworkThumbRef = useRef<HTMLButtonElement | null>(null);
+  const artworkFullStageRef = useRef<HTMLDivElement | null>(null);
+  const metaRowRefs = useRef<Partial<Record<ArtworkMetaKey, HTMLDivElement | null>>>({});
+  const artworkHoverTargetRef = useRef<'thumb' | 'full' | null>(null);
+  const artworkBackdropDownRef = useRef<EventTarget | null>(null);
+  const suppressModalMetaClickRef = useRef<boolean>(false);
+  const imageUploadSeqRef = useRef<number>(0);
+  const artworkModalEditingRef = useRef<'title' | 'description' | null>(null);
+  artworkModalEditingRef.current = artworkModalEditingField;
+  const artworkModalLayoutRef = useRef<ArtworkModalLayout>(artworkModalLayout);
+  artworkModalLayoutRef.current = artworkModalLayout;
+  const metaReorderRef = useRef<{
+    dragging: boolean;
+    moved: boolean;
+    key: ArtworkMetaKey | null;
+    startY: number;
+    startAbove: ArtworkMetaKey[];
+    startBelow: ArtworkMetaKey[];
+  }>({
+    dragging: false,
+    moved: false,
+    key: null,
+    startY: 0,
+    startAbove: [],
+    startBelow: ['title', 'filename', 'description'],
+  });
+  const artworkCropRef = useRef<{ zoom: number; panX: number; panY: number }>({ zoom: 1, panX: 0, panY: 0 });
+  artworkCropRef.current = artworkCrop;
+  const artworkDragRef = useRef<{
+    dragging: boolean;
+    moved: boolean;
+    suppressClick: boolean;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    boxWidth: number;
+    boxHeight: number;
+  }>({
+    dragging: false,
+    moved: false,
+    suppressClick: false,
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    boxWidth: 240,
+    boxHeight: 240,
+  });
+
+  const clampArtworkCrop = (zoom: number, panX: number, panY = 0) => {
+    const z = Math.max(1, Math.min(4, Number(zoom) || 1));
+    if (z <= 1.001) return { zoom: 1, panX: 0, panY: 0 };
+    const maxPan = Math.max(0, (z - 1) / 2);
+    return {
+      zoom: Number(z.toFixed(4)),
+      panX: Math.max(-maxPan, Math.min(maxPan, Number(panX) || 0)),
+      panY: Math.max(-maxPan, Math.min(maxPan, Number(panY) || 0)),
+    };
+  };
+
+  const describePreviewArtworkCrop = (crop: { zoom: number; panX: number; panY: number }) => {
+    const c = clampArtworkCrop(crop.zoom, crop.panX, crop.panY);
+    if (c.zoom <= 1.001) return 'Full uncropped image (1.0x)';
+    const maxPan = Math.max(0.001, (c.zoom - 1) / 2);
+    const horiz = c.panX > maxPan * 0.25 ? 'left edge' : c.panX < -maxPan * 0.25 ? 'right edge' : 'horizontal center';
+    const vert = c.panY > maxPan * 0.25 ? 'top area' : c.panY < -maxPan * 0.25 ? 'bottom area' : 'vertical center';
+    const region = vert !== 'vertical center' || horiz !== 'horizontal center' ? `${vert}, ${horiz}` : 'center';
+    return `Zoomed ${c.zoom.toFixed(2)}x focused on ${region} (panX=${c.panX >= 0 ? '+' : ''}${c.panX.toFixed(3)}, panY=${c.panY >= 0 ? '+' : ''}${c.panY.toFixed(3)})`;
+  };
+
+  const applyArtworkWheelZoom = (deltaY: number) => {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    const cur = artworkCropRef.current;
+    const step = Math.min(0.35, Math.max(0.08, Math.abs(deltaY) * 0.0015));
+    const candidateZoom = deltaY < 0 ? cur.zoom * (1 + step) : cur.zoom / (1 + step);
+    const nextZoom = deltaY > 0 && candidateZoom <= 1.03 ? 1 : candidateZoom;
+    setArtworkCrop(clampArtworkCrop(nextZoom, cur.panX, cur.panY));
+  };
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const refAudioMapRef = useRef<Record<string, HTMLAudioElement | null>>({});
+  const lyricsRef = useRef<HTMLTextAreaElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const manualBpmInputRef = useRef<HTMLInputElement | null>(null);
+  const manualKeyInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    fetch('/api/bundle-manifest')
+      .then((r) => r.json())
+      .then((data) => {
+        if (Array.isArray(data.files)) setBundleFiles(data.files);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'files' || !selectedFile) return;
+    setFileLoading(true);
+    fetch(`/api/file?path=${encodeURIComponent(selectedFile)}`)
+      .then((r) => r.json())
+      .then((data) => setSelectedContent(data.content || ''))
+      .catch(() => setSelectedContent('Unable to load file content.'))
+      .finally(() => setFileLoading(false));
+  }, [activeTab, selectedFile]);
+
+  useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_custom_buttons', JSON.stringify(customButtons));
+    } catch {}
+  }, [customButtons]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_preview_setup_width', String(setupWidth));
+    } catch {}
+  }, [setupWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_preview_fs_sheet_widths', JSON.stringify(fullscreenSheetWidths));
+    } catch {}
+  }, [fullscreenSheetWidths]);
+
+  useEffect(() => {
+    try {
+      if (fullscreenSheetHeight === null) {
+        window.localStorage.removeItem('songwriter_preview_fs_sheet_height');
+      } else {
+        window.localStorage.setItem('songwriter_preview_fs_sheet_height', String(fullscreenSheetHeight));
+      }
+    } catch {}
+  }, [fullscreenSheetHeight]);
+
+
+  useEffect(() => {
+    if (!setupOpen) return;
+    const raf = requestAnimationFrame(() => {
+      if (setupAsideRef.current && setupScrollTopRef.current > 0) {
+        setupAsideRef.current.scrollTop = setupScrollTopRef.current;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [setupOpen]);
+
+  const syncDockScroll = () => {
+    const row = dockChipsRowRef.current;
+    if (!row) return;
+    const sw = row.scrollWidth || 0;
+    const cw = row.clientWidth || 0;
+    if (sw <= cw + 1) {
+      setDockScrollMetrics({ widthPct: 100, leftPct: 0 });
+      return;
+    }
+    const visibleRatio = Math.max(0.18, Math.min(1, cw / sw));
+    const maxScroll = Math.max(1, sw - cw);
+    const scrollRatio = Math.max(0, Math.min(1, (row.scrollLeft || 0) / maxScroll));
+    const widthPct = visibleRatio * 100;
+    const leftPct = scrollRatio * (100 - widthPct);
+    setDockScrollMetrics({ widthPct, leftPct });
+  };
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(syncDockScroll);
+    return () => cancelAnimationFrame(raf);
+  }, [customButtons, activeLyricistIds, lyricists, activeTab, setupOpen, setupWidth]);
+
+  useEffect(() => {
+    if (!isResizingSetup) return;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+    };
+  }, [isResizingSetup]);
+
+  const closePreviewModalRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    const closeMenu = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (artworkModalEditingRef.current) {
+          setArtworkModalEditingField(null);
+          return;
+        }
+        if (lyricsPreviewFullscreenRef.current && !artworkModalOpen) {
+          setLyricsPreviewFullscreen(false);
+        }
+        setContextMenu(null);
+        setArtworkModalOpen(false);
+        closePreviewModalRef.current();
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const active = document.activeElement as HTMLElement | null;
+        const tag = String(active?.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) {
+          return;
+        }
+        if (artworkHoverTargetRef.current === 'thumb' || artworkHoverTargetRef.current === 'full') {
+          const cur = artworkCropRef.current;
+          if (cur.zoom > 1) {
+            e.preventDefault();
+            const step = 0.06;
+            const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
+            const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
+            setArtworkCrop(clampArtworkCrop(cur.zoom, cur.panX + dx, cur.panY + dy));
+          }
+        }
+      }
+    };
+    const onWindowResize = () => {
+      const vw = Number(window.innerWidth) || 1280;
+      const vh = Number(window.innerHeight) || 720;
+      setViewportWidth(vw);
+      setIsPreviewViewportLocked(computePreviewViewportLocked());
+      const minW = Math.min(260, Math.max(195, Math.floor(vw * 0.34)));
+      const maxW = Math.max(minW + 40, Math.min(680, Math.floor(vw * 0.56)));
+      setSetupWidth((prev) => Math.max(minW, Math.min(maxW, prev)));
+      setMagicCirclePos((prev) =>
+        prev
+          ? {
+              left: Math.round(Math.max(8, Math.min(vw - 52, prev.left))),
+              top: Math.round(Math.max(8, Math.min(vh - 52, prev.top))),
+            }
+          : prev
+      );
+      syncDockScroll();
+    };
+    const onFullscreenChange = () => {
+      setIsPreviewViewportLocked(computePreviewViewportLocked());
+    };
+    const onMove = (ev: MouseEvent | TouchEvent) => {
+      const hasTouch = 'touches' in ev && ev.touches.length > 0;
+      const clientX = hasTouch ? ev.touches[0].clientX : (ev as MouseEvent).clientX;
+      const clientY = hasTouch ? ev.touches[0].clientY : (ev as MouseEvent).clientY;
+      if (metaReorderRef.current.dragging && metaReorderRef.current.key) {
+        const k = metaReorderRef.current.key;
+        const dy = clientY - metaReorderRef.current.startY;
+        if (Math.abs(dy) > 5) {
+          metaReorderRef.current.moved = true;
+          suppressModalMetaClickRef.current = true;
+        }
+        if (Math.abs(dy) >= 8) {
+          const cur = artworkModalLayoutRef.current;
+          const stageRect = artworkFullStageRef.current?.getBoundingClientRect();
+          let nextAbove = [...cur.above];
+          let nextBelow = [...cur.below];
+
+          if (stageRect && stageRect.height > 40) {
+            const stageMidY = stageRect.top + stageRect.height / 2;
+            const targetZone: 'above' | 'below' = clientY < stageMidY ? 'above' : 'below';
+            const cleanAbove = cur.above.filter((item) => item !== k);
+            const cleanBelow = cur.below.filter((item) => item !== k);
+            const zoneItems = targetZone === 'above' ? [...cleanAbove] : [...cleanBelow];
+            let insertAt = 0;
+            for (let i = 0; i < zoneItems.length; i++) {
+              const rowEl = metaRowRefs.current[zoneItems[i]];
+              const r = rowEl?.getBoundingClientRect();
+              if (r && r.height > 0 && clientY > r.top + r.height / 2) {
+                insertAt = i + 1;
+              }
+            }
+            zoneItems.splice(insertAt, 0, k);
+            nextAbove = targetZone === 'above' ? zoneItems : cleanAbove;
+            nextBelow = targetZone === 'below' ? zoneItems : cleanBelow;
+          } else {
+            const flat: (ArtworkMetaKey | '__IMAGE__')[] = [
+              ...metaReorderRef.current.startAbove,
+              '__IMAGE__',
+              ...metaReorderRef.current.startBelow,
+            ];
+            const startIdx = flat.indexOf(k);
+            if (startIdx !== -1) {
+              const steps = Math.trunc(dy / 16);
+              if (steps !== 0) {
+                const targetIdx = Math.max(0, Math.min(flat.length - 1, startIdx + steps));
+                const reordered = flat.filter((x) => x !== k);
+                reordered.splice(targetIdx, 0, k);
+                const imgSep = reordered.indexOf('__IMAGE__');
+                nextAbove = reordered.slice(0, imgSep).filter((x): x is ArtworkMetaKey => x !== '__IMAGE__');
+                nextBelow = reordered.slice(imgSep + 1).filter((x): x is ArtworkMetaKey => x !== '__IMAGE__');
+              }
+            }
+          }
+
+          if (
+            nextAbove.join(',') !== cur.above.join(',') ||
+            nextBelow.join(',') !== cur.below.join(',')
+          ) {
+            const nextLayout: ArtworkModalLayout = { above: nextAbove, below: nextBelow };
+            artworkModalLayoutRef.current = nextLayout;
+            setArtworkModalLayout(nextLayout);
+            try {
+              window.localStorage.setItem('songwriter_preview_art_layout', JSON.stringify(nextLayout));
+            } catch {}
+          }
+        }
+        return;
+      }
+      if (magicDragRef.current.dragging) {
+        const dx = clientX - magicDragRef.current.startX;
+        const dy = clientY - magicDragRef.current.startY;
+        if (Math.hypot(dx, dy) > 4) {
+          magicDragRef.current.moved = true;
+          magicDragRef.current.suppressClick = true;
+        }
+        const vw = Number(window.innerWidth) || 1280;
+        const vh = Number(window.innerHeight) || 720;
+        const nextLeft = Math.round(Math.max(8, Math.min(vw - 52, magicDragRef.current.origLeft + dx)));
+        const nextTop = Math.round(Math.max(8, Math.min(vh - 52, magicDragRef.current.origTop + dy)));
+        setMagicCirclePos({ left: nextLeft, top: nextTop });
+        return;
+      }
+      if (artworkDragRef.current.dragging) {
+        const curZoom = artworkCropRef.current.zoom;
+        const dx = clientX - artworkDragRef.current.startX;
+        const dy = clientY - artworkDragRef.current.startY;
+        if (Math.hypot(dx, dy) > 4) {
+          artworkDragRef.current.moved = true;
+          artworkDragRef.current.suppressClick = true;
+        }
+        if (curZoom > 1) {
+          const boxW = Math.max(80, artworkDragRef.current.boxWidth || 240);
+          const boxH = Math.max(80, artworkDragRef.current.boxHeight || boxW);
+          const nextPanX = artworkDragRef.current.startPanX + dx / boxW;
+          const nextPanY = artworkDragRef.current.startPanY + dy / boxH;
+          setArtworkCrop(clampArtworkCrop(curZoom, nextPanX, nextPanY));
+        }
+        return;
+      }
+      if (setupResizeRef.current.resizing) {
+        const vw = Number(window.innerWidth) || 1280;
+        const minW = Math.min(260, Math.max(195, Math.floor(vw * 0.34)));
+        const maxW = Math.max(minW + 40, Math.min(680, Math.floor(vw * 0.56)));
+        const dx = clientX - setupResizeRef.current.startX;
+        const nextW = Math.round(Math.max(minW, Math.min(maxW, setupResizeRef.current.startWidth + dx)));
+        setSetupWidth(nextW);
+        return;
+      }
+      if (sheetSwapDragRef.current.dragging && sheetSwapDragRef.current.sheetId) {
+        const dragId = sheetSwapDragRef.current.sheetId;
+        const currList = sheetsRef.current;
+        const visible = currList.filter((s) => !s.minimized);
+        const dragIdx = visible.findIndex((s) => s.id === dragId);
+        if (dragIdx !== -1 && visible.length >= 2) {
+          let targetIdx = -1;
+          for (let i = 0; i < visible.length; i++) {
+            if (i === dragIdx) continue;
+            const elCard = sheetCardRefs.current[visible[i].id];
+            if (!elCard) continue;
+            const rect = elCard.getBoundingClientRect();
+            const midX = rect.left + rect.width / 2;
+            if ((i < dragIdx && clientX < midX) || (i > dragIdx && clientX > midX)) {
+              targetIdx = i;
+              break;
+            }
+          }
+          if (targetIdx !== -1 && targetIdx !== dragIdx) {
+            const targetId = visible[targetIdx].id;
+            setSheets((prev) => {
+              const aIdx = prev.findIndex((s) => s.id === dragId);
+              const bIdx = prev.findIndex((s) => s.id === targetId);
+              if (aIdx === -1 || bIdx === -1) return prev;
+              const next = [...prev];
+              const tmp = next[aIdx];
+              next[aIdx] = next[bIdx];
+              next[bIdx] = tmp;
+              return next;
+            });
+          }
+        }
+        return;
+      }
+      if (sheetResizeRef.current.resizing && sheetResizeRef.current.sheetId) {
+        const targetId = sheetResizeRef.current.sheetId;
+        const isFs = lyricsPreviewFullscreenRef.current;
+        const stageW = lyricColumnRef.current?.clientWidth || centerStageRef.current?.clientWidth || (isFs ? 1200 : 808);
+        const maxSheetW = isFs ? Math.max(200, stageW) : Math.max(200, Math.min(960, stageW));
+        const dx = clientX - sheetResizeRef.current.startX;
+        const dy = clientY - sheetResizeRef.current.startY;
+        if (Math.abs(dx) >= 1) {
+          const nextW = Math.round(Math.max(160, Math.min(maxSheetW, sheetResizeRef.current.startWidth + dx)));
+          if (isFs) {
+            setFullscreenSheetWidths((prev) => ({ ...prev, [targetId]: nextW }));
+          } else {
+            setSheets((prev) => prev.map((s) => (s.id === targetId ? { ...s, width: nextW } : s)));
+          }
+        }
+        if (Math.abs(dy) >= 2) {
+          const nextH = Math.round(Math.max(150, Math.min(1200, sheetResizeRef.current.startHeight + dy)));
+          if (isFs) {
+            setFullscreenSheetHeight(nextH);
+          } else {
+            setSharedSheetHeight(nextH);
+          }
+        }
+        return;
+      }
+      if (dockWidthResizeRef.current.resizing) {
+        const stageW = centerStageRef.current?.clientWidth || 808;
+        const maxDockW = Math.max(320, Math.min(960, stageW - 48));
+        const dx = clientX - dockWidthResizeRef.current.startX;
+        const nextW = Math.round(
+          Math.max(300, Math.min(maxDockW, dockWidthResizeRef.current.startWidth + dx * 2 * dockWidthResizeRef.current.dir))
+        );
+        setDockWidth(nextW);
+        requestAnimationFrame(syncDockScroll);
+        return;
+      }
+      if (!dockDragRef.current.dragging) return;
+      const row = dockChipsRowRef.current;
+      const track = dockScrollTrackRef.current;
+      if (!row || !track) return;
+      const sw = row.scrollWidth || 0;
+      const cw = row.clientWidth || 0;
+      const maxScroll = Math.max(0, sw - cw);
+      if (maxScroll <= 0) return;
+      const rect = track.getBoundingClientRect();
+      const trackW = Math.max(1, rect.width || cw || 320);
+      const thumbPx = Math.max(24, (cw / Math.max(1, sw)) * trackW);
+      const usableTrack = Math.max(1, trackW - thumbPx);
+      const dx = clientX - dockDragRef.current.startX;
+      row.scrollLeft = Math.max(0, Math.min(maxScroll, dockDragRef.current.startScrollLeft + (dx / usableTrack) * maxScroll));
+      syncDockScroll();
+    };
+    const onEnd = () => {
+      if (metaReorderRef.current.dragging) {
+        const wasMoved = metaReorderRef.current.moved;
+        metaReorderRef.current = {
+          dragging: false,
+          moved: false,
+          key: null,
+          startY: 0,
+          startAbove: [],
+          startBelow: ['title', 'filename', 'description'],
+        };
+        setDraggingMetaKey(null);
+        if (wasMoved) {
+          setTimeout(() => {
+            suppressModalMetaClickRef.current = false;
+          }, 60);
+        } else {
+          suppressModalMetaClickRef.current = false;
+        }
+      }
+      if (magicDragRef.current.dragging) {
+        const wasMoved = magicDragRef.current.moved;
+        magicDragRef.current.dragging = false;
+        magicDragRef.current.moved = false;
+        setIsDraggingMagic(false);
+        if (wasMoved) {
+          setTimeout(() => {
+            magicDragRef.current.suppressClick = false;
+          }, 60);
+        }
+      }
+      if (artworkDragRef.current.dragging) {
+        const wasMoved = artworkDragRef.current.moved;
+        artworkDragRef.current.dragging = false;
+        artworkDragRef.current.moved = false;
+        setIsDraggingArtwork(false);
+        if (wasMoved) {
+          setTimeout(() => {
+            artworkDragRef.current.suppressClick = false;
+          }, 60);
+        } else {
+          artworkDragRef.current.suppressClick = false;
+        }
+      }
+      if (setupResizeRef.current.resizing) {
+        setupResizeRef.current.resizing = false;
+        setIsResizingSetup(false);
+      }
+      if (sheetSwapDragRef.current.dragging) {
+        sheetSwapDragRef.current.dragging = false;
+        sheetSwapDragRef.current.sheetId = null;
+        setDraggingSwapSheetId(null);
+      }
+      if (sheetResizeRef.current.resizing) {
+        sheetResizeRef.current.resizing = false;
+        sheetResizeRef.current.sheetId = null;
+        setResizingSheetId(null);
+      }
+      if (dockWidthResizeRef.current.resizing) {
+        dockWidthResizeRef.current.resizing = false;
+        setIsResizingDockWidth(false);
+      }
+      if (!dockDragRef.current.dragging) return;
+      dockDragRef.current.dragging = false;
+      setDockTrackDragging(false);
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onWindowResize);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('touchmove', onMove, { passive: false });
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('touchend', onEnd);
+    return () => {
+      window.removeEventListener('click', closeMenu);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onWindowResize);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('touchmove', onMove);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('touchend', onEnd);
+    };
+  }, []);
+
+  useEffect(() => {
+    const measureStage = () => {
+      const colW = lyricColumnRef.current?.clientWidth || 0;
+      const centerW = centerStageRef.current?.clientWidth ? centerStageRef.current.clientWidth - 48 : 0;
+      const w = colW > 0 ? colW : centerW > 0 ? centerW : 800;
+      setStageAvailWidth((prev) => (Math.abs(prev - w) >= 1 ? w : prev));
+    };
+    measureStage();
+    const raf = requestAnimationFrame(measureStage);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measureStage);
+      if (lyricColumnRef.current) ro.observe(lyricColumnRef.current);
+      if (centerStageRef.current) ro.observe(centerStageRef.current);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  }, [setupOpen, setupWidth, viewportWidth, activeTab, sheets.length, lyricsPreviewFullscreen]);
+
+  useEffect(() => {
+    const thumb = artworkThumbRef.current;
+    const full = artworkFullStageRef.current;
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyArtworkWheelZoom(ev.deltaY);
+    };
+    if (thumb) thumb.addEventListener('wheel', onWheel, { passive: false });
+    if (full) full.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      if (thumb) thumb.removeEventListener('wheel', onWheel);
+      if (full) full.removeEventListener('wheel', onWheel);
+    };
+  }, [imageRef, artworkModalOpen, setupOpen, activeTab]);
+
+  const totalBundleKb = useMemo(() => {
+    const sum = bundleFiles.reduce((acc, f) => acc + f.bytes, 0);
+    return (sum / 1024).toFixed(1);
+  }, [bundleFiles]);
+
+  const visibleSheets = useMemo(() => sheets.filter((s) => !s.minimized), [sheets]);
+  const activeVisibleSheet = useMemo(
+    () => visibleSheets.find((s) => s.id === activeSheetId) || visibleSheets[0] || sheets[0],
+    [visibleSheets, activeSheetId, sheets]
+  );
+
+  const pushSheetsHistory = (
+    currSheets: PreviewLyricSheet[] = sheetsRef.current,
+    currActiveId: string = activeSheetIdRef.current
+  ) => {
+    setUndoStack((prev) => [
+      ...prev.slice(-39),
+      { sheets: clonePreviewSheets(currSheets), activeSheetId: currActiveId },
+    ]);
+    setRedoStack([]);
+  };
+
+  const resolveTargetSheetId = (explicitId?: string): string => {
+    const visible = sheetsRef.current.filter((s) => !s.minimized);
+    if (explicitId && visible.some((s) => s.id === explicitId)) return explicitId;
+    if (visible.some((s) => s.id === activeSheetIdRef.current)) return activeSheetIdRef.current;
+    return visible[0]?.id || sheetsRef.current[0]?.id || 'sheet-1';
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setRedoStack((r) => [
+      ...r,
+      { sheets: clonePreviewSheets(sheetsRef.current), activeSheetId: activeSheetIdRef.current },
+    ]);
+    setUndoStack((u) => u.slice(0, -1));
+    let restored = clonePreviewSheets(prev.sheets);
+    if (lyricsPreviewFullscreenRef.current) {
+      const currentWidths = new Map(sheetsRef.current.map((s) => [s.id, s.width]));
+      restored = restored.map((s) => (currentWidths.has(s.id) ? { ...s, width: currentWidths.get(s.id) ?? null } : s));
+    }
+    setSheets(restored);
+    const firstVis = restored.find((s) => !s.minimized);
+    setActiveSheetId(
+      restored.some((s) => !s.minimized && s.id === prev.activeSheetId)
+        ? prev.activeSheetId
+        : firstVis?.id || restored[0]?.id || 'sheet-1'
+    );
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setUndoStack((u) => [
+      ...u,
+      { sheets: clonePreviewSheets(sheetsRef.current), activeSheetId: activeSheetIdRef.current },
+    ]);
+    setRedoStack((r) => r.slice(0, -1));
+    let restored = clonePreviewSheets(next.sheets);
+    if (lyricsPreviewFullscreenRef.current) {
+      const currentWidths = new Map(sheetsRef.current.map((s) => [s.id, s.width]));
+      restored = restored.map((s) => (currentWidths.has(s.id) ? { ...s, width: currentWidths.get(s.id) ?? null } : s));
+    }
+    setSheets(restored);
+    const firstVis = restored.find((s) => !s.minimized);
+    setActiveSheetId(
+      restored.some((s) => !s.minimized && s.id === next.activeSheetId)
+        ? next.activeSheetId
+        : firstVis?.id || restored[0]?.id || 'sheet-1'
+    );
+  };
+
+  const insertSectionTag = (tag: string, explicitPos?: number, explicitSheetId?: string) => {
+    const targetId = resolveTargetSheetId(explicitSheetId);
+    const sheet = sheetsRef.current.find((s) => s.id === targetId);
+    if (!sheet) return;
+    const ta = sheetTextareaRefs.current[targetId];
+    const text = sheet.lyricsText || '';
+    const existingCount = (text.match(new RegExp(`\\[${tag}(?:\\s+\\d+)?\\]`, 'gi')) || []).length;
+    const label = tag === 'Verse' || tag === 'Hook' ? `[${tag} ${existingCount + 1}]` : `[${tag}]`;
+    const pos = explicitPos ?? ta?.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(pos);
+    const prefix = before.length === 0 ? '' : before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+    const nextText = `${before}${prefix}${label}\n${after}`;
+    pushSheetsHistory();
+    setSheets((prev) =>
+      prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextText } : s))
+    );
+    setActiveSheetId(targetId);
+    const nextCaret = (before + prefix + label + '\n').length;
+    requestAnimationFrame(() => {
+      const node = sheetTextareaRefs.current[targetId];
+      if (node) {
+        node.focus();
+        node.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const lockSelectedLines = (explicitStart?: number, explicitEnd?: number, explicitSheetId?: string) => {
+    const targetId = resolveTargetSheetId(explicitSheetId);
+    const sheet = sheetsRef.current.find((s) => s.id === targetId);
+    if (!sheet) return;
+    const ta = sheetTextareaRefs.current[targetId];
+    const text = sheet.lyricsText || '';
+    const start = explicitStart ?? ta?.selectionStart ?? 0;
+    const end = explicitEnd ?? ta?.selectionEnd ?? 0;
+    if (!text.trim()) return;
+    const lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    let lineEnd = text.indexOf('\n', end);
+    if (lineEnd === -1) lineEnd = text.length;
+    const chosen = text
+      .slice(lineStart, lineEnd)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^\[.+\]$/.test(l));
+    if (!chosen.length) return;
+    pushSheetsHistory();
+    const merged = Array.from(new Set([...sheet.lockedLines, ...chosen]));
+    setSheets((prev) =>
+      prev.map((s) => (s.id === targetId ? { ...s, lockedLines: merged } : s))
+    );
+  };
+
+  const writePreviewClipboard = async (txt: string) => {
+    setInternalClipboard(txt);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(txt);
+        return;
+      }
+    } catch {}
+    try {
+      const targetId = resolveTargetSheetId();
+      sheetTextareaRefs.current[targetId]?.focus();
+      document.execCommand('copy');
+    } catch {}
+  };
+
+  const commitPreviewTitle = () => {
+    const clean = (titleDraft || preview.title).trim();
+    setTitleDraft(clean);
+    setPreview((prev) => ({ ...prev, title: clean }));
+  };
+
+  const clearPreviewTitle = () => {
+    setTitleDraft('');
+    setPreview((prev) => ({ ...prev, title: '' }));
+    requestAnimationFrame(() => titleInputRef.current?.focus());
+  };
+
+  const activeLyricists = useMemo(
+    () =>
+      activeLyricistIds
+        .map((id) => lyricists.find((l) => l.id === id))
+        .filter((item): item is PreviewLyricist => Boolean(item)),
+    [lyricists, activeLyricistIds]
+  );
+
+  const summarizePreviewPersonality = (lyr: PreviewLyricist): string => {
+    const raw = (lyr.personality || lyr.styleNotes || lyr.voiceProfile || '').trim().replace(/\s+/g, ' ');
+    if (!raw) return 'Custom lyrics persona';
+    return raw.length > 48 ? `${raw.slice(0, 45).trimEnd()}...` : raw;
+  };
+
+  const trackSheetSelection = (sheetId: string) => {
+    const ta = sheetTextareaRefs.current[sheetId];
+    if (!ta) return;
+    const selStart = Number.isFinite(ta.selectionStart) ? ta.selectionStart : ta.value.length;
+    const selEnd = Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : ta.value.length;
+    setSheets((prev) =>
+      prev.map((s) => (s.id === sheetId ? { ...s, lastSelection: { selStart, selEnd } } : s))
+    );
+    if (sheetId === 'sheet-1') {
+      setLastPreviewSelection({ selStart, selEnd });
+    }
+  };
+
+  const handleManifestOrRestoreSheet = () => {
+    const curr = sheetsRef.current;
+    const minimizedList = curr.filter((s) => s.minimized);
+    if (minimizedList.length > 0) {
+      const toRestore = [...minimizedList].sort((a, b) => (b.minimizedAt || 0) - (a.minimizedAt || 0))[0];
+      pushSheetsHistory(curr, activeSheetIdRef.current);
+      setSheets((prev) =>
+        prev.map((s) => (s.id === toRestore.id ? { ...s, minimized: false, minimizedAt: null } : s))
+      );
+      setActiveSheetId(toRestore.id);
+      requestAnimationFrame(() => sheetTextareaRefs.current[toRestore.id]?.focus());
+      return;
+    }
+    const visible = curr.filter((s) => !s.minimized);
+    if (visible.length >= 3) return;
+    const usedNums = new Set(curr.map((s) => s.sheetNumber));
+    const nextNum = [1, 2, 3].find((n) => !usedNums.has(n)) ?? curr.length + 1;
+    const mainSheet = curr.find((s) => s.id === 'sheet-1') || visible[0];
+    const measuredWidth = mainSheet?.width ?? null;
+    const newId = `sheet-${nextNum}`;
+    const fsMainWidth = mainSheet ? fullscreenSheetWidthsRef.current[mainSheet.id] : undefined;
+    if (lyricsPreviewFullscreenRef.current && Number.isFinite(fsMainWidth) && (fsMainWidth as number) > 0) {
+      setFullscreenSheetWidths((prev) => ({ ...prev, [newId]: fsMainWidth as number }));
+    }
+    const newSheet: PreviewLyricSheet = {
+      id: newId,
+      sheetNumber: nextNum,
+      lyricsText: '',
+      lockedLines: [],
+      width: measuredWidth,
+      minimized: false,
+      minimizedAt: null,
+      lastSelection: { selStart: 0, selEnd: 0 },
+    };
+    pushSheetsHistory(curr, activeSheetIdRef.current);
+    setSheets((prev) => [...prev, newSheet]);
+    setActiveSheetId(newId);
+    requestAnimationFrame(() => sheetTextareaRefs.current[newId]?.focus());
+  };
+
+  const handleMinimizeSheet = (sheetId: string) => {
+    const curr = sheetsRef.current;
+    const visible = curr.filter((s) => !s.minimized);
+    if (visible.length <= 1) return;
+    pushSheetsHistory(curr, activeSheetIdRef.current);
+    const ts = Date.now();
+    const nextSheets = curr.map((s) =>
+      s.id === sheetId ? { ...s, minimized: true, minimizedAt: ts } : s
+    );
+    setSheets(nextSheets);
+    if (activeSheetIdRef.current === sheetId) {
+      const nextVis = nextSheets.find((s) => !s.minimized);
+      if (nextVis) setActiveSheetId(nextVis.id);
+    }
+  };
+
+  const handleDeleteSheet = (sheetId: string) => {
+    const curr = sheetsRef.current;
+    const visible = curr.filter((s) => !s.minimized);
+    if (visible.length <= 1) return;
+    pushSheetsHistory(curr, activeSheetIdRef.current);
+    const nextSheets = curr.filter((s) => s.id !== sheetId);
+    setSheets(nextSheets);
+    if (activeSheetIdRef.current === sheetId) {
+      const nextVis = nextSheets.find((s) => !s.minimized) || nextSheets[0];
+      if (nextVis) setActiveSheetId(nextVis.id);
+    }
+  };
+
+  const computePreviewAnchor = (explicitSheetId?: string) => {
+    const targetId = resolveTargetSheetId(explicitSheetId);
+    const sheet = sheetsRef.current.find((s) => s.id === targetId);
+    const ta = sheetTextareaRefs.current[targetId] || null;
+    const text = sheet?.lyricsText || '';
+    const lastSel = sheet?.lastSelection || lastPreviewSelection;
+    let selStart = ta && Number.isFinite(ta.selectionStart) ? ta.selectionStart : lastSel.selStart;
+    let selEnd = ta && Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : lastSel.selEnd;
+    selStart = Math.max(0, Math.min(text.length, Number(selStart) || 0));
+    selEnd = Math.max(selStart, Math.min(text.length, Number(selEnd) || selStart));
+    if (selStart === 0 && selEnd === 0 && lastSel.selEnd > 0) {
+      selStart = Math.min(text.length, lastSel.selStart);
+      selEnd = Math.min(text.length, lastSel.selEnd);
+    }
+    const nextNl = text.indexOf('\n', selEnd);
+    const insertPos = nextNl === -1 ? text.length : nextNl;
+    const lineStart = text.lastIndexOf('\n', Math.max(0, selEnd - 1)) + 1;
+    const cursorLine = text.slice(lineStart, insertPos).trim();
+    const priorContext = text.slice(0, insertPos).trim();
+    const lineNumber = text.slice(0, insertPos).split(/\r?\n/).length;
+    return {
+      sheetId: targetId,
+      selStart,
+      selEnd,
+      insertPos,
+      cursorLine,
+      priorContext,
+      lineNumber,
+      selectedText: text.slice(selStart, selEnd).trim(),
+    };
+  };
+
+  const resizeCustomBtnInstrTextarea = (node: HTMLTextAreaElement | null) => {
+    if (!node) return;
+    node.style.height = 'auto';
+    node.style.height = `${Math.max(54, node.scrollHeight)}px`;
+  };
+
+  const closePreviewCowriterPopup = () => {
+    setCowriterDropdownOpen(false);
+    setEditingCustomButtonId(null);
+    setCustomBtnError(null);
+  };
+
+  const togglePreviewCowriterCreatePopup = () => {
+    if (!cowriterDropdownOpen || editingCustomButtonId) {
+      if (editingCustomButtonId) {
+        setEditingCustomButtonId(null);
+        setCustomBtnLabelDraft('');
+        setCustomBtnInstrDraft('');
+        if (customBtnInstrRef.current) {
+          customBtnInstrRef.current.style.height = '';
+        }
+      }
+      setCustomBtnError(null);
+      setCowriterDropdownOpen(true);
+    } else {
+      closePreviewCowriterPopup();
+    }
+  };
+
+  const openPreviewCustomButtonEditor = (cb: PreviewCustomButton) => {
+    setEditingCustomButtonId(cb.id);
+    setCustomBtnLabelDraft(cb.label || '');
+    setCustomBtnInstrDraft(cb.instruction || '');
+    setCustomBtnError(null);
+    setCowriterDropdownOpen(true);
+    requestAnimationFrame(() => resizeCustomBtnInstrTextarea(customBtnInstrRef.current));
+  };
+
+  const handleAddPreviewCustomButton = () => {
+    const label = customBtnLabelDraft.trim().slice(0, 64);
+    const instruction = customBtnInstrDraft.trim();
+    if (!label) {
+      setCustomBtnError('Please enter a Title first.');
+      return;
+    }
+    setCustomBtnError(null);
+    if (editingCustomButtonId) {
+      setCustomButtons((prev) =>
+        prev.map((item) =>
+          item.id === editingCustomButtonId ? { ...item, label, instruction } : item
+        )
+      );
+    } else {
+      const created: PreviewCustomButton = {
+        id: `cbtn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        instruction,
+      };
+      setCustomButtons((prev) => [...prev, created]);
+    }
+    setEditingCustomButtonId(null);
+    setCustomBtnLabelDraft('');
+    setCustomBtnInstrDraft('');
+    if (customBtnInstrRef.current) {
+      customBtnInstrRef.current.style.height = '';
+    }
+    setCowriterDropdownOpen(false);
+  };
+
+  const openPreviewLyricistModal = (view: 'list' | 'form' = 'list', item: PreviewLyricist | null = null) => {
+    setLyricistFormError(null);
+    setBrowseError(null);
+    setNewLyricsError(null);
+    setPersonalityHelpOpen(false);
+    if (view === 'form') {
+      setEditingLyricistId(item ? item.id : null);
+      setLyricistNameDraft(item?.name ?? '');
+      setLyricistPersonalityDraft((item?.personality || item?.styleNotes || '').slice(0, 240));
+      setEditingAudioRefId(null);
+      setEditingLibraryRefId(null);
+      setNewLyricsReturnView('form');
+      setDraftLyricistRefs(item ? [...item.referenceLyrics] : []);
+      setBrowseCandidates([]);
+      setEditingDraftRefIdx(null);
+      setLyricistModalView('form');
+    } else {
+      setEditingLyricistId(null);
+      setEditingAudioRefId(null);
+      setEditingLibraryRefId(null);
+      setEditingDraftRefIdx(null);
+      setNewLyricsReturnView('form');
+      setLyricistModalView('list');
+    }
+    setLyricistModalOpen(true);
+  };
+
+  const closePreviewLyricistModal = () => {
+    if (lyricistModalView === 'new_lyrics' && editingAudioRefId && !newRefTextDraft.trim()) {
+      if (editingAudioRefId === '__MAIN_INSTRUMENTAL__') {
+        setMainInstNotes('');
+      } else {
+        const targetId = editingAudioRefId;
+        setAudioRefs((prev) =>
+          prev.map((r) => (r.id === targetId ? { ...r, lyricsText: '' } : r))
+        );
+      }
+    }
+    setLyricistModalOpen(false);
+    setEditingAudioRefId(null);
+    setEditingLibraryRefId(null);
+    setEditingDraftRefIdx(null);
+    setNewLyricsError(null);
+  };
+  closePreviewModalRef.current = closePreviewLyricistModal;
+
+  const openPreviewBrowseView = () => {
+    setBrowseError(null);
+    setBrowseTab('lyrics');
+    setBrowseSearch('');
+    const attachedIds = new Set(draftLyricistRefs.map((r) => r.libraryId || r.id));
+    const prevChecked = new Map(browseCandidates.map((c) => [c.id, c.checked]));
+    const next: PreviewBrowseCandidate[] = savedLibraryRefs.map((r) => ({
+      ...r,
+      checked: prevChecked.get(r.id) ?? attachedIds.has(r.id),
+    }));
+    const currentSheetText = (activeVisibleSheet?.lyricsText || '').trim();
+    if (currentSheetText) {
+      next.push({
+        id: 'ws_preview_current',
+        title: preview.title.trim() || 'Current song lyrics',
+        source: 'library',
+        text: currentSheetText.slice(0, 24000),
+        lineCount: countPreviewLines(currentSheetText),
+        checked: Boolean(prevChecked.get('ws_preview_current')),
+      });
+    }
+    setBrowseCandidates(next);
+    setLyricistModalView('browse');
+  };
+
+  const ingestPreviewLyricistFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    setBrowseError(null);
+    const rejected: string[] = [];
+    const additions: PreviewBrowseCandidate[] = [];
+    for (const file of files) {
+      if (isPreviewImageCandidate(file)) {
+        const url = URL.createObjectURL(file);
+        const vibe = await analyzePreviewImageFile(file);
+        let embeddedTxt = '';
+        if (/\.svg$/i.test(file.name) || file.type === 'image/svg+xml') {
+          try {
+            const rawSvg = await file.text();
+            const matches = Array.from(rawSvg.matchAll(/<(?:text|tspan)[^>]*>([\s\S]*?)<\/(?:text|tspan)>/gi));
+            embeddedTxt = matches.map((m) => m[1].replace(/<[^>]+>/g, ' ').trim()).filter(Boolean).join('\n');
+          } catch {}
+        }
+        const combined = embeddedTxt ? `${embeddedTxt}\n\n[Image Vibe: ${vibe}]` : `[Image Vibe: ${vibe}]`;
+        additions.push({
+          id: `limg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          title: file.name,
+          fileName: file.name,
+          source: 'image',
+          text: combined,
+          vibeSummary: vibe,
+          ocrText: embeddedTxt,
+          imageUrl: url,
+          lineCount: countPreviewLines(combined),
+          checked: true,
+        });
+        continue;
+      }
+
+      if (/\.(exe|dll|zip|7z|rar|tar|gz|mp3|wav|flac|ogg|m4a|mp4)$/i.test(file.name)) {
+        rejected.push(`${file.name} (unsupported binary)`);
+        continue;
+      }
+
+      try {
+        const raw = (await file.text()).replace(/^\uFEFF/, '').trim().slice(0, 24000);
+        if (!raw) {
+          rejected.push(`${file.name} (empty file)`);
+          continue;
+        }
+        additions.push({
+          id: `libref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          title: file.name,
+          fileName: file.name,
+          source: 'file',
+          text: raw,
+          lineCount: countPreviewLines(raw),
+          checked: true,
+        });
+      } catch {
+        rejected.push(`${file.name} (unreadable)`);
+      }
+    }
+    if (rejected.length > 0) {
+      setBrowseError(`Skipped: ${rejected.join(', ')}`);
+    }
+    if (additions.length > 0) {
+      setSavedLibraryRefs((prev) => [...additions, ...prev]);
+      setBrowseCandidates((prev) => [...additions, ...prev]);
+      setBrowseTab('lyrics');
+    }
+  };
+
+  const handlePreviewTxtFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files) await ingestPreviewLyricistFiles(files);
+    e.target.value = '';
+  };
+
+  const handleDeletePreviewBrowseCandidate = (candId: string) => {
+    setSavedLibraryRefs((prev) => prev.filter((r) => r.id !== candId));
+    setBrowseCandidates((prev) => prev.filter((c) => c.id !== candId));
+    setDraftLyricistRefs((prev) => prev.filter((r) => r.id !== candId && r.libraryId !== candId));
+  };
+
+  const handleConfirmPreviewBrowseApply = () => {
+    const chosen = browseCandidates.filter((c) => c.checked);
+    if (chosen.length === 0) {
+      setBrowseError('Please select or upload at least one reference item, then click Apply.');
+      return;
+    }
+    setDraftLyricistRefs((prev) => {
+      const next = [...prev];
+      for (const c of chosen) {
+        const dup = next.some(
+          (r) =>
+            (r.libraryId && r.libraryId === c.id) ||
+            r.id === c.id ||
+            (r.title === c.title && r.text === c.text)
+        );
+        if (!dup) {
+          next.push({
+            id: `lref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            libraryId: c.source !== 'library' ? c.id : undefined,
+            title: c.title,
+            fileName: c.fileName,
+            source: c.source,
+            text: c.text,
+            vibeSummary: c.vibeSummary,
+            ocrText: c.ocrText,
+            imageUrl: c.imageUrl,
+            lineCount: c.lineCount,
+          });
+        }
+      }
+      return next;
+    });
+    setBrowseError(null);
+    setLyricistModalView('form');
+  };
+
+  const openPreviewNewLyricsView = (
+    editIdx: number | null = null,
+    returnView: 'form' | 'browse' = 'form',
+    libraryId: string | null = null
+  ) => {
+    setNewLyricsError(null);
+    setEditingAudioRefId(null);
+    setNewLyricsReturnView(returnView);
+    setEditingDraftRefIdx(editIdx);
+    setEditingLibraryRefId(libraryId);
+    const existing =
+      libraryId !== null
+        ? browseCandidates.find((c) => c.id === libraryId) || savedLibraryRefs.find((r) => r.id === libraryId) || null
+        : editIdx !== null
+        ? draftLyricistRefs[editIdx]
+        : null;
+    setNewRefTextDraft(existing?.text ?? '');
+    setLyricistModalView('new_lyrics');
+  };
+
+  const openPreviewMainInstNotesModal = () => {
+    setNewLyricsError(null);
+    setEditingLyricistId(null);
+    setEditingDraftRefIdx(null);
+    setEditingLibraryRefId(null);
+    setEditingAudioRefId('__MAIN_INSTRUMENTAL__');
+    setNewLyricsReturnView('close_audio_ref');
+    setNewRefTextDraft(mainInstNotes);
+    setLyricistModalView('new_lyrics');
+    setLyricistModalOpen(true);
+  };
+
+  const openPreviewAudioRefLyricsModal = (ref: PreviewAudioRef) => {
+    setNewLyricsError(null);
+    setEditingLyricistId(null);
+    setEditingDraftRefIdx(null);
+    setEditingLibraryRefId(null);
+    setEditingAudioRefId(ref.id);
+    setNewLyricsReturnView('close_audio_ref');
+    setNewRefTextDraft(ref.lyricsText ?? '');
+    setLyricistModalView('new_lyrics');
+    setLyricistModalOpen(true);
+  };
+
+  const handleConfirmPreviewNewLyricsOk = () => {
+    const rawDraft = newRefTextDraft;
+    const cleanTxt = rawDraft.trim().slice(0, 24000);
+    if (editingAudioRefId === '__MAIN_INSTRUMENTAL__') {
+      const hadExisting = Boolean(mainInstNotes.trim());
+      if (!cleanTxt && !hadExisting) {
+        setNewLyricsError('Please write or paste reference lyrics before clicking OK.');
+        return;
+      }
+      setMainInstNotes(cleanTxt ? rawDraft.slice(0, 24000) : '');
+      closePreviewLyricistModal();
+      return;
+    }
+    if (editingAudioRefId) {
+      const targetRef = audioRefs.find((r) => r.id === editingAudioRefId) || null;
+      const hadExistingText = Boolean(targetRef?.lyricsText?.trim());
+      if (!cleanTxt && !hadExistingText) {
+        setNewLyricsError('Please write or paste reference lyrics before clicking OK.');
+        return;
+      }
+      const exactTxt = cleanTxt ? rawDraft.slice(0, 24000) : '';
+      setAudioRefs((prev) =>
+        prev.map((r) => (r.id === editingAudioRefId ? { ...r, lyricsText: exactTxt } : r))
+      );
+      closePreviewLyricistModal();
+      return;
+    }
+
+    if (!cleanTxt) {
+      setNewLyricsError('Please write or paste reference lyrics before clicking OK.');
+      return;
+    }
+    const autoTitle = derivePreviewLyricsTitle(cleanTxt, 'New lyrics');
+
+    if (editingLibraryRefId) {
+      const existingLib =
+        browseCandidates.find((c) => c.id === editingLibraryRefId) ||
+        savedLibraryRefs.find((r) => r.id === editingLibraryRefId);
+      const nextTitle = existingLib?.fileName || existingLib?.title || autoTitle;
+      const lc = countPreviewLines(cleanTxt);
+      setSavedLibraryRefs((prev) =>
+        prev.map((r) => (r.id === editingLibraryRefId ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc } : r))
+      );
+      setBrowseCandidates((prev) =>
+        prev.map((c) => (c.id === editingLibraryRefId ? { ...c, title: nextTitle, text: cleanTxt, lineCount: lc } : c))
+      );
+      setDraftLyricistRefs((prev) =>
+        prev.map((r) =>
+          r.libraryId === editingLibraryRefId || r.id === editingLibraryRefId
+            ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc }
+            : r
+        )
+      );
+      setEditingLibraryRefId(null);
+      setEditingDraftRefIdx(null);
+      setNewLyricsError(null);
+      setLyricistModalView(newLyricsReturnView === 'browse' ? 'browse' : 'form');
+      return;
+    }
+
+    if (editingDraftRefIdx !== null && draftLyricistRefs[editingDraftRefIdx]) {
+      const existingDraft = draftLyricistRefs[editingDraftRefIdx];
+      const nextTitle = existingDraft.fileName || existingDraft.title || autoTitle;
+      const lc = countPreviewLines(cleanTxt);
+      setDraftLyricistRefs((prev) =>
+        prev.map((r, idx) => (idx === editingDraftRefIdx ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc } : r))
+      );
+      if (existingDraft.libraryId) {
+        setSavedLibraryRefs((prev) =>
+          prev.map((r) =>
+            r.id === existingDraft.libraryId ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc } : r
+          )
+        );
+      }
+      setEditingDraftRefIdx(null);
+      setNewLyricsError(null);
+      setLyricistModalView('form');
+      return;
+    }
+
+    const newLibItem: PreviewBrowseCandidate = {
+      id: `libref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: autoTitle,
+      source: 'manual',
+      text: cleanTxt,
+      lineCount: countPreviewLines(cleanTxt),
+      checked: true,
+    };
+    setSavedLibraryRefs((prev) => [newLibItem, ...prev]);
+
+    if (newLyricsReturnView === 'browse') {
+      setBrowseCandidates((prev) => [newLibItem, ...prev]);
+      setBrowseTab('lyrics');
+      setNewLyricsError(null);
+      setLyricistModalView('browse');
+    } else {
+      setDraftLyricistRefs((prev) => [
+        ...prev,
+        {
+          id: `lref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          libraryId: newLibItem.id,
+          title: newLibItem.title,
+          source: 'manual',
+          text: newLibItem.text,
+          lineCount: newLibItem.lineCount,
+        },
+      ]);
+      setNewLyricsError(null);
+      setLyricistModalView('form');
+    }
+  };
+
+  const handleSavePreviewLyricist = () => {
+    const name = lyricistNameDraft.trim().slice(0, 80);
+    const personality = lyricistPersonalityDraft.trim().slice(0, 240);
+    const refs = draftLyricistRefs;
+    const samples = refs.map((r) => r.text).join('\n\n').trim();
+    if (!name) {
+      setLyricistFormError('Please enter a Name for your Lyricist.');
+      return;
+    }
+    if (!personality && refs.length === 0) {
+      setLyricistFormError('Please describe Personality or add reference lyrics.');
+      return;
+    }
+    setLyricistFormError(null);
+    const voiceProfile = analyzePreviewLyricistSamples(samples, personality, refs);
+    if (editingLyricistId) {
+      setLyricists((prev) =>
+        prev.map((l) =>
+          l.id === editingLyricistId
+            ? {
+                ...l,
+                name,
+                personality,
+                styleNotes: personality,
+                referenceLyrics: refs,
+                sampleLyrics: samples,
+                voiceProfile,
+              }
+            : l
+        )
+      );
+    } else {
+      const created: PreviewLyricist = {
+        id: `lyr_${Date.now()}`,
+        name,
+        personality,
+        styleNotes: personality,
+        referenceLyrics: refs,
+        sampleLyrics: samples,
+        voiceProfile,
+      };
+      setLyricists((prev) => [created, ...prev]);
+      setActiveLyricistIds((prev) => (prev.includes(created.id) ? prev : [created.id, ...prev]));
+    }
+    setEditingLyricistId(null);
+    setLyricistModalView('list');
+  };
+
+  const commitPreviewTempoKey = () => {
+    const cleanBpm = (manualBpmDraft || preview.manualBpm).trim().replace(/\s*bpm$/i, '');
+    const cleanKey = (manualKeyDraft || preview.manualKey).trim();
+    setManualBpmDraft(cleanBpm);
+    setManualKeyDraft(cleanKey);
+    setPreview((prev) => ({ ...prev, manualBpm: cleanBpm, manualKey: cleanKey }));
+  };
+
+  const clearPreviewBpm = () => {
+    setManualBpmDraft('');
+    setPreview((prev) => ({ ...prev, manualBpm: '' }));
+    requestAnimationFrame(() => manualBpmInputRef.current?.focus());
+  };
+
+  const clearPreviewKey = () => {
+    setManualKeyDraft('');
+    setPreview((prev) => ({ ...prev, manualKey: '' }));
+    requestAnimationFrame(() => manualKeyInputRef.current?.focus());
+  };
+
+  const runPreviewAiGeneration = async (
+    modeInput: string,
+    opts?: { customButton?: PreviewCustomButton; label?: string; sheetId?: string }
+  ) => {
+    const isCustom = Boolean(opts?.customButton);
+    const isPromptMode = modeInput === 'prompt';
+    const isDefaultButton = !isPromptMode && !isCustom;
+    const apiMode =
+      modeInput === 'next_line' ||
+      modeInput === 'continue' ||
+      modeInput === 'rewrite' ||
+      modeInput === 'rhymes' ||
+      modeInput === 'hook' ||
+      modeInput === 'shorten' ||
+      modeInput === 'emotion' ||
+      modeInput === 'custom' ||
+      modeInput === 'prompt'
+        ? modeInput
+        : isCustom
+        ? 'custom'
+        : activeMode;
+
+    const labelMap: Record<string, string> = {
+      continue: 'Continue',
+      rewrite: 'Rewrite Selection',
+      rhymes: 'Suggest Rhymes',
+      hook: 'Write Hook',
+      shorten: 'Shorten',
+      emotion: 'Adjust Emotion',
+      next_line: 'Generate next line',
+    };
+    const defaultLabel = labelMap[apiMode] || opts?.label || 'Continue';
+    const buttonLabelToSend = isDefaultButton
+      ? (opts?.label || defaultLabel)
+      : (opts?.customButton?.label || (apiMode === 'custom' ? opts?.label || '' : ''));
+
+    const instructionToSend = isPromptMode
+      ? (opts?.label || aiRequest.trim())
+      : isCustom
+      ? (opts?.customButton?.instruction || '')
+      : (opts?.label || defaultLabel);
+
+    setPreviewAiError(null);
+    setPreviewAiLoading(true);
+    const targetSheetId = resolveTargetSheetId(opts?.sheetId);
+    const anchor = computePreviewAnchor(targetSheetId);
+    const targetSheet =
+      sheetsRef.current.find((s) => s.id === targetSheetId) ||
+      sheetsRef.current.find((s) => !s.minimized) ||
+      sheetsRef.current[0];
+    const currentVisibleSheets = sheetsRef.current.filter((s) => !s.minimized);
+    const lockedTitle = preview.title.trim();
+    const effBpm = preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '');
+    const safeDetKey = detectedKey.trim().toUpperCase() === 'BBM' ? '' : detectedKey.trim();
+    const effKey = preview.manualKey.trim() || safeDetKey;
+
+    try {
+      let croppedImageBase64: string | null = null;
+      const curCrop = artworkCropRef.current;
+      if (imageRef && curCrop.zoom > 1.01) {
+        croppedImageBase64 = await renderCroppedImageBase64(imageRef.url, curCrop);
+      }
+
+      const mappedActiveLyricists = activeLyricists.map((l) => ({
+        id: l.id,
+        name: l.name,
+        personality: l.personality,
+        styleNotes: l.styleNotes,
+        voiceProfile: l.voiceProfile,
+        sampleLyrics: l.sampleLyrics,
+        referenceLyrics: l.referenceLyrics.map((r) => ({
+          title: r.title,
+          source: r.source,
+          text: r.text,
+          vibeSummary: r.vibeSummary,
+          ocrText: r.ocrText,
+        })),
+      }));
+
+      const visibleSheetsPayload = currentVisibleSheets.map((s) => {
+        const sAnchor = computePreviewAnchor(s.id);
+        return {
+          id: s.id,
+          sheetNumber: s.sheetNumber,
+          lyricsText: s.lyricsText,
+          lockedLines: s.lockedLines,
+          selectedText: sAnchor.selectedText,
+          priorContext: sAnchor.priorContext,
+          minimized: false,
+        };
+      });
+
+      const payload = {
+        mode: apiMode,
+        buttonLabel: buttonLabelToSend,
+        buttonInstruction: isCustom ? (opts?.customButton?.instruction || '') : '',
+        activeSheetId: targetSheetId,
+        visibleSheets: visibleSheetsPayload,
+        brief: {
+          title: lockedTitle,
+          subject: preview.subject,
+          perspective: preview.perspective,
+          emotionalDirection: preview.emotionalDirection,
+          emotionalIntensity: preview.emotionalIntensity,
+          syllableTarget: preview.syllableTarget,
+          acceptedReferences: preview.acceptedReferences,
+        },
+        lyricsText: targetSheet?.lyricsText || '',
+        priorContext: anchor.priorContext,
+        selectedText: anchor.selectedText,
+        lockedLines: targetSheet?.lockedLines || [],
+        numAlternatives: apiMode === 'next_line' ? 1 : numAlternatives,
+        instruction: instructionToSend,
+        lyricists: mappedActiveLyricists,
+        activeLyricists: mappedActiveLyricists,
+        instrumental: {
+          displayName: audioUrl ? audioName : 'None uploaded',
+          status: audioUrl ? 'ready' : 'none',
+          vibeSummary: detectedInstVibe,
+          userLockedVibe: mainInstUserLockedVibe,
+          lyricsText: mainInstNotes,
+          manualBpm: preview.manualBpm.trim(),
+          manualKey: preview.manualKey.trim(),
+          estimatedBpm: detectedBpm,
+          estimatedKey: safeDetKey,
+          effectiveBpm: effBpm,
+          effectiveKey: effKey,
+        },
+        audioReferences: audioRefs.map((r) => ({
+          id: r.id,
+          name: r.name,
+          vibeSummary: r.vibeSummary,
+          userLockedVibe: Boolean(r.userLockedVibe),
+          estimatedBpm: r.estimatedBpm ?? null,
+          estimatedKey: r.estimatedKey ?? '',
+          lyricsText: r.lyricsText || '',
+        })),
+        imageReference: imageRef
+          ? {
+              name: imageRef.name,
+              dimensionsText: imageRef.dimensionsText,
+              description: imageRef.description,
+              vibeSummary: imageRef.vibeSummary,
+              userLockedDescription: imageRef.userLockedDescription,
+              regionNotes: imageRef.regionNotes,
+              imageBase64: imageRef.imageBase64,
+              mimeType: imageRef.mimeType || 'image/jpeg',
+              croppedImageBase64,
+              cropSummary: describePreviewArtworkCrop(curCrop),
+              crop: {
+                ...curCrop,
+                summary: describePreviewArtworkCrop(curCrop),
+              },
+            }
+          : null,
+      };
+
+      const resp = await fetch('/api/preview/lyrics-generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `AI request failed (${resp.status})`);
+      }
+
+      const applyTextToSheet = (
+        s: PreviewLyricSheet,
+        genTxt: string,
+        aMode: string,
+        sAnchor: ReturnType<typeof computePreviewAnchor>
+      ): { nextText: string; nextCaret: number } => {
+        const cur = s.lyricsText || '';
+        let nextText = cur;
+        let nextCaret = cur.length;
+        if (aMode === 'replace_selection' && sAnchor.selEnd > sAnchor.selStart) {
+          nextText = `${cur.slice(0, sAnchor.selStart)}${genTxt}${cur.slice(sAnchor.selEnd)}`;
+          nextCaret = sAnchor.selStart + genTxt.length;
+        } else if (aMode === 'replace_all') {
+          nextText = genTxt;
+          nextCaret = nextText.length;
+        } else if (
+          sAnchor.insertPos < cur.length &&
+          (apiMode === 'next_line' || apiMode === 'continue')
+        ) {
+          const pos = Math.max(0, Math.min(cur.length, sAnchor.insertPos));
+          const before = cur.slice(0, pos);
+          const after = cur.slice(pos);
+          const sep = before.length === 0 || before.endsWith('\n') ? '' : '\n';
+          const trail = after && !after.startsWith('\n') && !genTxt.endsWith('\n') ? '\n' : '';
+          nextText = `${before}${sep}${genTxt}${trail}${after}`;
+          nextCaret = `${before}${sep}${genTxt}`.length;
+        } else {
+          const baseTrimmed = cur.replace(/\s+$/, '');
+          nextText = baseTrimmed ? `${baseTrimmed}\n${genTxt}` : genTxt;
+          nextCaret = nextText.length;
+        }
+        return { nextText, nextCaret };
+      };
+
+      const visibleIds = new Set(sheetsRef.current.filter((s) => !s.minimized).map((s) => s.id));
+      const rawSheetUpdates: Array<{ sheetId: string; applyMode: string; lyrics: string }> =
+        Array.isArray(data.sheetUpdates)
+          ? data.sheetUpdates
+              .filter(
+                (u: any) =>
+                  u &&
+                  typeof u.sheetId === 'string' &&
+                  visibleIds.has(u.sheetId) &&
+                  typeof u.lyrics === 'string' &&
+                  u.lyrics.trim()
+              )
+              .map((u: any) => ({
+                sheetId: u.sheetId,
+                applyMode: String(u.applyMode || 'append').toLowerCase(),
+                lyrics: u.lyrics.trim(),
+              }))
+          : [];
+
+      if (rawSheetUpdates.length > 0) {
+        const anchorsById = new Map<string, ReturnType<typeof computePreviewAnchor>>();
+        for (const u of rawSheetUpdates) {
+          const sh = sheetsRef.current.find((s) => s.id === u.sheetId);
+          if (!sh || sh.minimized) continue;
+          const sAnchor = computePreviewAnchor(u.sheetId);
+          anchorsById.set(u.sheetId, sAnchor);
+          if (u.applyMode === 'replace_selection' && sAnchor.selEnd > sAnchor.selStart) {
+            const slice = (sh.lyricsText || '').slice(sAnchor.selStart, sAnchor.selEnd);
+            const hit = sh.lockedLines.find((lk) => lk && slice.includes(lk));
+            if (hit) {
+              setPreviewAiError(`Protected locked line cannot be replaced: "${hit}"`);
+              return;
+            }
+          }
+        }
+        pushSheetsHistory();
+        const updatesById = new Map(rawSheetUpdates.map((u) => [u.sheetId, u]));
+        const focusCarets = new Map<string, number>();
+        setSheets((prev) =>
+          prev.map((s) => {
+            if (s.minimized) return s;
+            const u = updatesById.get(s.id);
+            if (!u) return s;
+            const sAnchor = anchorsById.get(s.id) || computePreviewAnchor(s.id);
+            const { nextText, nextCaret } = applyTextToSheet(s, u.lyrics, u.applyMode, sAnchor);
+            focusCarets.set(s.id, nextCaret);
+            return {
+              ...s,
+              lyricsText: nextText,
+              lastSelection: { selStart: nextCaret, selEnd: nextCaret },
+            };
+          })
+        );
+        const primaryUpdated = rawSheetUpdates[0].sheetId;
+        setActiveSheetId(primaryUpdated);
+        const caret = focusCarets.get(primaryUpdated);
+        requestAnimationFrame(() => {
+          const node = sheetTextareaRefs.current[primaryUpdated];
+          if (node && typeof caret === 'number') {
+            node.focus();
+            node.setSelectionRange(caret, caret);
+          }
+        });
+        return;
+      }
+
+      const generatedText = String(
+        data.text || (Array.isArray(data.suggestions) && data.suggestions[0]) || ''
+      ).trim();
+      if (generatedText) {
+        const applyMode = String(data.applyMode || 'append').toLowerCase();
+        const currentSheet = sheetsRef.current.find((s) => s.id === targetSheetId);
+        if (!currentSheet || currentSheet.minimized) return;
+        const cur = currentSheet.lyricsText || '';
+        if (applyMode === 'replace_selection' && anchor.selEnd > anchor.selStart) {
+          const targetSlice = cur.slice(anchor.selStart, anchor.selEnd);
+          const hit = currentSheet.lockedLines.find((lk) => lk && targetSlice.includes(lk));
+          if (hit) {
+            setPreviewAiError(`Protected locked line cannot be replaced: "${hit}"`);
+            return;
+          }
+        }
+        pushSheetsHistory();
+        const { nextText, nextCaret } = applyTextToSheet(currentSheet, generatedText, applyMode, anchor);
+        setSheets((prev) =>
+          prev.map((s) =>
+            s.id === targetSheetId
+              ? { ...s, lyricsText: nextText, lastSelection: { selStart: nextCaret, selEnd: nextCaret } }
+              : s
+          )
+        );
+        requestAnimationFrame(() => {
+          const node = sheetTextareaRefs.current[targetSheetId];
+          if (node) {
+            node.focus();
+            node.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      }
+    } catch (err) {
+      setPreviewAiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewAiLoading(false);
+    }
+  };
+
+  const pauseAllPreviewRefs = (exceptId?: string) => {
+    for (const [id, elAudio] of Object.entries(refAudioMapRef.current)) {
+      if (id !== exceptId && elAudio && !elAudio.paused) {
+        elAudio.pause();
+      }
+    }
+  };
+
+  const handleReferencePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (picked.length === 0) return;
+    setRefError(null);
+    const remainingSlots = Math.max(0, 3 - audioRefs.length);
+    if (remainingSlots <= 0) {
+      setRefError('Maximum 3 audio references allowed.');
+      return;
+    }
+    const validFiles = picked.filter((f) => isPreviewAudioFile(f));
+    if (validFiles.length === 0) {
+      setRefError('Please upload an audio file.');
+      return;
+    }
+    const filesToAdd = validFiles.slice(0, remainingSlots);
+    const skippedExtra = validFiles.length - filesToAdd.length;
+    const baseTs = Date.now();
+    const analyzed: PreviewAudioRef[] = [];
+    for (let i = 0; i < filesToAdd.length; i++) {
+      const file = filesToAdd[i];
+      const url = URL.createObjectURL(file);
+      const analysis = await analyzePreviewAudioFile(file);
+      analyzed.push({
+        id: `ref_${baseTs}_${i}`,
+        name: file.name,
+        url,
+        vibeSummary: analysis.vibeSummary,
+        estimatedBpm: analysis.estimatedBpm,
+        estimatedKey: analysis.estimatedKey,
+        lyricsText: '',
+        currentTime: 0,
+        duration: 0,
+      });
+    }
+    setAudioRefs((prev) => [...prev, ...analyzed].slice(0, 3));
+    if (skippedExtra > 0) {
+      setRefError(`Maximum 3 audio references allowed (${skippedExtra} extra skipped).`);
+    } else if (validFiles.length < picked.length) {
+      setRefError('Some non-audio files were skipped.');
+    }
+  };
+
+  const handleToggleRefPlay = (item: PreviewAudioRef) => {
+    const rAudio = refAudioMapRef.current[item.id];
+    if (!rAudio) return;
+    if (!rAudio.paused) {
+      rAudio.pause();
+      return;
+    }
+    pauseAllPreviewRefs(item.id);
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    rAudio.volume = volume;
+    rAudio.playbackRate = 1.0;
+    rAudio.defaultPlaybackRate = 1.0;
+    rAudio.loop = false;
+    setPlayingRefId(item.id);
+    rAudio.play().catch(() => setPlayingRefId(null));
+  };
+
+  const handleRemoveRef = (item: PreviewAudioRef) => {
+    const rAudio = refAudioMapRef.current[item.id];
+    if (rAudio) {
+      rAudio.pause();
+      rAudio.removeAttribute('src');
+      delete refAudioMapRef.current[item.id];
+    }
+    if (playingRefId === item.id) {
+      setPlayingRefId(null);
+      setRefPaused(true);
+    }
+    URL.revokeObjectURL(item.url);
+    setAudioRefs((prev) => prev.filter((r) => r.id !== item.id));
+  };
+
+  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const seq = ++imageUploadSeqRef.current;
+    if (imageRef) URL.revokeObjectURL(imageRef.url);
+    const url = URL.createObjectURL(file);
+    const localDetails = await analyzePreviewImageFileDetailed(file);
+    if (imageUploadSeqRef.current !== seq) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    setArtworkCrop({ zoom: 1, panX: 0, panY: 0 });
+    setArtworkModalEditingField(null);
+    setImageRef({
+      name: file.name,
+      url,
+      description: localDetails.description,
+      dimensionsText: localDetails.dimensionsText,
+      width: localDetails.width,
+      height: localDetails.height,
+      regionNotes: localDetails.regionNotes,
+      vibeSummary: localDetails.vibeSummary,
+      userLockedDescription: false,
+      imageBase64: localDetails.imageBase64,
+      mimeType: localDetails.mimeType,
+      aiAnalyzing: Boolean(localDetails.imageBase64),
+    });
+
+    if (localDetails.imageBase64) {
+      fetch('/api/preview/analyze-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: localDetails.imageBase64,
+          mimeType: localDetails.mimeType || 'image/jpeg',
+          fileName: file.name,
+          width: localDetails.width,
+          height: localDetails.height,
+        }),
+      })
+        .then(async (r) => {
+          if (!r.ok) return null;
+          return r.json();
+        })
+        .then((vision) => {
+          if (imageUploadSeqRef.current !== seq) return;
+          setImageRef((curr) => {
+            if (!curr) return curr;
+            if (!vision || typeof vision.description !== 'string' || !vision.description.trim() || curr.userLockedDescription) {
+              return { ...curr, aiAnalyzing: false };
+            }
+            const aiDesc = vision.description.trim();
+            const mergedRegions =
+              vision.regionNotes && typeof vision.regionNotes === 'object'
+                ? { ...curr.regionNotes, ...vision.regionNotes }
+                : curr.regionNotes;
+            const dims = curr.dimensionsText;
+            return {
+              ...curr,
+              description: aiDesc,
+              regionNotes: mergedRegions,
+              vibeSummary: `${aiDesc}${dims ? ` ${dims}` : ''}`,
+              aiAnalyzing: false,
+            };
+          });
+        })
+        .catch(() => {
+          if (imageUploadSeqRef.current !== seq) return;
+          setImageRef((curr) => (curr ? { ...curr, aiAnalyzing: false } : curr));
+        });
+    }
+  };
+
+  const handleRemoveImage = () => {
+    imageUploadSeqRef.current += 1;
+    if (imageRef) URL.revokeObjectURL(imageRef.url);
+    setImageRef(null);
+    setArtworkCrop({ zoom: 1, panX: 0, panY: 0 });
+    setArtworkModalEditingField(null);
+    setArtworkModalOpen(false);
+    artworkHoverTargetRef.current = null;
+  };
+
+  const handleAudioPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAudioError(null);
+    if (!isPreviewAudioFile(file)) {
+      setAudioError('Please upload an audio file.');
+      return;
+    }
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(URL.createObjectURL(file));
+    setAudioName(file.name);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setMainInstUserLockedVibe(false);
+    setEditingMainInstVibe(false);
+    const analysis = await analyzePreviewAudioFile(file);
+    setDetectedBpm(analysis.estimatedBpm);
+    setDetectedKey(analysis.estimatedKey);
+    setDetectedInstVibe(analysis.vibeSummary);
+  };
+
+  const handleRemoveAudio = () => {
+    if (audioRef.current) audioRef.current.pause();
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(null);
+    setAudioName('No instrumental loaded');
+    setAudioError(null);
+    setDetectedBpm(null);
+    setDetectedKey('');
+    setDetectedInstVibe('');
+    setMainInstUserLockedVibe(false);
+    setMainInstNotes('');
+    setEditingMainInstVibe(false);
+    setMainInstVibeDraft('');
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setLoopActive(false);
+  };
+
+  const commitMainInstVibe = () => {
+    const clean = mainInstVibeDraft.trim();
+    if (clean) {
+      setDetectedInstVibe(clean);
+      setMainInstUserLockedVibe(true);
+      const parsed = parseBpmAndKeyFromVibeText(clean);
+      if (parsed.bpm !== null) setDetectedBpm(parsed.bpm);
+      if (parsed.key) setDetectedKey(parsed.key);
+    }
+    setEditingMainInstVibe(false);
+  };
+
+  const commitRefVibe = (refId: string) => {
+    const clean = refVibeDraft.trim();
+    if (clean) {
+      const parsed = parseBpmAndKeyFromVibeText(clean);
+      setAudioRefs((prev) =>
+        prev.map((r) =>
+          r.id === refId
+            ? {
+                ...r,
+                vibeSummary: clean,
+                userLockedVibe: true,
+                estimatedBpm: parsed.bpm !== null ? parsed.bpm : r.estimatedBpm,
+                estimatedKey: parsed.key || r.estimatedKey,
+              }
+            : r
+        )
+      );
+    }
+    setEditingRefVibeId(null);
+  };
+
+  const handleExportPreviewTxt = () => {
+    const vis = visibleSheets.length ? visibleSheets : sheets;
+    const bodyText =
+      vis.length <= 1
+        ? (vis[0]?.lyricsText || '').trim()
+        : vis
+            .map((s, idx) => `--- Sheet ${idx + 1} ---\n${(s.lyricsText || '').trim()}`)
+            .join('\n\n');
+    const content = [
+      preview.title || 'Untitled Song',
+      '='.repeat((preview.title || 'Untitled Song').length),
+      '',
+      bodyText,
+      '',
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(preview.title || 'lyrics').replace(/[^a-z0-9_-]+/gi, '_')}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const cloudDiagnosticReport = useMemo(() => {
+    return [
+      'SongwriterAI Diagnostic Report (AI Studio Cloud Preview)',
+      `Bundle Files: ${bundleFiles.length} (${totalBundleKb} KB)`,
+      'Environment : Cloud Linux Sandbox (NOT Windows 11 target PC)',
+      'Windows D:\\ : NOT RUN / BLOCKED in cloud preview',
+      'Local LLM   : NOT RUN (requires Windows 127.0.0.1 + Qwen3-4B-Q4_K_M.gguf)',
+      '',
+      'Sandbox Checks:',
+      ...TEST_LEDGER.map((t) => `  - ${t.category}: [${t.status}] ${t.evidence}`),
+      '',
+      'Note: Private lyrics and user audio filenames are excluded from this report.',
+    ].join('\n');
+  }, [bundleFiles.length, totalBundleKb]);
+
+  const copyDiagnosticReport = async () => {
+    await navigator.clipboard.writeText(cloudDiagnosticReport);
+    setDiagCopied(true);
+    setTimeout(() => setDiagCopied(false), 1800);
+  };
+
+  const copyFileContent = async () => {
+    await navigator.clipboard.writeText(selectedContent);
+    setCopiedPath(true);
+    setTimeout(() => setCopiedPath(false), 1800);
+  };
+
+  const effectiveSetupWidth = Math.min(setupWidth, Math.max(195, Math.floor((viewportWidth || 1280) * 0.44)));
+
+  return (
+    <div
+      className={`${
+        activeTab === 'preview' && isPreviewViewportLocked ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
+      } bg-[#0e0e10] text-zinc-50 flex flex-col`}
+    >
+      {/* Compact Dark Top Bar */}
+      <header className="h-11 border-b border-zinc-800 bg-[#141417] px-4 flex items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          {activeTab === 'preview' && (
+            <button
+              type="button"
+              onClick={() => {
+                if (setupOpen && setupAsideRef.current) {
+                  setupScrollTopRef.current = setupAsideRef.current.scrollTop;
+                }
+                setSetupOpen((v) => !v);
+              }}
+              className="px-2.5 py-1 text-xs font-semibold rounded bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500 cursor-pointer whitespace-nowrap"
+            >
+              {setupOpen ? 'Hide Setup' : 'Song Setup'}
+            </button>
+          )}
+          <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
+            AI Songwriter Studio
+          </span>
+          <nav className="flex items-center gap-1 overflow-x-auto">
+            {(
+              [
+                ['preview', 'Studio Preview'],
+                ['setup', 'Setup & Downloads'],
+                ['tests', 'Tests & Diagnostics'],
+                ['files', 'Source Files'],
+              ] as [MainTab, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
+                  activeTab === id
+                    ? 'bg-zinc-800 text-zinc-50 border border-zinc-700'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <a
+            href="/api/export-source-review"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded whitespace-nowrap"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Source Review (.txt)</span>
+          </a>
+          <a
+            href="/api/download-bundle"
+            className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-950 bg-zinc-100 hover:bg-zinc-200 rounded whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download Bundle (.zip)</span>
+          </a>
+        </div>
+      </header>
+
+      {/* Honest Cloud Preview Boundary Strip */}
+      <div className="border-b border-zinc-800 bg-[#121215] px-4 py-1.5 text-xs text-zinc-400 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <span>
+          <strong className="text-zinc-200">Cloud Preview:</strong> Local Windows{' '}
+          <code className="text-zinc-300">127.0.0.1</code> backend and{' '}
+          <code className="text-zinc-300">D:\SongwriterAI</code> are disconnected here. Right-click lyrics or use the bottom{' '}
+          <code className="text-zinc-300">+ Lyricist</code> bar to preview the workflow.
+        </span>
+        <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+          Target: Win 11 x64 · i7-8700 · 32 GB RAM · D:\SongwriterAI
+        </span>
+      </div>
+
+      {/* TAB 1: STUDIO PREVIEW (Suno-inspired centered lyrics + bottom Lyricist dropdown bar + right-click menu) */}
+      {activeTab === 'preview' && (
+        <div
+          className={
+            lyricsPreviewFullscreen
+              ? 'fixed inset-0 z-50 bg-[#0e0e10] flex flex-col min-h-0 overflow-hidden'
+              : `flex-1 flex flex-col min-h-0 ${isPreviewViewportLocked ? 'overflow-hidden' : ''} relative`
+          }
+        >
+          <div
+            className={`flex-1 grid min-h-0 ${
+              isPreviewViewportLocked || lyricsPreviewFullscreen ? 'overflow-hidden' : ''
+            } relative`}
+            style={{
+              gridTemplateColumns:
+                setupOpen && !lyricsPreviewFullscreen ? `${effectiveSetupWidth}px minmax(0, 1fr)` : 'minmax(0, 1fr)',
+              gridTemplateRows: isPreviewViewportLocked || lyricsPreviewFullscreen ? 'minmax(0, 1fr)' : undefined,
+            }}
+          >
+            {/* Collapsible Left Song Setup */}
+            {setupOpen && !lyricsPreviewFullscreen && (
+              <aside
+                ref={setupAsideRef}
+                onScroll={(e) => {
+                  setupScrollTopRef.current = e.currentTarget.scrollTop;
+                }}
+                className={`bg-[#141417] border-r border-zinc-800 px-2.5 pt-2 pb-2 flex flex-col gap-1.5 min-h-0 ${isPreviewViewportLocked ? 'overflow-hidden' : 'overflow-y-auto'}`}
+              >
+                <div className="flex items-center justify-between shrink-0">
+                  <span className="text-xs font-semibold text-zinc-100">Song Setup</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (setupAsideRef.current) {
+                        setupScrollTopRef.current = setupAsideRef.current.scrollTop;
+                      }
+                      setSetupOpen(false);
+                    }}
+                    className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="shrink-0">
+                  {preview.title.trim() ? (
+                    <div className="w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 flex items-center justify-between gap-1.5 text-xs text-zinc-100">
+                      <span className="truncate">{preview.title.trim()}</span>
+                      <button
+                        type="button"
+                        onClick={clearPreviewTitle}
+                        title="Unlock and clear Song Title"
+                        aria-label="Unlock and clear Song Title"
+                        className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <input
+                      id="previewSongTitle"
+                      ref={titleInputRef}
+                      key="preview-song-title"
+                      type="text"
+                      placeholder="Song title"
+                      aria-label="Song title"
+                      value={titleDraft ?? ''}
+                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitPreviewTitle();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                    />
+                  )}
+                </div>
+
+                <details open={setupSections.mainInst} className="pt-1 border-t border-zinc-800 text-xs shrink-0">
+                  <summary
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setSetupSections((prev) => ({ ...prev, mainInst: !prev.mainInst }));
+                    }}
+                    className="cursor-pointer font-semibold text-zinc-300"
+                  >
+                    <span className="inline-flex items-center justify-between gap-2 w-[calc(100%-14px)] align-middle">
+                      <span>Main Instrumental</span>
+                    </span>
+                  </summary>
+                  <div className="pt-1.5 space-y-1">
+                    {!audioUrl && (
+                      <>
+                        <label className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
+                          <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          <span className="flex flex-col items-center text-center leading-tight">
+                            <span>Upload Audio</span>
+                            <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(Any File)</span>
+                          </span>
+                          <input type="file" accept="audio/*" className="hidden" onChange={handleAudioPick} />
+                        </label>
+                        {audioError && <div className="text-[11px] text-red-400">{audioError}</div>}
+                        <div className="text-[11px] text-zinc-400 truncate">{audioName}</div>
+                      </>
+                    )}
+                    {audioUrl && (
+                      <div className="bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <button
+                            type="button"
+                            aria-label={isPlaying ? `Pause ${audioName}` : `Play ${audioName}`}
+                            onClick={() => {
+                              if (!audioRef.current) return;
+                              if (audioRef.current.paused) {
+                                pauseAllPreviewRefs();
+                                setPlayingRefId(null);
+                                setRefPaused(true);
+                                audioRef.current.play();
+                              } else {
+                                audioRef.current.pause();
+                              }
+                            }}
+                            className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center cursor-pointer ${
+                              isPlaying
+                                ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                                : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-zinc-100 hover:text-zinc-950'
+                            }`}
+                          >
+                            {isPlaying ? <Pause className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+                          </button>
+                          <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={audioName}>
+                            {audioName}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={
+                                mainInstNotes.trim()
+                                  ? `Edit locked text & notes for ${audioName}`
+                                  : `Add text & notes for ${audioName}`
+                              }
+                              title={
+                                mainInstNotes.trim()
+                                  ? 'View / edit locked text & notes for Main Instrumental'
+                                  : 'Add text & notes for Main Instrumental'
+                              }
+                              onClick={openPreviewMainInstNotesModal}
+                              className={`w-5 h-5 rounded flex items-center justify-center border cursor-pointer ${
+                                mainInstNotes.trim()
+                                  ? 'text-[#f4f3ef] border-[rgba(244,243,239,0.35)] bg-[rgba(244,243,239,0.08)]'
+                                  : 'text-zinc-400 border-transparent hover:text-zinc-100 hover:bg-zinc-800 hover:border-zinc-700'
+                              }`}
+                            >
+                              <SquarePen className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRemoveAudio}
+                              title="Remove Main Instrumental"
+                              aria-label={`Remove ${audioName}`}
+                              className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 w-full">
+                          <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
+                            {formatClock(currentTime)}
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={duration || 100}
+                            step={0.1}
+                            value={Number.isFinite(currentTime) ? currentTime : 0}
+                            aria-label={`Seek ${audioName}`}
+                            onChange={(e) => {
+                              const t = Number(e.target.value);
+                              if (audioRef.current) audioRef.current.currentTime = t;
+                              setCurrentTime(t);
+                            }}
+                            className="flex-1 min-w-0 h-2.5 accent-zinc-200 cursor-pointer"
+                          />
+                          <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
+                            {formatClock(duration)}
+                          </span>
+                        </div>
+                        {editingMainInstVibe ? (
+                          <textarea
+                            rows={1}
+                            autoFocus
+                            ref={(el) => {
+                              if (el) {
+                                el.style.height = 'auto';
+                                el.style.height = `${Math.max(24, el.scrollHeight)}px`;
+                              }
+                            }}
+                            value={mainInstVibeDraft}
+                            onChange={(e) => {
+                              setMainInstVibeDraft(e.target.value);
+                              e.currentTarget.style.height = 'auto';
+                              e.currentTarget.style.height = `${Math.max(24, e.currentTarget.scrollHeight)}px`;
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                commitMainInstVibe();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setEditingMainInstVibe(false);
+                              }
+                            }}
+                            onBlur={commitMainInstVibe}
+                            aria-label="Edit Main Instrumental BPM, Key, and description"
+                            className="w-full bg-[#141417] border border-zinc-500 rounded px-1.5 py-1 text-[10px] leading-snug text-zinc-100 focus:outline-none resize-none overflow-hidden whitespace-pre-wrap break-words"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMainInstVibeDraft(detectedInstVibe || '');
+                              setEditingMainInstVibe(true);
+                            }}
+                            title="Click to edit BPM, Key, and description (Enter or click anywhere to lock into AI)"
+                            className="w-full text-left text-[10px] text-zinc-400 hover:text-zinc-100 leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5"
+                          >
+                            {detectedInstVibe || 'Click to customize BPM, Key & feel...'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                {(() => {
+                  const hasBpmLock = Boolean(preview.manualBpm.trim());
+                  const hasKeyLock = Boolean(preview.manualKey.trim());
+                  return (
+                    <div className="pt-1 border-t border-zinc-800 shrink-0">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <div>
+                          <label htmlFor="previewManualBpmInput" className="block text-xs text-zinc-200 font-semibold">
+                            BPM
+                          </label>
+                          {hasBpmLock ? (
+                            <div className="mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
+                              <span className="font-mono truncate">{`${preview.manualBpm.trim()} BPM`}</span>
+                              <button
+                                type="button"
+                                onClick={clearPreviewBpm}
+                                title="Unlock and clear BPM"
+                                aria-label="Unlock and clear BPM"
+                                className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <input
+                              id="previewManualBpmInput"
+                              ref={manualBpmInputRef}
+                              type="text"
+                              placeholder="93"
+                              value={manualBpmDraft}
+                              onChange={(e) => setManualBpmDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitPreviewTempoKey();
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                              className="mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                            />
+                          )}
+                        </div>
+                        <div>
+                          <label htmlFor="previewManualKeyInput" className="block text-xs text-zinc-200 font-semibold">
+                            Key
+                          </label>
+                          {hasKeyLock ? (
+                            <div className="mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
+                              <span className="font-mono truncate">{preview.manualKey.trim()}</span>
+                              <button
+                                type="button"
+                                onClick={clearPreviewKey}
+                                title="Unlock and clear Key"
+                                aria-label="Unlock and clear Key"
+                                className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <input
+                              id="previewManualKeyInput"
+                              ref={manualKeyInputRef}
+                              type="text"
+                              placeholder="C"
+                              value={manualKeyDraft}
+                              onChange={(e) => setManualKeyDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitPreviewTempoKey();
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                              className="mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                            />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <details open={setupSections.audioRefs} className="pt-1.5 border-t border-zinc-800 text-xs shrink-0">
+                  <summary
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setSetupSections((prev) => ({ ...prev, audioRefs: !prev.audioRefs }));
+                    }}
+                    className="cursor-pointer font-semibold text-zinc-300"
+                  >
+                    <span className="inline-flex items-center justify-between gap-2 w-[calc(100%-14px)] align-middle">
+                      <span>Audio References</span>
+                      {audioRefs.length > 0 && (
+                        <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400 shrink-0">
+                          {audioRefs.length}/3
+                        </span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="pt-1.5 space-y-1">
+                    {audioRefs.length < 3 && (
+                      <label className="flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
+                        <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        <span className="flex flex-col items-center text-center leading-tight">
+                          <span>Upload Audio</span>
+                          <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(MP3, WAV, M4A)</span>
+                        </span>
+                        <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
+                      </label>
+                    )}
+                    {refError && <div className="text-[11px] text-red-400">{refError}</div>}
+                    {audioRefs.length === 0 ? (
+                      <div className="text-[11px] text-zinc-500">No audio references uploaded.</div>
+                    ) : (
+                      <div className="space-y-1">
+                        {audioRefs.map((ref) => {
+                          const isRefPlaying = playingRefId === ref.id && !refPaused;
+                          return (
+                            <div key={ref.id} className="bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5">
+                              <audio
+                                ref={(node) => {
+                                  refAudioMapRef.current[ref.id] = node;
+                                  if (node) node.volume = volume;
+                                }}
+                                src={ref.url}
+                                preload="metadata"
+                                onLoadedMetadata={(e) => {
+                                  const dur = e.currentTarget.duration || 0;
+                                  setAudioRefs((prev) =>
+                                    prev.map((r) => (r.id === ref.id ? { ...r, duration: dur } : r))
+                                  );
+                                }}
+                                onTimeUpdate={(e) => {
+                                  const t = e.currentTarget.currentTime || 0;
+                                  setAudioRefs((prev) =>
+                                    prev.map((r) => (r.id === ref.id ? { ...r, currentTime: t } : r))
+                                  );
+                                }}
+                                onPlay={() => {
+                                  setPlayingRefId(ref.id);
+                                  setRefPaused(false);
+                                }}
+                                onPause={() => {
+                                  if (playingRefId === ref.id) setRefPaused(true);
+                                }}
+                                onEnded={() => {
+                                  if (playingRefId === ref.id) {
+                                    setPlayingRefId(null);
+                                    setRefPaused(true);
+                                  }
+                                  setAudioRefs((prev) =>
+                                    prev.map((r) => (r.id === ref.id ? { ...r, currentTime: 0 } : r))
+                                  );
+                                }}
+                              />
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <button
+                                  type="button"
+                                  aria-label={isRefPlaying ? `Pause ${ref.name}` : `Play ${ref.name}`}
+                                  onClick={() => handleToggleRefPlay(ref)}
+                                  className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center cursor-pointer ${
+                                    isRefPlaying
+                                      ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                                      : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-zinc-100 hover:text-zinc-950'
+                                  }`}
+                                >
+                                  {isRefPlaying ? <Pause className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+                                </button>
+                                <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={ref.name}>
+                                  {ref.name}
+                                </span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    aria-label={
+                                      ref.lyricsText?.trim()
+                                        ? `Edit locked text & lyrics for ${ref.name}`
+                                        : `Add text & lyrics for ${ref.name}`
+                                    }
+                                    title={
+                                      ref.lyricsText?.trim()
+                                        ? 'View / edit locked text & lyrics for this Audio Reference'
+                                        : 'Add text & lyrics for this Audio Reference'
+                                    }
+                                    onClick={() => openPreviewAudioRefLyricsModal(ref)}
+                                    className={`w-5 h-5 rounded flex items-center justify-center border cursor-pointer ${
+                                      ref.lyricsText?.trim()
+                                        ? 'text-[#f4f3ef] border-[rgba(244,243,239,0.35)] bg-[rgba(244,243,239,0.08)]'
+                                        : 'text-zinc-400 border-transparent hover:text-zinc-100 hover:bg-zinc-800 hover:border-zinc-700'
+                                    }`}
+                                  >
+                                    <SquarePen className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveRef(ref)}
+                                    title="Remove Audio Reference"
+                                    aria-label={`Remove ${ref.name}`}
+                                    className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 w-full">
+                                <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
+                                  {formatClock(ref.currentTime)}
+                                </span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={ref.duration || 100}
+                                  step={0.1}
+                                  value={Number.isFinite(ref.currentTime) ? ref.currentTime : 0}
+                                  aria-label={`Seek ${ref.name}`}
+                                  onChange={(e) => {
+                                    const t = Number(e.target.value);
+                                    const node = refAudioMapRef.current[ref.id];
+                                    if (node) node.currentTime = t;
+                                    setAudioRefs((prev) =>
+                                      prev.map((r) => (r.id === ref.id ? { ...r, currentTime: t } : r))
+                                    );
+                                  }}
+                                  className="flex-1 min-w-0 h-2.5 accent-zinc-200 cursor-pointer"
+                                />
+                                <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
+                                  {formatClock(ref.duration)}
+                                </span>
+                              </div>
+                              {editingRefVibeId === ref.id ? (
+                                <textarea
+                                  rows={1}
+                                  autoFocus
+                                  ref={(el) => {
+                                    if (el) {
+                                      el.style.height = 'auto';
+                                      el.style.height = `${Math.max(24, el.scrollHeight)}px`;
+                                    }
+                                  }}
+                                  value={refVibeDraft}
+                                  onChange={(e) => {
+                                    setRefVibeDraft(e.target.value);
+                                    e.currentTarget.style.height = 'auto';
+                                    e.currentTarget.style.height = `${Math.max(24, e.currentTarget.scrollHeight)}px`;
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      commitRefVibe(ref.id);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setEditingRefVibeId(null);
+                                    }
+                                  }}
+                                  onBlur={() => commitRefVibe(ref.id)}
+                                  aria-label={`Edit BPM, Key, and description for ${ref.name}`}
+                                  className="w-full bg-[#141417] border border-zinc-500 rounded px-1.5 py-1 text-[10px] leading-snug text-zinc-100 focus:outline-none resize-none overflow-hidden whitespace-pre-wrap break-words"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRefVibeDraft(ref.vibeSummary || '');
+                                    setEditingRefVibeId(ref.id);
+                                  }}
+                                  title="Click to edit BPM, Key, and description (Enter or click anywhere to lock into AI)"
+                                  className="w-full text-left text-[10px] text-zinc-400 hover:text-zinc-100 leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5"
+                                >
+                                  {ref.vibeSummary}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                <details open={setupSections.imageRef} className="pt-1 border-t border-zinc-800 text-xs open:flex-1 open:min-h-0 open:flex open:flex-col">
+                  <summary
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setSetupSections((prev) => ({ ...prev, imageRef: !prev.imageRef }));
+                    }}
+                    className="cursor-pointer font-semibold text-zinc-300 shrink-0"
+                  >
+                    <span className="inline-flex items-center justify-between gap-2 w-[calc(100%-14px)] align-middle">
+                      <span>Image Reference</span>
+                      {imageRef && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleRemoveImage();
+                          }}
+                          className="text-[11px] font-medium text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="pt-1 flex-1 min-h-0 flex flex-col gap-1">
+                    {!imageRef ? (
+                      <>
+                        <label className="w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0">
+                          <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          <span className="flex flex-col items-center text-center leading-tight">
+                            <span>Upload Artwork</span>
+                            <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(Any Image)</span>
+                          </span>
+                          <input type="file" accept="image/*" className="hidden" onChange={handleImagePick} />
+                        </label>
+                        <div className="text-[11px] text-zinc-500">No image uploaded.</div>
+                      </>
+                    ) : (
+                      <div className="flex-1 min-h-0 flex flex-col gap-1">
+                        <div
+                          className={
+                            isPreviewViewportLocked
+                              ? 'flex-1 min-h-0 w-full flex items-end justify-start'
+                              : 'w-full flex items-end justify-start'
+                          }
+                          style={isPreviewViewportLocked ? { containerType: 'size' } : undefined}
+                        >
+                          <button
+                            ref={artworkThumbRef}
+                            type="button"
+                            onMouseEnter={() => {
+                              artworkHoverTargetRef.current = 'thumb';
+                            }}
+                            onMouseLeave={() => {
+                              if (artworkHoverTargetRef.current === 'thumb') artworkHoverTargetRef.current = null;
+                            }}
+                            onMouseDown={(e) => {
+                              if (e.button !== 0) return;
+                              artworkHoverTargetRef.current = 'thumb';
+                              const rect = artworkThumbRef.current?.getBoundingClientRect();
+                              const bw = rect && rect.width > 0 ? rect.width : 240;
+                              const bh = rect && rect.height > 0 ? rect.height : bw;
+                              artworkDragRef.current = {
+                                dragging: true,
+                                moved: false,
+                                suppressClick: false,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                startPanX: artworkCropRef.current.panX,
+                                startPanY: artworkCropRef.current.panY,
+                                boxWidth: bw,
+                                boxHeight: bh,
+                              };
+                              if (artworkCropRef.current.zoom > 1) {
+                                setIsDraggingArtwork(true);
+                              }
+                            }}
+                            onTouchStart={(e) => {
+                              if (!e.touches.length) return;
+                              artworkHoverTargetRef.current = 'thumb';
+                              const rect = artworkThumbRef.current?.getBoundingClientRect();
+                              const bw = rect && rect.width > 0 ? rect.width : 240;
+                              const bh = rect && rect.height > 0 ? rect.height : bw;
+                              artworkDragRef.current = {
+                                dragging: true,
+                                moved: false,
+                                suppressClick: false,
+                                startX: e.touches[0].clientX,
+                                startY: e.touches[0].clientY,
+                                startPanX: artworkCropRef.current.panX,
+                                startPanY: artworkCropRef.current.panY,
+                                boxWidth: bw,
+                                boxHeight: bh,
+                              };
+                              if (artworkCropRef.current.zoom > 1) {
+                                setIsDraggingArtwork(true);
+                              }
+                            }}
+                            onClick={() => {
+                              if (artworkDragRef.current.suppressClick) {
+                                artworkDragRef.current.suppressClick = false;
+                                return;
+                              }
+                              setArtworkModalEditingField(null);
+                              setArtworkModalOpen(true);
+                            }}
+                            title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen"
+                            style={
+                              isPreviewViewportLocked
+                                ? {
+                                    width: 'min(100%, 100cqw, 100cqh)',
+                                    height: 'min(100cqw, 100cqh)',
+                                  }
+                                : undefined
+                            }
+                            className={`relative aspect-square ${
+                              isPreviewViewportLocked ? 'max-w-full max-h-full' : 'w-full'
+                            } rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none shrink-0 ${
+                              artworkCrop.zoom > 1
+                                ? isDraggingArtwork
+                                  ? 'cursor-grabbing'
+                                  : 'cursor-grab'
+                                : 'cursor-pointer'
+                            }`}
+                          >
+                            <img
+                              src={imageRef.url}
+                              alt="Song Album Artwork"
+                              draggable={false}
+                              style={{
+                                transform:
+                                  artworkCrop.zoom > 1
+                                    ? `translate(${(artworkCrop.panX * 100).toFixed(4)}%, ${
+                                        Math.abs(artworkCrop.panY) < 0.00005
+                                          ? '0%'
+                                          : `${(artworkCrop.panY * 100).toFixed(4)}%`
+                                      }) scale(${artworkCrop.zoom})`
+                                    : undefined,
+                                transformOrigin: 'center center',
+                              }}
+                              className="w-full h-full object-contain object-center block pointer-events-none select-none"
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              </aside>
+            )}
+            {setupOpen && !lyricsPreviewFullscreen && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize Song Setup sidebar"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setupResizeRef.current = { resizing: true, startX: e.clientX, startWidth: effectiveSetupWidth };
+                  setIsResizingSetup(true);
+                }}
+                onTouchStart={(e) => {
+                  if (!e.touches.length) return;
+                  setupResizeRef.current = {
+                    resizing: true,
+                    startX: e.touches[0].clientX,
+                    startWidth: effectiveSetupWidth,
+                  };
+                  setIsResizingSetup(true);
+                }}
+                style={{ left: `${effectiveSetupWidth - 4}px` }}
+                className="block absolute top-0 bottom-0 w-2 cursor-col-resize z-20 select-none group touch-none"
+              >
+                <div
+                  className={`mx-auto h-full w-0.5 ${
+                    isResizingSetup ? 'bg-zinc-500' : 'bg-transparent group-hover:bg-zinc-500'
+                  }`}
+                />
+              </div>
+            )}
+
+            {/* CENTER STAGE: SUNO-INSPIRED CENTERED LYRICS (1..3 SHEETS) + BOTTOM FLOATING CO-WRITER BAR */}
+            <section
+              ref={centerStageRef}
+              className={`flex flex-col min-w-0 min-h-0 ${
+                isPreviewViewportLocked || lyricsPreviewFullscreen ? 'overflow-hidden' : ''
+              } px-4 sm:px-6 pt-3 pb-2.5 gap-2 bg-[#0e0e10] ${
+                resizingSheetId ? 'cursor-nwse-resize select-none' : isResizingDockWidth ? 'cursor-ew-resize select-none' : ''
+              } ${draggingSwapSheetId ? 'select-none' : ''}`}
+            >
+              {/* 3-zone corner-to-corner header: Left (Saved lyrics + Undo/Redo), Dead Center (+ [Verse]..+ [Bridge]), Right (1/3 + Lock Line + Preview + Export .txt) */}
+              <div className="w-full flex flex-col gap-1.5 shrink-0">
+                <div className="w-full grid grid-cols-[1fr_auto_1fr] items-center gap-2 overflow-x-auto">
+                  <div className="justify-self-start flex items-center gap-2 flex-nowrap shrink-0">
+                    <span className="text-sm font-bold text-zinc-100 mr-1 whitespace-nowrap">Saved lyrics</span>
+                    <button
+                      type="button"
+                      disabled={undoStack.length === 0}
+                      onClick={handleUndo}
+                      title="Undo"
+                      aria-label="Undo"
+                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Redo2 className="w-3.5 h-3.5 -scale-x-100" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={redoStack.length === 0}
+                      onClick={handleRedo}
+                      title="Redo"
+                      aria-label="Redo"
+                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Redo2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="justify-self-center flex items-center gap-1 flex-nowrap shrink-0">
+                    {['Verse', 'Chorus', 'Hook', 'Bridge'].map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => insertSectionTag(tag)}
+                        className="px-2 py-1 text-xs text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap"
+                      >
+                        + [{tag}]
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Sheet counter + Lock Line / Preview / Export .txt at far upper-right corner */}
+                  <div className="justify-self-end flex items-center gap-2 shrink-0 flex-nowrap">
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleManifestOrRestoreSheet}
+                        disabled={visibleSheets.length >= 3 && !sheets.some((s) => s.minimized)}
+                        title={
+                          sheets.some((s) => s.minimized)
+                            ? 'Restore minimized lyrics sheet'
+                            : visibleSheets.length >= 3
+                            ? 'Maximum 3 lyrics sheets displayed'
+                            : 'Open an additional lyrics sheet side-by-side (up to 3)'
+                        }
+                        aria-label="Add or restore lyrics sheet"
+                        className="w-7 h-7 rounded flex items-center justify-center border border-zinc-800 bg-[#141417] text-zinc-300 hover:text-zinc-100 hover:border-zinc-600 disabled:opacity-40 cursor-pointer shrink-0"
+                      >
+                        <SquarePen className="w-3.5 h-3.5" />
+                      </button>
+                      <span
+                        aria-label="Displayed lyrics sheets count"
+                        className="text-[11px] font-mono tabular-nums font-medium text-zinc-400 select-none whitespace-nowrap"
+                      >
+                        {visibleSheets.length}/3
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => lockSelectedLines()}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Lock className="w-3 h-3" />
+                      <span>Lock Line</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={lyricsPreviewFullscreen}
+                      title={
+                        lyricsPreviewFullscreen
+                          ? 'Exit fullscreen lyrics Preview'
+                          : 'Preview displayed lyrics sheets fullscreen'
+                      }
+                      onClick={() => setLyricsPreviewFullscreen((v) => !v)}
+                      className={`px-2 py-1 text-xs rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                        lyricsPreviewFullscreen
+                          ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                          : 'text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800'
+                      }`}
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportPreviewTxt}
+                      className="px-4 py-1 text-xs font-bold rounded-full bg-white text-zinc-950 hover:bg-zinc-200 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Export .txt
+                    </button>
+                  </div>
+                </div>
+                {activeLyricists.length > 0 && (
+                  <div
+                    className="w-full flex flex-wrap items-center gap-1.5 pt-0.5"
+                    aria-label="Active Lyricists in AI context"
+                  >
+                    <span className="text-[11px] font-semibold text-zinc-400 whitespace-nowrap">
+                      {activeLyricists.length > 1 ? 'Active Lyricists:' : 'Active Lyricist:'}
+                    </span>
+                    {activeLyricists.map((lyr) => {
+                      const summary = summarizePreviewPersonality(lyr);
+                      const fullPers = (lyr.personality || lyr.styleNotes || lyr.voiceProfile || '').trim();
+                      return (
+                        <span
+                          key={lyr.id}
+                          title={fullPers ? `${lyr.name}: ${fullPers}` : lyr.name}
+                          className="inline-flex items-center gap-1.5 max-w-full pl-2.5 pr-1.5 py-0.5 rounded-full bg-[#1a1a1f] border border-zinc-700 text-[11px] leading-snug text-zinc-200"
+                        >
+                          <span className="font-bold text-zinc-50 whitespace-nowrap">{lyr.name}</span>
+                          <span className="text-zinc-500">&middot;</span>
+                          <span className="text-zinc-400 truncate max-w-[260px]">{summary}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${lyr.name} from active context`}
+                            title="Remove from active context (keeps saved in library)"
+                            onClick={() =>
+                              setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id))
+                            }
+                            className="w-4 h-4 rounded-full border border-zinc-700 bg-[#141417] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 hover:border-[#f4f3ef] text-xs leading-none inline-flex items-center justify-center cursor-pointer shrink-0"
+                          >
+                            &times;
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {(() => {
+                const activeSharedH = lyricsPreviewFullscreen ? fullscreenSheetHeight : sharedSheetHeight;
+                return (
+              <div
+                ref={lyricColumnRef}
+                className={`flex-1 min-h-0 ${
+                  activeSharedH !== null
+                    ? 'overflow-y-auto overflow-x-hidden'
+                    : isPreviewViewportLocked || lyricsPreviewFullscreen
+                    ? 'overflow-hidden'
+                    : ''
+                } w-full flex flex-col items-center`}
+              >
+                <div
+                  className={`${
+                    activeSharedH !== null ? 'flex-none items-start' : 'flex-1 min-h-0 items-stretch'
+                  } w-full min-w-0 flex gap-3 overflow-x-hidden justify-center`}
+                >
+                  {(() => {
+                    const availStageW = Math.max(200, stageAvailWidth - 4);
+                    const totalGapW = 12 * Math.max(0, visibleSheets.length - 1);
+                    const availCardsW = Math.max(120, availStageW - totalGapW);
+                    const fallbackPref = Math.min(
+                      lyricsPreviewFullscreen ? 680 : 420,
+                      Math.floor(availCardsW / Math.max(1, visibleSheets.length))
+                    );
+                    const getEffectiveWidth = (s: PreviewLyricSheet) =>
+                      lyricsPreviewFullscreen ? fullscreenSheetWidths[s.id] : s.width;
+                    const prefWidths = visibleSheets.map((s) => {
+                      const w = getEffectiveWidth(s);
+                      return typeof w === 'number' && w > 0 ? w : fallbackPref;
+                    });
+                    const sumPrefW = prefWidths.reduce((a, b) => a + b, 0);
+                    const fitScale = visibleSheets.length >= 2 && sumPrefW > availCardsW ? availCardsW / sumPrefW : 1;
+
+                    return visibleSheets.map((sheet, visIdx) => {
+                    const isActive = sheet.id === activeSheetId;
+                    const showTopWindowControls = visibleSheets.length >= 2;
+                    const effectiveW = getEffectiveWidth(sheet);
+                    const isExplicitW = typeof effectiveW === 'number' && effectiveW > 0;
+                    const heightProps: React.CSSProperties =
+                      activeSharedH !== null
+                        ? { height: `${activeSharedH}px` }
+                        : {};
+                    const cardStyle: React.CSSProperties =
+                      visibleSheets.length === 1
+                        ? isExplicitW
+                          ? {
+                              width: `${Math.min(effectiveW as number, availStageW)}px`,
+                              maxWidth: '100%',
+                              minWidth: 0,
+                              flex: '0 1 auto',
+                              ...heightProps,
+                            }
+                          : {
+                              maxWidth: `${Math.min(lyricsPreviewFullscreen ? 960 : 760, availStageW)}px`,
+                              width: '100%',
+                              minWidth: 0,
+                              ...heightProps,
+                            }
+                        : {
+                            width: `${Math.max(80, Math.floor(prefWidths[visIdx] * fitScale))}px`,
+                            flexGrow: 0,
+                            flexShrink: 1,
+                            flexBasis: `${Math.max(80, Math.floor(prefWidths[visIdx] * fitScale))}px`,
+                            minWidth: 0,
+                            maxWidth: '100%',
+                            ...heightProps,
+                          };
+
+                    return (
+                      <div
+                        key={sheet.id}
+                        ref={(node) => {
+                          sheetCardRefs.current[sheet.id] = node;
+                        }}
+                        style={cardStyle}
+                        onMouseDown={(e) => {
+                          setActiveSheetId(sheet.id);
+                          const target = e.target as HTMLElement | null;
+                          if (
+                            visibleSheets.length >= 2 &&
+                            target &&
+                            !target.closest('textarea, button, input, select')
+                          ) {
+                            sheetSwapDragRef.current = {
+                              dragging: true,
+                              sheetId: sheet.id,
+                              startX: e.clientX,
+                            };
+                            setDraggingSwapSheetId(sheet.id);
+                          }
+                        }}
+                        className={`relative flex flex-col min-h-0 rounded-xl transition-colors ${
+                          showTopWindowControls
+                            ? `bg-[#111114] border ${
+                                isActive ? 'border-zinc-600' : 'border-zinc-800'
+                              }`
+                            : 'bg-transparent border border-transparent'
+                        } ${draggingSwapSheetId === sheet.id ? 'opacity-85 ring-1 ring-zinc-500' : ''}`}
+                      >
+                        {showTopWindowControls && (
+                          <div
+                            onMouseDown={(e) => {
+                              const target = e.target as HTMLElement | null;
+                              if (target && target.closest('button')) return;
+                              e.preventDefault();
+                              setActiveSheetId(sheet.id);
+                              sheetSwapDragRef.current = {
+                                dragging: true,
+                                sheetId: sheet.id,
+                                startX: e.clientX,
+                              };
+                              setDraggingSwapSheetId(sheet.id);
+                            }}
+                            title="Drag left or right to swap sheet position"
+                            className="h-7 px-2.5 border-b border-zinc-800/80 flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing select-none"
+                          >
+                            <span className="text-[11px] font-semibold text-zinc-400">
+                              Sheet {sheet.sheetNumber}
+                              {visIdx === 0 && visibleSheets.length > 1 ? '' : ''}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                aria-label={`Minimize Sheet ${sheet.sheetNumber}`}
+                                title="Minimize lyrics sheet"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleMinimizeSheet(sheet.id);
+                                }}
+                                className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete Sheet ${sheet.sheetNumber}`}
+                                title="Delete lyrics sheet"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteSheet(sheet.id);
+                                }}
+                                className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="relative flex-1 min-h-0 flex">
+                          <textarea
+                            ref={(node) => {
+                              sheetTextareaRefs.current[sheet.id] = node;
+                              if (sheet.id === 'sheet-1') {
+                                lyricsRef.current = node;
+                              }
+                            }}
+                            value={sheet.lyricsText}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              pushSheetsHistory();
+                              setSheets((prev) =>
+                                prev.map((s) => (s.id === sheet.id ? { ...s, lyricsText: nextVal } : s))
+                              );
+                              trackSheetSelection(sheet.id);
+                            }}
+                            onSelect={() => trackSheetSelection(sheet.id)}
+                            onKeyUp={() => trackSheetSelection(sheet.id)}
+                            onMouseUp={() => trackSheetSelection(sheet.id)}
+                            onClick={() => {
+                              setActiveSheetId(sheet.id);
+                              trackSheetSelection(sheet.id);
+                            }}
+                            onFocus={() => {
+                              setActiveSheetId(sheet.id);
+                              trackSheetSelection(sheet.id);
+                            }}
+                            onBlur={() => trackSheetSelection(sheet.id)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setActiveSheetId(sheet.id);
+                              const ta = sheetTextareaRefs.current[sheet.id];
+                              const clientX = e.clientX;
+                              const clientY = e.clientY;
+                              const currText = sheet.lyricsText || '';
+                              setTimeout(() => {
+                                const selStart = ta?.selectionStart ?? currText.length;
+                                const selEnd = ta?.selectionEnd ?? selStart;
+                                const nextNl = currText.indexOf('\n', selEnd);
+                                const insertPos = nextNl === -1 ? currText.length : nextNl;
+                                const hasSelection = selEnd > selStart;
+                                setContextMenu({
+                                  x: Math.max(8, Math.min(clientX, window.innerWidth - 225)),
+                                  y: Math.max(8, Math.min(clientY, window.innerHeight - 405)),
+                                  sheetId: sheet.id,
+                                  hasSelection,
+                                  selStart,
+                                  selEnd,
+                                  insertPos,
+                                });
+                              }, 0);
+                            }}
+                            placeholder={
+                              '[Verse]\nWrite your text here one line at a time\nEvery word that you add, AI will rhyme\nTag each part in brackets like you see\nA verse and a bridge, a chorus to repeat\n\n[Chorus]\nRules and moods influence style\nLyricist, guide the AI with a text file\nAdd personality to each, make it rhyme\nUpload or write lyrics it will use all the time\n\n[Outro]\nPaste your own words or start from scratch\nWork with AI and go from where you\'re at'
+                            }
+                            className={`w-full flex-1 ${
+                              isPreviewViewportLocked || lyricsPreviewFullscreen ? 'min-h-0' : 'min-h-[300px]'
+                            } resize-none overflow-y-auto bg-transparent border border-transparent focus:border-zinc-800 focus:bg-[#111114] rounded-lg pl-2.5 pr-6 pt-2.5 pb-6 text-[15px] leading-[1.75] text-zinc-200 placeholder-zinc-500 focus:outline-none`}
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Resize Sheet ${sheet.sheetNumber} width`}
+                            title={`Drag left/right to resize Sheet ${sheet.sheetNumber} width, or up/down to resize all sheets' height`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const rect = sheetCardRefs.current[sheet.id]?.getBoundingClientRect();
+                              const fallbackStartW = lyricsPreviewFullscreen
+                                ? fullscreenSheetWidths[sheet.id] || 520
+                                : sheet.width || 360;
+                              const fallbackStartH = lyricsPreviewFullscreen
+                                ? fullscreenSheetHeight || 520
+                                : sharedSheetHeight || 420;
+                              sheetResizeRef.current = {
+                                resizing: true,
+                                sheetId: sheet.id,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                startWidth: rect && rect.width > 0 ? rect.width : fallbackStartW,
+                                startHeight: rect && rect.height > 0 ? rect.height : fallbackStartH,
+                              };
+                              setResizingSheetId(sheet.id);
+                            }}
+                            onTouchStart={(e) => {
+                              if (!e.touches.length) return;
+                              e.stopPropagation();
+                              const rect = sheetCardRefs.current[sheet.id]?.getBoundingClientRect();
+                              const fallbackStartW = lyricsPreviewFullscreen
+                                ? fullscreenSheetWidths[sheet.id] || 520
+                                : sheet.width || 360;
+                              const fallbackStartH = lyricsPreviewFullscreen
+                                ? fullscreenSheetHeight || 520
+                                : sharedSheetHeight || 420;
+                              sheetResizeRef.current = {
+                                resizing: true,
+                                sheetId: sheet.id,
+                                startX: e.touches[0].clientX,
+                                startY: e.touches[0].clientY,
+                                startWidth: rect && rect.width > 0 ? rect.width : fallbackStartW,
+                                startHeight: rect && rect.height > 0 ? rect.height : fallbackStartH,
+                              };
+                              setResizingSheetId(sheet.id);
+                            }}
+                            className="absolute right-1 bottom-1 w-4 h-4 flex items-center justify-center cursor-nwse-resize opacity-80 hover:opacity-100 select-none touch-none z-10"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                              <line x1="12" y1="4" x2="4" y2="12" stroke="#f4f4f5" strokeWidth="1.35" strokeLinecap="round" />
+                              <line x1="12" y1="8.5" x2="8.5" y2="12" stroke="#f4f4f5" strokeWidth="1.35" strokeLinecap="round" />
+                            </svg>
+                          </button>
+                        </div>
+
+                        {sheet.lockedLines.length > 0 && (
+                          <div className="px-2 py-1.5 border-t border-zinc-800 flex flex-wrap items-center gap-1.5 shrink-0">
+                            <span className="text-[11px] text-zinc-500 mr-1">Locked:</span>
+                            {sheet.lockedLines.map((line, i) => (
+                              <span
+                                key={`${line}-${i}`}
+                                className="inline-flex items-center gap-1.5 bg-[#141417] border border-zinc-800 rounded px-2 py-0.5 text-xs text-zinc-300 max-w-xs"
+                              >
+                                <span className="truncate">{line}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    pushSheetsHistory();
+                                    setSheets((prev) =>
+                                      prev.map((s) =>
+                                        s.id === sheet.id
+                                          ? {
+                                              ...s,
+                                              lockedLines: s.lockedLines.filter((_, idx) => idx !== i),
+                                            }
+                                          : s
+                                      )
+                                    );
+                                  }}
+                                  className="text-zinc-500 hover:text-zinc-100 cursor-pointer"
+                                  title="Unlock"
+                                >
+                                  <Unlock className="w-3 h-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  });
+                  })()}
+                </div>
+              </div>
+                );
+              })()}
+
+              {/* BOTTOM FLOATING CO-WRITER DROPDOWN DOCK (independent resize width, hidden during fullscreen Preview) */}
+              {!lyricsPreviewFullscreen && (
+              <div
+                style={{ maxWidth: dockWidth ? `${dockWidth}px` : '760px' }}
+                className="w-full mx-auto space-y-2 shrink-0"
+              >
+                {cowriterDropdownOpen && !dockMinimized && (
+                  <div className="relative bg-[#19191d] border border-zinc-700 rounded-2xl p-3.5 space-y-3 max-h-[min(58vh,520px)] overflow-y-auto">
+                    <button
+                      type="button"
+                      aria-label="Close"
+                      title="Close"
+                      onClick={closePreviewCowriterPopup}
+                      className="absolute top-2.5 right-2.5 w-[18px] h-[18px] rounded-full border border-zinc-700 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 flex items-center justify-center cursor-pointer z-10"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+
+                    <details open className="text-xs">
+                      <summary className="cursor-pointer font-semibold text-zinc-200 hover:text-white pr-6">
+                        Make your own button
+                      </summary>
+                      <div className="pt-2.5 space-y-2">
+                        <input
+                          type="text"
+                          maxLength={64}
+                          value={customBtnLabelDraft ?? ''}
+                          onChange={(e) => setCustomBtnLabelDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddPreviewCustomButton();
+                            }
+                          }}
+                          placeholder="Title"
+                          className="w-full bg-[#0e0e10] border border-zinc-800 rounded px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                        />
+                        <textarea
+                          ref={customBtnInstrRef}
+                          rows={2}
+                          value={customBtnInstrDraft ?? ''}
+                          onChange={(e) => {
+                            setCustomBtnInstrDraft(e.target.value);
+                            resizeCustomBtnInstrTextarea(e.currentTarget);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              handleAddPreviewCustomButton();
+                            }
+                          }}
+                          placeholder="AI directions for the button"
+                          className="w-full min-h-[54px] resize-none overflow-hidden bg-[#0e0e10] border border-zinc-800 rounded px-2.5 py-1.5 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                        />
+                        {customBtnError && (
+                          <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
+                            {customBtnError}
+                          </div>
+                        )}
+                        {!editingCustomButtonId && customButtons.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {customButtons.map((cb) => (
+                              <span
+                                key={cb.id}
+                                className="inline-flex items-center gap-1.5 bg-[#0e0e10] border border-zinc-800 rounded-full pl-2.5 pr-1.5 py-0.5 text-[11px] text-zinc-200"
+                              >
+                                <span>{cb.label}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`Remove ${cb.label}`}
+                                  title="Remove custom button"
+                                  onClick={() =>
+                                    setCustomButtons((prev) => prev.filter((item) => item.id !== cb.id))
+                                  }
+                                  className="w-4 h-4 rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 flex items-center justify-center text-xs leading-none cursor-pointer"
+                                >
+                                  &times;
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="flex justify-center pt-1">
+                          <button
+                            type="button"
+                            onClick={handleAddPreviewCustomButton}
+                            className="px-4 py-1.5 text-xs font-semibold rounded bg-zinc-100 text-zinc-950 hover:bg-zinc-200 cursor-pointer whitespace-nowrap"
+                          >
+                            {editingCustomButtonId ? 'OK' : '+ Add Button'}
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                )}
+
+                {previewAiError && !dockMinimized && (
+                  <div className="p-2.5 rounded-xl border border-red-900/70 bg-red-950/35 text-xs text-red-300 leading-relaxed flex items-center justify-between gap-2">
+                    <span>{previewAiError}</span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss error"
+                      onClick={() => setPreviewAiError(null)}
+                      className="text-red-300 hover:text-white cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {!dockMinimized && (
+                  <div
+                    ref={dockCardRef}
+                    onMouseDown={(e) => {
+                      const target = e.target as HTMLElement | null;
+                      if (target && target.closest('button, input, textarea, [role="scrollbar"], details, summary')) {
+                        return;
+                      }
+                      const rect = dockCardRef.current?.getBoundingClientRect();
+                      if (!rect || rect.width <= 0) return;
+                      e.preventDefault();
+                      const dir: 1 | -1 = e.clientX < rect.left + rect.width / 2 ? -1 : 1;
+                      dockWidthResizeRef.current = {
+                        resizing: true,
+                        startX: e.clientX,
+                        startWidth: rect.width,
+                        dir,
+                      };
+                      setIsResizingDockWidth(true);
+                    }}
+                    title="Click and drag left or right along the AI bar to resize its width independently"
+                    className="relative bg-[#19191d] border border-zinc-800 rounded-2xl px-3.5 pt-4 pb-2.5 space-y-2 cursor-ew-resize"
+                  >
+                    <button
+                      type="button"
+                      aria-label="Minimize AI bar"
+                      title="Minimize AI bar to floating magic circle"
+                      onClick={() => {
+                        setMagicCirclePos((prev) => {
+                          const vw = Number(window.innerWidth) || 1280;
+                          const vh = Number(window.innerHeight) || 720;
+                          if (prev) {
+                            return {
+                              left: Math.round(Math.max(8, Math.min(vw - 52, prev.left))),
+                              top: Math.round(Math.max(8, Math.min(vh - 52, prev.top))),
+                            };
+                          }
+                          const rect = dockCardRef.current?.getBoundingClientRect();
+                          const initLeft =
+                            rect && rect.width > 0
+                              ? Math.round(rect.left + rect.width / 2 - 22)
+                              : Math.round(vw / 2 - 22);
+                          const initTop =
+                            rect && rect.height > 0
+                              ? Math.round(rect.bottom - 52)
+                              : Math.round(vh - 106);
+                          return {
+                            left: Math.max(8, Math.min(vw - 52, initLeft)),
+                            top: Math.max(8, Math.min(vh - 52, initTop)),
+                          };
+                        });
+                        setCowriterDropdownOpen(false);
+                        setDockMinimized(true);
+                      }}
+                      className="absolute top-1.5 right-2 w-[18px] h-[18px] rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 flex items-center justify-center cursor-pointer z-10"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                    <div className="flex items-center gap-2 pb-1.5 pr-4">
+                    <div
+                      ref={dockChipsRowRef}
+                      onScroll={syncDockScroll}
+                      onWheel={(e) => {
+                        const row = dockChipsRowRef.current;
+                        if (row && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                          row.scrollLeft = Math.max(0, (row.scrollLeft || 0) + e.deltaY);
+                          syncDockScroll();
+                        }
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openPreviewLyricistModal('list')}
+                        title={
+                          activeLyricists.length > 0
+                            ? `Active Lyricist${activeLyricists.length > 1 ? 's' : ''}: ${activeLyricists
+                                .map((l) => l.name)
+                                .join(', ')}`
+                            : 'Save or apply a Lyricist persona'
+                        }
+                        className={`px-3 py-1 text-xs font-semibold rounded-full whitespace-nowrap cursor-pointer ${
+                          activeLyricists.length > 0
+                            ? 'bg-zinc-100 text-zinc-950 border border-zinc-100'
+                            : 'text-zinc-100 border border-dashed border-zinc-600 hover:border-zinc-400'
+                        }`}
+                      >
+                        {activeLyricists.length === 1
+                          ? `+ Lyricist · ${activeLyricists[0].name}`
+                          : activeLyricists.length > 1
+                          ? `+ Lyricist · ${activeLyricists[0].name} (+${activeLyricists.length - 1})`
+                          : '+ Lyricist'}
+                      </button>
+                      {(
+                        [
+                          ['continue', 'Continue'],
+                          ['rewrite', 'Rewrite Selection'],
+                          ['rhymes', 'Suggest Rhymes'],
+                          ['hook', 'Write Hook'],
+                          ['shorten', 'Shorten'],
+                          ['emotion', 'Adjust Emotion'],
+                        ] as [CoWriterMode, string][]
+                      ).map(([m, label]) => (
+                        <button
+                          key={m}
+                          type="button"
+                          disabled={previewAiLoading}
+                          onClick={() => {
+                            setActiveMode(m);
+                            runPreviewAiGeneration(m, { label });
+                          }}
+                          className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      {customButtons.map((cb) => (
+                        <button
+                          key={cb.id}
+                          type="button"
+                          disabled={previewAiLoading}
+                          title={
+                            cb.instruction
+                              ? `${cb.label}: ${cb.instruction} (Right-click to edit)`
+                              : `${cb.label} (Right-click to edit)`
+                          }
+                          onClick={() => {
+                            setActiveMode('custom');
+                            runPreviewAiGeneration('custom', { customButton: cb, label: cb.label });
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openPreviewCustomButtonEditor(cb);
+                          }}
+                          className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer"
+                        >
+                          {cb.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={togglePreviewCowriterCreatePopup}
+                      title="Create a custom AI button"
+                      aria-label="Create a custom AI button"
+                      aria-expanded={cowriterDropdownOpen}
+                      className="w-[26px] h-[26px] shrink-0 rounded-full border border-zinc-700 bg-[#202024] text-zinc-400 hover:text-zinc-100 hover:border-zinc-500 flex items-center justify-center text-base leading-none cursor-pointer"
+                    >
+                      &rsaquo;
+                    </button>
+                  </div>
+
+                  {/* Interactive Horizontal Draggable Gray Line Above Prompt Input */}
+                  <div
+                    ref={dockScrollTrackRef}
+                    role="scrollbar"
+                    aria-orientation="horizontal"
+                    aria-label="Drag left or right to browse all AI buttons"
+                    onMouseDown={(ev) => {
+                      const row = dockChipsRowRef.current;
+                      const track = dockScrollTrackRef.current;
+                      if (!row || !track) return;
+                      const sw = row.scrollWidth || 0;
+                      const cw = row.clientWidth || 0;
+                      if (sw <= cw) return;
+                      ev.preventDefault();
+                      const rect = track.getBoundingClientRect();
+                      const trackW = Math.max(1, rect.width || cw || 320);
+                      if (ev.target === track) {
+                        const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / trackW));
+                        row.scrollLeft = ratio * Math.max(0, sw - cw);
+                        syncDockScroll();
+                      }
+                      dockDragRef.current = {
+                        dragging: true,
+                        startX: ev.clientX,
+                        startScrollLeft: row.scrollLeft || 0,
+                      };
+                      setDockTrackDragging(true);
+                    }}
+                    onTouchStart={(ev) => {
+                      const row = dockChipsRowRef.current;
+                      const track = dockScrollTrackRef.current;
+                      if (!row || !track || !ev.touches.length) return;
+                      const sw = row.scrollWidth || 0;
+                      const cw = row.clientWidth || 0;
+                      if (sw <= cw) return;
+                      const clientX = ev.touches[0].clientX;
+                      const rect = track.getBoundingClientRect();
+                      const trackW = Math.max(1, rect.width || cw || 320);
+                      if (ev.target === track) {
+                        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / trackW));
+                        row.scrollLeft = ratio * Math.max(0, sw - cw);
+                        syncDockScroll();
+                      }
+                      dockDragRef.current = {
+                        dragging: true,
+                        startX: clientX,
+                        startScrollLeft: row.scrollLeft || 0,
+                      };
+                      setDockTrackDragging(true);
+                    }}
+                    className={`relative w-full h-3 flex items-center select-none touch-none ${
+                      dockTrackDragging ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                  >
+                    <div className="w-full h-[3px] rounded-full bg-[#2b2b33]" />
+                    <div
+                      style={{
+                        width: `${dockScrollMetrics.widthPct.toFixed(2)}%`,
+                        left: `${dockScrollMetrics.leftPct.toFixed(2)}%`,
+                      }}
+                      className={`absolute top-1/2 -translate-y-1/2 h-1 rounded-full transition-colors ${
+                        dockTrackDragging ? 'bg-zinc-500' : 'bg-zinc-600 hover:bg-zinc-500'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={aiRequest}
+                      onChange={(e) => setAiRequest(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          const trimmedPrompt = aiRequest.trim();
+                          if (trimmedPrompt) {
+                            runPreviewAiGeneration(trimmedPrompt ? 'prompt' : activeMode, { label: trimmedPrompt });
+                            setAiRequest('');
+                          } else {
+                            runPreviewAiGeneration(activeMode);
+                          }
+                        }
+                      }}
+                      placeholder="Ask AI to write or change lyrics..."
+                      className="flex-1 bg-transparent border-none text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none px-1 py-1"
+                    />
+                      <button
+                        type="button"
+                        disabled={previewAiLoading}
+                        onClick={() => {
+                          const trimmedPrompt = aiRequest.trim();
+                          if (trimmedPrompt) {
+                            runPreviewAiGeneration(trimmedPrompt ? 'prompt' : activeMode, { label: trimmedPrompt });
+                            setAiRequest('');
+                          } else {
+                            runPreviewAiGeneration(activeMode);
+                          }
+                        }}
+                        title="Generate"
+                        className={`w-7 h-7 rounded-full border border-zinc-700 bg-[#202024] hover:bg-zinc-100 hover:text-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer disabled:opacity-60 ${
+                          previewAiLoading ? 'animate-pulse' : ''
+                        }`}
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {dockMinimized && (
+                  <button
+                    type="button"
+                    aria-label="Open AI Lyrics bar"
+                    title="Click to open AI Lyrics bar (or drag to move)"
+                    onMouseDown={(ev) => {
+                      ev.preventDefault();
+                      const rect = ev.currentTarget.getBoundingClientRect();
+                      const fallbackLeft = magicCirclePos?.left ?? Math.round((window.innerWidth || 1280) / 2 - 22);
+                      const fallbackTop = magicCirclePos?.top ?? Math.round((window.innerHeight || 720) - 106);
+                      const origLeft = rect && rect.width > 0 ? rect.left : fallbackLeft;
+                      const origTop = rect && rect.height > 0 ? rect.top : fallbackTop;
+                      magicDragRef.current = {
+                        dragging: true,
+                        moved: false,
+                        startX: ev.clientX,
+                        startY: ev.clientY,
+                        origLeft,
+                        origTop,
+                        suppressClick: false,
+                      };
+                      setIsDraggingMagic(true);
+                    }}
+                    onTouchStart={(ev) => {
+                      if (!ev.touches.length) return;
+                      const rect = ev.currentTarget.getBoundingClientRect();
+                      const fallbackLeft = magicCirclePos?.left ?? Math.round((window.innerWidth || 1280) / 2 - 22);
+                      const fallbackTop = magicCirclePos?.top ?? Math.round((window.innerHeight || 720) - 106);
+                      const origLeft = rect && rect.width > 0 ? rect.left : fallbackLeft;
+                      const origTop = rect && rect.height > 0 ? rect.top : fallbackTop;
+                      magicDragRef.current = {
+                        dragging: true,
+                        moved: false,
+                        startX: ev.touches[0].clientX,
+                        startY: ev.touches[0].clientY,
+                        origLeft,
+                        origTop,
+                        suppressClick: false,
+                      };
+                      setIsDraggingMagic(true);
+                    }}
+                    onClick={() => {
+                      if (magicDragRef.current.suppressClick) {
+                        magicDragRef.current.suppressClick = false;
+                        return;
+                      }
+                      setDockMinimized(false);
+                    }}
+                    style={{
+                      left: `${magicCirclePos?.left ?? 618}px`,
+                      top: `${magicCirclePos?.top ?? 560}px`,
+                    }}
+                    className={`fixed z-[65] w-11 h-11 rounded-full bg-[#242429] border border-[#383842] shadow-[0_8px_22px_rgba(0,0,0,0.65)] hover:border-zinc-400 flex items-center justify-center select-none touch-none transition-transform duration-150 ${
+                      isDraggingMagic ? 'cursor-grabbing scale-105' : 'cursor-grab hover:scale-105'
+                    }`}
+                  >
+                    <svg width="24" height="24" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                      <rect x="13" y="21.5" width="21" height="5" rx="2.2" transform="rotate(-45 24 24)" fill="#ffffff" />
+                      <rect x="27.8" y="22.35" width="4.2" height="3.3" rx="0.9" transform="rotate(-45 24 24)" fill="#242429" />
+                      <path d="M16.5 11.5 Q17.2 15.8 21.5 16.5 Q17.2 17.2 16.5 21.5 Q15.8 17.2 11.5 16.5 Q15.8 15.8 16.5 11.5 Z" fill="#ffffff" />
+                      <path d="M33.5 9.5 Q34.2 13.8 38.5 14.5 Q34.2 15.2 33.5 19.5 Q32.8 15.2 28.5 14.5 Q32.8 13.8 33.5 9.5 Z" fill="#ffffff" />
+                      <path d="M33 25.5 Q33.7 29.8 38 30.5 Q33.7 31.2 33 35.5 Q32.3 31.2 28 30.5 Q32.3 29.8 33 25.5 Z" fill="#ffffff" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+              )}
+            </section>
+          </div>
+
+          {/* RIGHT-CLICK CONTEXT MENU */}
+          {contextMenu && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: contextMenu.x, top: contextMenu.y }}
+              className="fixed z-[70] min-w-[210px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
+            >
+              <button
+                type="button"
+                disabled={!contextMenu.hasSelection}
+                onClick={async () => {
+                  const { selStart, selEnd, hasSelection, sheetId } = contextMenu;
+                  setContextMenu(null);
+                  if (!hasSelection) return;
+                  const targetSheet = sheetsRef.current.find((s) => s.id === sheetId);
+                  if (!targetSheet) return;
+                  const currText = targetSheet.lyricsText || '';
+                  const selected = currText.slice(selStart, selEnd);
+                  pushSheetsHistory();
+                  await writePreviewClipboard(selected);
+                  const updated = currText.slice(0, selStart) + currText.slice(selEnd);
+                  setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, lyricsText: updated } : s)));
+                  requestAnimationFrame(() => {
+                    const node = sheetTextareaRefs.current[sheetId];
+                    if (node) {
+                      node.focus();
+                      node.setSelectionRange(selStart, selStart);
+                    }
+                  });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                Cut
+              </button>
+              <button
+                type="button"
+                disabled={!contextMenu.hasSelection}
+                onClick={async () => {
+                  const { selStart, selEnd, hasSelection, sheetId } = contextMenu;
+                  setContextMenu(null);
+                  if (!hasSelection) return;
+                  const targetSheet = sheetsRef.current.find((s) => s.id === sheetId);
+                  if (!targetSheet) return;
+                  const selected = (targetSheet.lyricsText || '').slice(selStart, selEnd);
+                  const node = sheetTextareaRefs.current[sheetId];
+                  if (node) {
+                    node.focus();
+                    node.setSelectionRange(selStart, selEnd);
+                  }
+                  await writePreviewClipboard(selected);
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const { selStart, selEnd, sheetId } = contextMenu;
+                  setContextMenu(null);
+                  const targetSheet = sheetsRef.current.find((s) => s.id === sheetId);
+                  if (!targetSheet) return;
+                  const currText = targetSheet.lyricsText || '';
+                  let pasteText = '';
+                  let readOk = false;
+                  try {
+                    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+                      pasteText = await navigator.clipboard.readText();
+                      readOk = true;
+                    }
+                  } catch {
+                    readOk = false;
+                  }
+                  if ((!readOk || !pasteText) && internalClipboard) {
+                    pasteText = internalClipboard;
+                  }
+                  if (!pasteText) {
+                    const node = sheetTextareaRefs.current[sheetId];
+                    if (node) {
+                      node.focus();
+                      node.setSelectionRange(selStart, selEnd);
+                    }
+                    return;
+                  }
+                  setInternalClipboard(pasteText);
+                  pushSheetsHistory();
+                  const updated = currText.slice(0, selStart) + pasteText + currText.slice(selEnd);
+                  const nextCaret = selStart + pasteText.length;
+                  setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, lyricsText: updated } : s)));
+                  requestAnimationFrame(() => {
+                    const node = sheetTextareaRefs.current[sheetId];
+                    if (node) {
+                      node.focus();
+                      node.setSelectionRange(nextCaret, nextCaret);
+                    }
+                  });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                Paste
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { sheetId } = contextMenu;
+                  setContextMenu(null);
+                  requestAnimationFrame(() => {
+                    const node = sheetTextareaRefs.current[sheetId];
+                    if (node) {
+                      node.focus();
+                      node.setSelectionRange(0, node.value.length);
+                    }
+                  });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { sheetId } = contextMenu;
+                  setContextMenu(null);
+                  runPreviewAiGeneration('next_line', { label: 'Generate next line', sheetId });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs font-bold text-white hover:bg-zinc-800 cursor-pointer"
+              >
+                Generate next line
+              </button>
+              <div className="h-px bg-zinc-800 my-1" />
+              <button
+                type="button"
+                disabled={!contextMenu.hasSelection}
+                onClick={() => {
+                  const { sheetId } = contextMenu;
+                  setContextMenu(null);
+                  runPreviewAiGeneration('rewrite', { label: 'Rewrite selection', sheetId });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                Rewrite selection
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { sheetId } = contextMenu;
+                  setContextMenu(null);
+                  runPreviewAiGeneration('rhymes', { label: 'Suggest rhymes', sheetId });
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                Suggest rhymes
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { selStart, selEnd, sheetId } = contextMenu;
+                  setContextMenu(null);
+                  lockSelectedLines(selStart, selEnd, sheetId);
+                }}
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                Lock line
+              </button>
+              <div className="h-px bg-zinc-800 my-1" />
+              {['Verse', 'Bridge', 'Chorus'].map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => {
+                    const { insertPos, sheetId } = contextMenu;
+                    setContextMenu(null);
+                    insertSectionTag(tag, insertPos, sheetId);
+                  }}
+                  className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                >
+                  [{tag}] Insert
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* COMPACT BOTTOM INSTRUMENTAL PLAYER */}
+          <footer className="min-h-[46px] border-t border-zinc-800 bg-[#141417] px-3 sm:px-4 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden">
+            <audio
+              ref={audioRef}
+              src={audioUrl || undefined}
+              preload="auto"
+              loop={loopActive}
+              onLoadedMetadata={() => {
+                if (audioRef.current) {
+                  audioRef.current.volume = volume;
+                  audioRef.current.playbackRate = 1.0;
+                  audioRef.current.defaultPlaybackRate = 1.0;
+                  audioRef.current.loop = loopActive;
+                  setDuration(audioRef.current.duration || 0);
+                }
+              }}
+              onTimeUpdate={() => {
+                const a = audioRef.current;
+                if (!a) return;
+                setCurrentTime(a.currentTime);
+              }}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => {
+                const a = audioRef.current;
+                if (a && loopActive) {
+                  a.currentTime = 0;
+                  a.play().catch(() => {});
+                } else {
+                  setIsPlaying(false);
+                }
+              }}
+            />
+
+            <div className="flex items-center gap-2 min-w-0 max-w-[140px] sm:max-w-[215px] shrink">
+              <button
+                type="button"
+                disabled={!audioUrl}
+                onClick={() => {
+                  if (!audioRef.current) return;
+                  if (audioRef.current.paused) {
+                    pauseAllPreviewRefs();
+                    setPlayingRefId(null);
+                    setRefPaused(true);
+                    audioRef.current.play();
+                  } else {
+                    audioRef.current.pause();
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 text-xs font-semibold rounded bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer disabled:cursor-not-allowed shrink-0"
+              >
+                {isPlaying ? <Pause className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" /> : <Play className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" />}
+                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+              <span className="text-xs text-zinc-400 truncate min-w-0">{audioName}</span>
+            </div>
+
+            <div className="flex-1 flex items-center gap-1.5 sm:gap-2.5 min-w-[90px] max-w-xl">
+              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">{formatClock(currentTime)}</span>
+              <input
+                type="range"
+                min={0}
+                max={duration || 100}
+                step={0.1}
+                value={currentTime}
+                disabled={!audioUrl}
+                onChange={(e) => {
+                  const t = Number(e.target.value);
+                  if (audioRef.current) audioRef.current.currentTime = t;
+                  setCurrentTime(t);
+                }}
+                className="flex-1 min-w-0 accent-zinc-200"
+              />
+              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">{formatClock(duration)}</span>
+            </div>
+
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <span>Vol</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={volume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setVolume(v);
+                    if (audioRef.current) audioRef.current.volume = v;
+                    for (const node of Object.values(refAudioMapRef.current)) {
+                      if (node) node.volume = v;
+                    }
+                  }}
+                  className="w-12 sm:w-16 accent-zinc-200"
+                />
+              </label>
+
+              <button
+                type="button"
+                disabled={!audioUrl}
+                aria-pressed={loopActive}
+                onClick={() => {
+                  setLoopActive((prev) => {
+                    const next = !prev;
+                    if (audioRef.current) {
+                      audioRef.current.loop = next;
+                    }
+                    return next;
+                  });
+                }}
+                className={`px-2 sm:px-2.5 py-1 text-[11px] font-semibold rounded border disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                  loopActive
+                    ? 'bg-[#6e6e70] border-[#6e6e70] text-[#101012]'
+                    : 'bg-zinc-800 border-zinc-700 text-zinc-200'
+                }`}
+              >
+                {loopActive ? 'Loop On' : 'Loop Off'}
+              </button>
+            </div>
+          </footer>
+
+          {/* FULLSCREEN SPOTIFY-STYLE ALBUM ARTWORK MODAL (ONLY WHEN ARTWORK IS CLICKED) */}
+          {artworkModalOpen && imageRef && (
+            <div
+              onMouseDown={(e) => {
+                artworkBackdropDownRef.current = e.target;
+              }}
+              onClick={(e) => {
+                const sameBackdrop = e.target === e.currentTarget && artworkBackdropDownRef.current === e.currentTarget;
+                artworkBackdropDownRef.current = null;
+                if (sameBackdrop) {
+                  setArtworkModalEditingField(null);
+                  setArtworkModalOpen(false);
+                  if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
+                }
+              }}
+              className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-6"
+            >
+              <button
+                type="button"
+                aria-label="Close Full Screen"
+                onClick={() => {
+                  setArtworkModalEditingField(null);
+                  setArtworkModalOpen(false);
+                  if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
+                }}
+                className="fixed top-4 right-5 w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="flex flex-col items-center gap-3 max-w-[92vw] max-h-[92vh] overflow-y-auto py-2 px-1"
+              >
+                {(() => {
+                  const startDragMeta = (metaKey: ArtworkMetaKey, clientY: number) => {
+                    metaReorderRef.current = {
+                      dragging: true,
+                      moved: false,
+                      key: metaKey,
+                      startY: clientY,
+                      startAbove: [...artworkModalLayoutRef.current.above],
+                      startBelow: [...artworkModalLayoutRef.current.below],
+                    };
+                    setDraggingMetaKey(metaKey);
+                  };
+                  const renderModalMetaItem = (metaKey: ArtworkMetaKey) => {
+                    if (metaKey === 'title') {
+                      if (artworkModalEditingField !== 'title' && !preview.title.trim()) return null;
+                      return (
+                        <div
+                          key="title"
+                          ref={(el) => {
+                            metaRowRefs.current.title = el;
+                          }}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || artworkModalEditingField === 'title') return;
+                            startDragMeta('title', e.clientY);
+                          }}
+                          onTouchStart={(e) => {
+                            if (!e.touches.length || artworkModalEditingField === 'title') return;
+                            startDragMeta('title', e.touches[0].clientY);
+                          }}
+                          title="Click Song Title to edit (Enter to lock) — drag above or below image to reorder"
+                          className={`px-2 py-0.5 rounded-md cursor-ns-resize select-none touch-none hover:bg-white/5 ${
+                            draggingMetaKey === 'title' ? 'opacity-65 bg-white/10' : ''
+                          }`}
+                        >
+                          {artworkModalEditingField === 'title' ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              value={modalTitleDraft}
+                              onChange={(e) => setModalTitleDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const clean = modalTitleDraft.trim().slice(0, 120);
+                                  setTitleDraft(clean);
+                                  setPreview((prev) => ({ ...prev, title: clean }));
+                                  setArtworkModalEditingField(null);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setArtworkModalEditingField(null);
+                                }
+                              }}
+                              placeholder="Song title"
+                              aria-label="Edit Song Title"
+                              className="w-[min(440px,80vw)] bg-[#09090b] border border-zinc-500 rounded-md px-2.5 py-1 text-center text-sm font-bold text-zinc-100 focus:outline-none focus:border-[#f4f3ef]"
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (suppressModalMetaClickRef.current) {
+                                  suppressModalMetaClickRef.current = false;
+                                  return;
+                                }
+                                setModalTitleDraft(preview.title.trim());
+                                setArtworkModalEditingField('title');
+                              }}
+                              title="Click to edit Song Title (press Enter to lock) — drag to reorder"
+                              className="text-sm font-bold text-zinc-100 px-2 py-0.5 rounded-md border border-transparent hover:border-zinc-700 hover:bg-white/5 cursor-pointer"
+                            >
+                              {preview.title.trim()}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (metaKey === 'filename') {
+                      return (
+                        <div
+                          key="filename"
+                          ref={(el) => {
+                            metaRowRefs.current.filename = el;
+                          }}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            startDragMeta('filename', e.clientY);
+                          }}
+                          onTouchStart={(e) => {
+                            if (!e.touches.length) return;
+                            startDragMeta('filename', e.touches[0].clientY);
+                          }}
+                          title="Uploaded filename (read-only) — drag above or below image to reorder"
+                          className={`px-2 py-0.5 rounded-md cursor-ns-resize select-none touch-none hover:bg-white/5 ${
+                            draggingMetaKey === 'filename' ? 'opacity-65 bg-white/10' : ''
+                          }`}
+                        >
+                          <div className="text-xs font-medium text-zinc-300">{imageRef.name}</div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key="description"
+                        ref={(el) => {
+                          metaRowRefs.current.description = el;
+                        }}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0 || artworkModalEditingField === 'description') return;
+                          startDragMeta('description', e.clientY);
+                        }}
+                        onTouchStart={(e) => {
+                          if (!e.touches.length || artworkModalEditingField === 'description') return;
+                          startDragMeta('description', e.touches[0].clientY);
+                        }}
+                        title="Click description to edit (Enter to lock) — drag above or below image to reorder"
+                        className={`px-2 py-0.5 rounded-md cursor-ns-resize select-none touch-none hover:bg-white/5 ${
+                          draggingMetaKey === 'description' ? 'opacity-65 bg-white/10' : ''
+                        }`}
+                      >
+                        <div className="inline-flex flex-wrap items-center justify-center gap-1 text-xs text-zinc-400">
+                          {artworkModalEditingField === 'description' ? (
+                            <textarea
+                              rows={1}
+                              autoFocus
+                              ref={(el) => {
+                                if (el) {
+                                  el.style.height = 'auto';
+                                  el.style.height = `${Math.max(28, el.scrollHeight)}px`;
+                                }
+                              }}
+                              value={modalDescDraft}
+                              onChange={(e) => {
+                                setModalDescDraft(e.target.value);
+                                e.currentTarget.style.height = 'auto';
+                                e.currentTarget.style.height = `${Math.max(28, e.currentTarget.scrollHeight)}px`;
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const cleanDesc = modalDescDraft.trim().slice(0, 1500);
+                                  const locked = Boolean(cleanDesc);
+                                  setImageRef((curr) => {
+                                    if (!curr) return curr;
+                                    const dims = curr.dimensionsText;
+                                    return {
+                                      ...curr,
+                                      description: cleanDesc,
+                                      userLockedDescription: locked,
+                                      vibeSummary: `${cleanDesc}${dims ? ` ${dims}` : ''}`.trim(),
+                                    };
+                                  });
+                                  setArtworkModalEditingField(null);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setArtworkModalEditingField(null);
+                                }
+                              }}
+                              placeholder="Describe the artwork visuals..."
+                              aria-label="Edit artwork description"
+                              className="w-[min(560px,82vw)] bg-[#09090b] border border-zinc-500 rounded-md px-3 py-1.5 text-center text-xs leading-relaxed text-zinc-100 focus:outline-none focus:border-[#f4f3ef] resize-none overflow-hidden whitespace-pre-wrap break-words"
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (suppressModalMetaClickRef.current) {
+                                  suppressModalMetaClickRef.current = false;
+                                  return;
+                                }
+                                setModalDescDraft(imageRef.description || '');
+                                setArtworkModalEditingField('description');
+                              }}
+                              title="Click to edit visual description (press Enter to lock)"
+                              className="px-2 py-0.5 rounded border border-transparent hover:border-zinc-700 hover:text-zinc-100 hover:bg-white/5 cursor-text text-zinc-400 whitespace-pre-wrap break-words max-w-[min(560px,82vw)] text-center leading-relaxed"
+                            >
+                              {imageRef.aiAnalyzing && !imageRef.userLockedDescription
+                                ? `${imageRef.description || 'Analyzing visual details...'} (refining...)`
+                                : imageRef.description || 'Click to describe artwork'}
+                            </button>
+                          )}
+                          {imageRef.dimensionsText && (
+                            <span className="text-[11px] text-zinc-500 select-text cursor-default">
+                              {imageRef.dimensionsText}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  };
+
+                  const hasAboveVisible = artworkModalLayout.above.some(
+                    (k) => k !== 'title' || artworkModalEditingField === 'title' || Boolean(preview.title.trim())
+                  );
+                  const hasBelowVisible = artworkModalLayout.below.some(
+                    (k) => k !== 'title' || artworkModalEditingField === 'title' || Boolean(preview.title.trim())
+                  );
+
+                  return (
+                    <>
+                      {hasAboveVisible && (
+                        <div className="text-center w-[min(640px,86vw)] flex flex-col items-center gap-1 shrink-0">
+                          {artworkModalLayout.above.map((metaKey) => renderModalMetaItem(metaKey))}
+                        </div>
+                      )}
+                      <div
+                        ref={artworkFullStageRef}
+                        onMouseEnter={() => {
+                          artworkHoverTargetRef.current = 'full';
+                        }}
+                        onMouseLeave={() => {
+                          if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
+                        }}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          artworkHoverTargetRef.current = 'full';
+                          artworkBackdropDownRef.current = artworkFullStageRef.current;
+                          const rect = artworkFullStageRef.current?.getBoundingClientRect();
+                          const bw = rect && rect.width > 0 ? rect.width : 520;
+                          const bh = rect && rect.height > 0 ? rect.height : bw;
+                          artworkDragRef.current = {
+                            dragging: true,
+                            moved: false,
+                            suppressClick: false,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            startPanX: artworkCropRef.current.panX,
+                            startPanY: artworkCropRef.current.panY,
+                            boxWidth: bw,
+                            boxHeight: bh,
+                          };
+                          if (artworkCropRef.current.zoom > 1) {
+                            setIsDraggingArtwork(true);
+                          }
+                        }}
+                        onTouchStart={(e) => {
+                          if (!e.touches.length) return;
+                          e.stopPropagation();
+                          artworkHoverTargetRef.current = 'full';
+                          const rect = artworkFullStageRef.current?.getBoundingClientRect();
+                          const bw = rect && rect.width > 0 ? rect.width : 520;
+                          const bh = rect && rect.height > 0 ? rect.height : bw;
+                          artworkDragRef.current = {
+                            dragging: true,
+                            moved: false,
+                            suppressClick: false,
+                            startX: e.touches[0].clientX,
+                            startY: e.touches[0].clientY,
+                            startPanX: artworkCropRef.current.panX,
+                            startPanY: artworkCropRef.current.panY,
+                            boxWidth: bw,
+                            boxHeight: bh,
+                          };
+                          if (artworkCropRef.current.zoom > 1) {
+                            setIsDraggingArtwork(true);
+                          }
+                        }}
+                        title="Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering"
+                        className={`relative aspect-square w-[min(74vh,82vw)] h-[min(74vh,82vw)] shrink-0 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 select-none touch-none ${
+                          artworkCrop.zoom > 1
+                            ? isDraggingArtwork
+                              ? 'cursor-grabbing'
+                              : 'cursor-grab'
+                            : 'cursor-zoom-in'
+                        }`}
+                      >
+                        <img
+                          src={imageRef.url}
+                          alt="Full Screen Album Artwork"
+                          draggable={false}
+                          style={{
+                            transform:
+                              artworkCrop.zoom > 1
+                                ? `translate(${(artworkCrop.panX * 100).toFixed(4)}%, ${
+                                    Math.abs(artworkCrop.panY) < 0.00005
+                                      ? '0%'
+                                      : `${(artworkCrop.panY * 100).toFixed(4)}%`
+                                  }) scale(${artworkCrop.zoom})`
+                                : undefined,
+                            transformOrigin: 'center center',
+                          }}
+                          className="w-full h-full object-contain object-center block pointer-events-none select-none"
+                        />
+                      </div>
+                      {hasBelowVisible && (
+                        <div className="text-center w-[min(640px,86vw)] flex flex-col items-center gap-1 shrink-0">
+                          {artworkModalLayout.below.map((metaKey) => renderModalMetaItem(metaKey))}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+          {/* LYRICIST PERSONA MODAL (SUNO CREATE LYRICIST WORKFLOW WITHOUT PINK "NEW" BADGE) */}
+          {lyricistModalOpen && (
+            <div
+              onClick={closePreviewLyricistModal}
+              className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Lyricist"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`relative w-full ${
+                  lyricistModalView === 'browse' ? 'max-w-[560px]' : 'max-w-[460px]'
+                } max-h-[86vh] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl px-[22px] pt-6 pb-[26px] shadow-2xl`}
+              >
+                <button
+                  type="button"
+                  aria-label="Close Lyricist modal"
+                  onClick={closePreviewLyricistModal}
+                  className={
+                    lyricistModalView === 'list'
+                      ? 'absolute top-3.5 right-3.5 w-[34px] h-[34px] rounded-full border border-zinc-600 text-zinc-50 hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer'
+                      : 'absolute top-[22px] right-[18px] w-7 h-7 rounded-full text-zinc-100 hover:bg-zinc-800 flex items-center justify-center cursor-pointer'
+                  }
+                >
+                  <X className="w-4 h-4" />
+                </button>
+
+                {lyricistModalView === 'list' ? (
+                  <div key="lyricist-view-list" className="flex flex-col gap-4">
+                    <div className="text-center px-8">
+                      <h2 className="text-[17px] font-bold text-zinc-50">Lyricist</h2>
+                      <p className="text-xs text-zinc-400 mt-2">Save a lyrics persona to guide how AI writes.</p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openPreviewLyricistModal('form', null)}
+                      style={{
+                        background:
+                          'linear-gradient(135deg, rgba(145, 62, 42, 0.30) 0%, rgba(56, 30, 25, 0.34) 55%, rgba(150, 66, 42, 0.32) 100%)',
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-[13px] rounded-xl border border-[rgba(196,102,72,0.38)] hover:border-[rgba(220,125,92,0.65)] text-left cursor-pointer"
+                    >
+                      <span className="w-[38px] h-[38px] shrink-0 rounded-full border border-zinc-600 text-zinc-50 text-xl font-normal flex items-center justify-center">
+                        +
+                      </span>
+                      <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[13px] font-bold text-zinc-50">Create a Lyricist</span>
+                        <span className="text-xs text-[#b4b4bc]">
+                          Build a Lyricist from lyrics that capture a voice
+                        </span>
+                      </span>
+                      <span className="text-xl text-zinc-400 leading-none">&rsaquo;</span>
+                    </button>
+
+                    {lyricists.length === 0 ? (
+                      <div className="text-center py-7 text-[13px] text-zinc-400">No Lyricists yet</div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex flex-col gap-2 max-h-[290px] overflow-y-auto">
+                          {lyricists.map((lyr) => {
+                            const isApplied = activeLyricistIds.includes(lyr.id);
+                            return (
+                              <div
+                                key={lyr.id}
+                                className={`rounded-[10px] border p-3 flex flex-col gap-1.5 ${
+                                  isApplied
+                                    ? 'border-zinc-200 bg-[#1a1a1f]'
+                                    : 'border-zinc-800 bg-[#111114]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[13px] font-bold text-zinc-50 truncate">{lyr.name}</span>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setActiveLyricistIds((prev) =>
+                                          isApplied ? prev.filter((id) => id !== lyr.id) : [...prev, lyr.id]
+                                        )
+                                      }
+                                      className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer ${
+                                        isApplied
+                                          ? 'bg-zinc-100 text-zinc-950'
+                                          : 'bg-zinc-800 text-zinc-200 border border-zinc-700 hover:border-zinc-500'
+                                      }`}
+                                    >
+                                      {isApplied ? 'Applied ×' : 'Apply'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openPreviewLyricistModal('form', lyr)}
+                                      className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer"
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setLyricists((prev) => prev.filter((item) => item.id !== lyr.id));
+                                        setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
+                                      }}
+                                      className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="text-[11px] text-zinc-400 leading-snug">
+                                  {lyr.personality || lyr.voiceProfile}
+                                </div>
+                                <div className="text-[11px] text-zinc-500 line-clamp-2 whitespace-pre-line">
+                                  {lyr.referenceLyrics.length > 0
+                                    ? `${lyr.referenceLyrics.length} reference lyric(s): ${lyr.referenceLyrics
+                                        .map((r) => r.title)
+                                        .join(', ')}${lyr.sampleLyrics ? ` — ${lyr.sampleLyrics}` : ''}`
+                                    : lyr.sampleLyrics || lyr.voiceProfile}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="text-center text-[11px] text-zinc-500">
+                          Apply 1 or multiple Lyricist personas at once (unlimited saved in library).
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : lyricistModalView === 'form' ? (
+                  <div key="lyricist-view-form" className="flex flex-col gap-4">
+                    <div className="flex items-center justify-between pr-9">
+                      <button
+                        type="button"
+                        aria-label="Back"
+                        onClick={() => setLyricistModalView('list')}
+                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <h2 className="text-[16px] font-bold text-zinc-50">
+                        {editingLyricistId ? 'Edit Lyricist' : 'Create a Lyricist'}
+                      </h2>
+                      <span className="w-7" />
+                    </div>
+                    <p className="text-center text-xs text-zinc-400 -mt-2">
+                      Save a lyrics persona to guide how AI writes.
+                    </p>
+
+                    <div className="flex flex-col gap-2">
+                      <label htmlFor="previewLyricistName" className="text-xs font-semibold text-zinc-200">
+                        Name
+                      </label>
+                      <input
+                        id="previewLyricistName"
+                        key="preview-lyricist-name"
+                        type="text"
+                        maxLength={80}
+                        value={lyricistNameDraft ?? ''}
+                        onChange={(e) => setLyricistNameDraft(e.target.value)}
+                        placeholder="Name your Lyricist"
+                        className="w-full bg-[#27272c] border border-[#323238] focus:border-zinc-500 rounded-[10px] px-3.5 py-2.5 text-[13px] text-zinc-50 placeholder-zinc-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5">
+                          <label htmlFor="previewLyricistPersonality" className="text-xs font-semibold text-zinc-200">
+                            Personality
+                          </label>
+                          <button
+                            type="button"
+                            aria-label="Personality help"
+                            title="Personality tips"
+                            onClick={() => setPersonalityHelpOpen((v) => !v)}
+                            className="w-4 h-4 rounded-full bg-zinc-300 text-[#17171a] hover:bg-white text-[10px] font-extrabold flex items-center justify-center cursor-pointer"
+                          >
+                            ?
+                          </button>
+                        </div>
+                        <span className="text-[11px] text-zinc-400 tabular-nums">
+                          {lyricistPersonalityDraft.length}/240
+                        </span>
+                      </div>
+                      {personalityHelpOpen && (
+                        <div className="bg-[#111114] border border-zinc-800 rounded-lg px-2.5 py-2 text-[11px] text-zinc-400 leading-snug">
+                          Describe themes, tone, imagery rules, perspective, and stylistic references (up to 240 characters).
+                        </div>
+                      )}
+                      <textarea
+                        id="previewLyricistPersonality"
+                        key="preview-lyricist-personality"
+                        rows={4}
+                        maxLength={240}
+                        value={lyricistPersonalityDraft ?? ''}
+                        onChange={(e) => setLyricistPersonalityDraft(e.target.value.slice(0, 240))}
+                        placeholder="Describe how this Lyricist should write, including themes, tone, references and rules"
+                        className="w-full bg-[#27272c] border border-[#323238] focus:border-zinc-500 rounded-[10px] px-3.5 py-2.5 text-[13px] leading-relaxed text-zinc-50 placeholder-zinc-400 resize-y min-h-[104px] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-200">Add reference lyrics</span>
+                        {draftLyricistRefs.length > 0 && (
+                          <span className="text-[11px] text-zinc-400">{draftLyricistRefs.length} added</span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={openPreviewBrowseView}
+                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-600 hover:bg-[#202026] text-xs font-semibold text-zinc-50 cursor-pointer"
+                        >
+                          <Search className="w-3.5 h-3.5" />
+                          <span>Browse</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPreviewNewLyricsView(null)}
+                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-600 hover:bg-[#202026] text-xs font-semibold text-zinc-50 cursor-pointer"
+                        >
+                          <SquarePen className="w-3.5 h-3.5" />
+                          <span>New lyrics</span>
+                        </button>
+                      </div>
+
+                      {draftLyricistRefs.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[170px] overflow-y-auto pt-1">
+                          {draftLyricistRefs.map((ref, idx) => (
+                            <div
+                              key={ref.id}
+                              className="relative flex items-center justify-between gap-2 pl-2.5 pr-7 py-2 rounded-[10px] bg-[#111114] border border-zinc-800"
+                            >
+                              <button
+                                type="button"
+                                aria-label={`Delete ${ref.title}`}
+                                title="Delete file from Lyricist"
+                                onClick={() =>
+                                  setDraftLyricistRefs((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="absolute top-1 right-1 w-[18px] h-[18px] rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs leading-none flex items-center justify-center cursor-pointer"
+                              >
+                                &times;
+                              </button>
+                              {ref.source === 'image' && ref.imageUrl && (
+                                <img
+                                  src={ref.imageUrl}
+                                  alt={ref.title}
+                                  className="w-8 h-8 shrink-0 rounded object-cover border border-zinc-800"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-zinc-100 truncate">
+                                  {ref.source === 'image'
+                                    ? ref.title
+                                    : `${ref.title} (${ref.lineCount} line${ref.lineCount === 1 ? '' : 's'})`}
+                                </div>
+                                <div className="text-[11px] text-zinc-400 truncate">
+                                  {ref.source === 'image'
+                                    ? ref.ocrText || ref.vibeSummary || ref.text
+                                    : ref.text.split(/\r?\n/).find((s) => s.trim()) || ''}
+                                </div>
+                              </div>
+                              {ref.source !== 'image' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPreviewNewLyricsView(idx, 'form', null)}
+                                  className="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-zinc-700 bg-[#17171a] text-zinc-100 hover:bg-[#f4f3ef] hover:text-zinc-950 cursor-pointer shrink-0"
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {lyricistFormError && (
+                      <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
+                        {lyricistFormError}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const isFormReady = Boolean(
+                        lyricistNameDraft.trim() &&
+                          (lyricistPersonalityDraft.trim() || draftLyricistRefs.length > 0)
+                      );
+                      return (
+                        <button
+                          type="button"
+                          onClick={handleSavePreviewLyricist}
+                          style={
+                            isFormReady
+                              ? {
+                                  backgroundColor: '#f4f3ef',
+                                  color: '#09090b',
+                                  colorScheme: 'only light',
+                                  forcedColorAdjust: 'none',
+                                }
+                              : {
+                                  backgroundColor: '#27272c',
+                                  color: '#71717a',
+                                  colorScheme: 'dark',
+                                  forcedColorAdjust: 'none',
+                                }
+                          }
+                          className={`w-full h-11 mt-1 rounded-full text-[13px] font-bold ${
+                            isFormReady
+                              ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
+                              : 'bg-[#27272c] text-[#71717a] cursor-default'
+                          }`}
+                        >
+                          {editingLyricistId ? 'Save Lyricist' : 'Create Lyricist'}
+                        </button>
+                      );
+                    })()}
+                  </div>
+                ) : lyricistModalView === 'browse' ? (
+                  <div
+                    key="lyricist-view-browse"
+                    className="flex flex-col gap-4"
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      if (e.dataTransfer.files?.length) {
+                        await ingestPreviewLyricistFiles(e.dataTransfer.files);
+                      }
+                    }}
+                  >
+                    <div className="flex items-center justify-between pr-9">
+                      <button
+                        type="button"
+                        aria-label="Back to Create a Lyricist"
+                        onClick={() => setLyricistModalView('form')}
+                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Reference lyrics &amp; songs</h2>
+                      <span className="w-7" />
+                    </div>
+
+                    <div className="grid grid-cols-2 p-1 rounded-full bg-[#222227] gap-1" role="tablist">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={browseTab === 'lyrics'}
+                        onClick={() => setBrowseTab('lyrics')}
+                        className={`h-8 rounded-full text-[13px] font-semibold cursor-pointer ${
+                          browseTab === 'lyrics' ? 'bg-[#17171a] text-zinc-50' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Lyrics
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={browseTab === 'songs'}
+                        onClick={() => setBrowseTab('songs')}
+                        className={`h-8 rounded-full text-[13px] font-semibold cursor-pointer ${
+                          browseTab === 'songs' ? 'bg-[#17171a] text-zinc-50' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Songs
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        title="Upload lyric files (.txt, .md, .lrc, .srt, .rtf, any text) or images"
+                        aria-label="Upload lyric or image files from PC"
+                        onClick={() => browseFileInputRef.current?.click()}
+                        className="w-9 h-9 shrink-0 rounded-full bg-[#25252b] hover:bg-[#32323a] text-zinc-200 flex items-center justify-center cursor-pointer"
+                      >
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <rect x="4" y="6" width="16" height="5" rx="2" />
+                          <rect x="4" y="13" width="16" height="5" rx="2" />
+                        </svg>
+                      </button>
+                      <input
+                        key="browse-file-input"
+                        ref={browseFileInputRef}
+                        type="file"
+                        accept=".txt,.md,.lrc,.srt,.vtt,.rtf,.csv,.json,.log,.html,.xml,text/*,image/*"
+                        multiple
+                        onChange={handlePreviewTxtFiles}
+                        className="hidden"
+                      />
+                      <div className="flex-1 flex items-center gap-2 h-9 px-3.5 rounded-full bg-[#25252b]">
+                        <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        <input
+                          key="browse-search-input"
+                          type="text"
+                          value={browseSearch ?? ''}
+                          onChange={(e) => setBrowseSearch(e.target.value)}
+                          placeholder={browseTab === 'songs' ? 'Search songs' : 'Search lyrics'}
+                          aria-label="Search lyrics or songs"
+                          className="w-full bg-transparent text-[13px] text-zinc-50 placeholder-zinc-400 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {browseError && (
+                      <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
+                        {browseError}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const q = browseSearch.trim().toLowerCase();
+                      const matchQ = (c: PreviewBrowseCandidate) =>
+                        !q || `${c.title} ${c.text} ${c.vibeSummary || ''}`.toLowerCase().includes(q);
+                      const lyricItems = browseCandidates.filter((c) => c.source !== 'library' && matchQ(c));
+                      const songItems = browseCandidates.filter((c) => c.source === 'library' && matchQ(c));
+
+                      if (browseTab === 'songs') {
+                        return (
+                          <div className="min-h-[205px] max-h-[290px] overflow-y-auto">
+                            {songItems.length === 0 ? (
+                              <div className="text-center py-10 text-xs text-zinc-400">
+                                No saved song lyrics found yet.
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-3 gap-2.5">
+                                {songItems.map((cand) => (
+                                  <div
+                                    key={cand.id}
+                                    onClick={() =>
+                                      setBrowseCandidates((prev) =>
+                                        prev.map((c) => (c.id === cand.id ? { ...c, checked: !c.checked } : c))
+                                      )
+                                    }
+                                    className={`min-h-[140px] p-3 rounded-[14px] border flex flex-col justify-between gap-1.5 cursor-pointer ${
+                                      cand.checked
+                                        ? 'border-[#f4f3ef] bg-[#27272d]'
+                                        : 'border-[#2e2e36] bg-[#1f1f24] hover:border-zinc-600'
+                                    }`}
+                                  >
+                                    <div className="text-xs font-bold text-zinc-50 truncate">{cand.title}</div>
+                                    <div className="text-[11px] text-zinc-400 line-clamp-3">{cand.text}</div>
+                                    <div className="text-[10px] text-zinc-400 mt-auto">Song · {cand.lineCount}L</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="min-h-[205px] max-h-[290px] overflow-y-auto">
+                          <div
+                            className={
+                              lyricItems.length === 0
+                                ? 'flex justify-center py-1.5'
+                                : 'grid grid-cols-3 gap-2.5'
+                            }
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openPreviewNewLyricsView(null, 'browse', null)}
+                              className={`${
+                                lyricItems.length === 0 ? 'w-[160px] min-h-[175px]' : 'w-full min-h-[140px]'
+                              } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer`}
+                            >
+                              <span className="text-xl font-normal text-zinc-200 leading-none">+</span>
+                              <span className="text-xs font-medium text-zinc-200 leading-snug">
+                                Add or write new lyrics
+                              </span>
+                            </button>
+
+                            {lyricItems.map((cand) => (
+                              <div
+                                key={cand.id}
+                                onClick={() =>
+                                  setBrowseCandidates((prev) =>
+                                    prev.map((c) => (c.id === cand.id ? { ...c, checked: !c.checked } : c))
+                                  )
+                                }
+                                className={`relative min-h-[140px] pl-3 pr-6 py-2.5 rounded-[14px] border flex flex-col justify-between gap-1.5 cursor-pointer ${
+                                  cand.checked
+                                    ? 'border-[#f4f3ef] bg-[#27272d]'
+                                    : 'border-[#2e2e36] bg-[#1f1f24] hover:border-zinc-600'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${cand.title}`}
+                                  title="Delete file"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    handleDeletePreviewBrowseCandidate(cand.id);
+                                  }}
+                                  className="absolute top-1.5 right-1.5 w-[18px] h-[18px] rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs leading-none flex items-center justify-center cursor-pointer"
+                                >
+                                  &times;
+                                </button>
+                                {cand.source === 'image' && cand.imageUrl && (
+                                  <img
+                                    src={cand.imageUrl}
+                                    alt={cand.title}
+                                    className="w-full h-[54px] rounded-lg object-cover border border-zinc-800"
+                                  />
+                                )}
+                                <div className="text-xs font-bold text-zinc-50 truncate">{cand.title}</div>
+                                <div className="text-[11px] text-zinc-400 line-clamp-3">
+                                  {cand.source === 'image' ? cand.ocrText || cand.vibeSummary || cand.text : cand.text}
+                                </div>
+                                <div className="flex items-center justify-between gap-1.5 mt-auto text-[10px] text-zinc-400">
+                                  <span>
+                                    {cand.source === 'image'
+                                      ? 'Image'
+                                      : `${cand.lineCount} line${cand.lineCount === 1 ? '' : 's'}`}
+                                  </span>
+                                  {cand.source !== 'image' && (
+                                    <button
+                                      type="button"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        openPreviewNewLyricsView(null, 'browse', cand.id);
+                                      }}
+                                      className="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-zinc-700 bg-[#17171a] text-zinc-100 hover:bg-[#f4f3ef] hover:text-zinc-950 cursor-pointer"
+                                    >
+                                      Edit
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
+                      const hasSelection = browseCandidates.some((c) => c.checked);
+                      return (
+                        <button
+                          type="button"
+                          onClick={handleConfirmPreviewBrowseApply}
+                          style={
+                            hasSelection
+                              ? {
+                                  backgroundColor: '#f4f3ef',
+                                  color: '#09090b',
+                                  colorScheme: 'only light',
+                                  forcedColorAdjust: 'none',
+                                }
+                              : {
+                                  backgroundColor: '#27272c',
+                                  color: '#71717a',
+                                  colorScheme: 'dark',
+                                  forcedColorAdjust: 'none',
+                                }
+                          }
+                          className={`w-full h-11 rounded-full text-sm font-bold ${
+                            hasSelection
+                              ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
+                              : 'bg-[#27272c] text-[#71717a] cursor-default'
+                          }`}
+                        >
+                          Apply
+                        </button>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div
+                    key="lyricist-view-new-lyrics"
+                    className="flex flex-col gap-4"
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      if (e.dataTransfer.files?.length) {
+                        await ingestPreviewLyricistFiles(e.dataTransfer.files);
+                        setLyricistModalView('browse');
+                      }
+                    }}
+                  >
+                    <div className="flex items-center justify-between pr-9">
+                      <button
+                        type="button"
+                        aria-label="Back"
+                        onClick={() => {
+                          if (editingAudioRefId || newLyricsReturnView === 'close_audio_ref') {
+                            closePreviewLyricistModal();
+                          } else {
+                            setLyricistModalView(newLyricsReturnView);
+                          }
+                        }}
+                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Add lyrics</h2>
+                      <span className="w-7" />
+                    </div>
+
+                    <textarea
+                      key="add-lyrics-textarea"
+                      rows={9}
+                      value={newRefTextDraft ?? ''}
+                      onChange={(e) => setNewRefTextDraft(e.target.value)}
+                      placeholder="Paste a piece of lyrics that captures the voice..."
+                      className="w-full bg-[#232328] border border-[#323238] focus:border-zinc-500 rounded-xl px-4 py-3.5 text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-400 resize-y min-h-[220px] focus:outline-none"
+                    />
+
+                    {newLyricsError && (
+                      <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
+                        {newLyricsError}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const hasDraftText = Boolean(newRefTextDraft.trim());
+                      return (
+                        <button
+                          type="button"
+                          disabled={!hasDraftText}
+                          onClick={handleConfirmPreviewNewLyricsOk}
+                          style={
+                            hasDraftText
+                              ? {
+                                  backgroundColor: '#f4f3ef',
+                                  color: '#09090b',
+                                  colorScheme: 'only light',
+                                  forcedColorAdjust: 'none',
+                                }
+                              : {
+                                  backgroundColor: '#27272c',
+                                  color: '#71717a',
+                                  colorScheme: 'dark',
+                                  forcedColorAdjust: 'none',
+                                }
+                          }
+                          className={`w-full h-11 rounded-full text-[13px] font-bold ${
+                            hasDraftText
+                              ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
+                              : 'bg-[#27272c] text-[#71717a] cursor-not-allowed'
+                          }`}
+                        >
+                          OK
+                        </button>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: SETUP & DOWNLOADS */}
+      {activeTab === 'setup' && (
+        <main className="max-w-6xl w-full mx-auto px-6 py-8 space-y-6">
+          <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="lg:col-span-2 bg-[#141417] border border-zinc-800 rounded-lg p-6 space-y-4">
+              <div className="text-xs text-zinc-400">
+                Milestone 1 · {bundleFiles.length} files ({totalBundleKb} KB) · Pinned llama.cpp b12628
+              </div>
+              <h1 className="text-xl font-bold text-zinc-50">
+                Offline Windows Setup on D:\SongwriterAI
+              </h1>
+              <p className="text-sm text-zinc-300 leading-relaxed">
+                Keep any already-downloaded <code className="text-zinc-100">Qwen3-4B-Q4_K_M.gguf</code> and{' '}
+                <code className="text-zinc-100">cpython-3.12...x86_64-pc-windows-msvc-install_only.tar.gz</code> files in{' '}
+                <code className="text-zinc-100">D:\SongwriterAI\downloads\</code>—no repeat download is needed.
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <a
+                  href="/api/download-bundle"
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-zinc-950 bg-zinc-100 hover:bg-zinc-200 rounded"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Updated Milestone 1 (.zip)</span>
+                </a>
+                <a
+                  href="/api/export-source-review"
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded"
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>Export Plain-Text Source Review (.txt)</span>
+                </a>
+              </div>
+            </div>
+
+            <div className="bg-[#141417] border border-zinc-800 rounded-lg p-6 space-y-3 text-xs">
+              <h2 className="text-sm font-semibold text-zinc-100">Storage &amp; C: Honesty</h2>
+              <div className="flex justify-between py-1 border-b border-zinc-800">
+                <span className="text-zinc-400">Downloads (3 files)</span>
+                <span className="font-mono tabular-nums">~2.56 GB</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-zinc-800">
+                <span className="text-zinc-400">Installed on D:</span>
+                <span className="font-mono tabular-nums">~2.68 GB</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-zinc-800">
+                <span className="text-zinc-400">Minimum free space checked</span>
+                <span className="font-mono tabular-nums text-zinc-100">8.00 GB</span>
+              </div>
+              <p className="text-zinc-400 leading-relaxed">
+                Windows OS pagefile, browser profile/media cache, USB MTP transfer buffers, and hardware drivers still
+                touch <code className="text-zinc-200">C:</code>. All application-managed files, caches, and temp directories stay on{' '}
+                <code className="text-zinc-200">D:\SongwriterAI</code>.
+              </p>
+            </div>
+          </section>
+
+          <section className="bg-[#141417] border border-zinc-800 rounded-lg p-6 space-y-4">
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Pinned Official Phone-to-PC Downloads
+            </h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-zinc-400">
+                    <th className="py-2 pr-4">Component</th>
+                    <th className="py-2 pr-4">Exact Filename / Pattern</th>
+                    <th className="py-2 pr-4">Size</th>
+                    <th className="py-2 pr-4">License</th>
+                    <th className="py-2">Official Link</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800">
+                  {DOWNLOAD_ITEMS.map((item) => (
+                    <tr key={item.name}>
+                      <td className="py-2.5 pr-4 font-medium text-zinc-100">
+                        {item.name}
+                        <div className="text-[11px] text-zinc-400 font-normal">{item.purpose}</div>
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-zinc-300">{item.pattern}</td>
+                      <td className="py-2.5 pr-4 font-mono tabular-nums text-zinc-300">{item.downloadSize}</td>
+                      <td className="py-2.5 pr-4 text-zinc-300">{item.license}</td>
+                      <td className="py-2.5">
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-zinc-200 hover:underline whitespace-nowrap"
+                        >
+                          <span>Open</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </main>
+      )}
+
+      {/* TAB 3: TESTS & DIAGNOSTICS */}
+      {activeTab === 'tests' && (
+        <main className="max-w-6xl w-full mx-auto px-6 py-8 space-y-6">
+          <div className="bg-[#141417] border border-zinc-800 rounded-lg p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-bold text-zinc-100">Verification Ledger &amp; Diagnostic Report</h1>
+                <p className="text-xs text-zinc-400">
+                  Unrun Windows checks are marked NOT RUN or BLOCKED. Private lyrics and audio filenames are excluded.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={copyDiagnosticReport}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-zinc-100 text-zinc-950 hover:bg-zinc-200 cursor-pointer"
+              >
+                {diagCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{diagCopied ? 'Copied Report' : 'Copy Diagnostic Report'}</span>
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-zinc-400">
+                    <th className="py-2 pr-4">Test Tier</th>
+                    <th className="py-2 pr-4">Coverage</th>
+                    <th className="py-2 pr-4">Status</th>
+                    <th className="py-2">Observed Evidence</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800">
+                  {TEST_LEDGER.map((row) => (
+                    <tr key={row.category}>
+                      <td className="py-2.5 pr-4 font-semibold text-zinc-100 whitespace-nowrap">{row.category}</td>
+                      <td className="py-2.5 pr-4 text-zinc-300 max-w-md">{row.scope}</td>
+                      <td className="py-2.5 pr-4 font-mono font-semibold text-zinc-200 whitespace-nowrap">
+                        {row.status}
+                      </td>
+                      <td className="py-2.5 text-zinc-300">{row.evidence}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="bg-[#141417] border border-zinc-800 rounded-lg p-6 space-y-2">
+            <h2 className="text-sm font-semibold text-zinc-100">Redacted Cloud Diagnostic Preview</h2>
+            <pre className="bg-[#0e0e10] border border-zinc-800 rounded p-4 font-mono text-xs text-zinc-300 whitespace-pre-wrap">
+              {cloudDiagnosticReport}
+            </pre>
+          </div>
+        </main>
+      )}
+
+      {/* TAB 4: SOURCE FILES */}
+      {activeTab === 'files' && (
+        <main className="max-w-6xl w-full mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <aside className="lg:col-span-4 bg-[#141417] border border-zinc-800 rounded-lg p-4 space-y-2">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+              <span className="text-xs font-semibold text-zinc-200">Bundle Files ({bundleFiles.length})</span>
+              <a href="/api/export-source-review" className="text-xs text-zinc-300 hover:underline">
+                Export All (.txt)
+              </a>
+            </div>
+            <div className="space-y-1 max-h-[540px] overflow-y-auto">
+              {bundleFiles.map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => setSelectedFile(f.path)}
+                  className={`w-full text-left px-2.5 py-1.5 rounded text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                    selectedFile === f.path
+                      ? 'bg-zinc-800 text-zinc-50 font-semibold'
+                      : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <FileCode2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate font-mono">{f.path}</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-zinc-500 shrink-0">
+                    {(f.bytes / 1024).toFixed(1)}K
+                  </span>
+                </button>
+              ))}
+            </div>
+          </aside>
+
+          <section className="lg:col-span-8 bg-[#141417] border border-zinc-800 rounded-lg p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3 pb-2 border-b border-zinc-800">
+              <span className="font-mono text-xs font-semibold text-zinc-200">{selectedFile}</span>
+              <button
+                type="button"
+                onClick={copyFileContent}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded bg-zinc-800 border border-zinc-700 hover:border-zinc-500 cursor-pointer"
+              >
+                {copiedPath ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedPath ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <pre className="bg-[#0e0e10] border border-zinc-800 rounded p-4 text-xs font-mono text-zinc-200 overflow-x-auto max-h-[540px] leading-relaxed">
+              {fileLoading ? 'Loading file...' : selectedContent}
+            </pre>
+          </section>
+        </main>
+      )}
+    </div>
+  );
+}

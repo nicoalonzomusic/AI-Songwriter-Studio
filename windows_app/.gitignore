@@ -1,0 +1,36 @@
+# SongwriterAI Git Exclusions
+# Large binaries, model weights, local environments, caches, logs, temp files,
+# and private user projects/media must NEVER be committed to Git.
+
+# Local Python runtimes & virtual environments
+runtime/
+env/
+
+# Model weights & tokenizers
+models/*.gguf
+models/*.bin
+models/*.safetensors
+models/*.pt
+models/*.onnx
+downloads/
+
+# Caches, logs, and temporary files
+cache/
+temp/
+logs/
+__pycache__/
+*.pyc
+*.pyo
+
+# Private user projects and media
+projects/
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+
+# OS artifacts
+Thumbs.db
+desktop.ini
+.DS_Store

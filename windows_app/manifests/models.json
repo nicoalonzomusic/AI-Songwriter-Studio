@@ -1,0 +1,40 @@
+{
+  "milestone": 1,
+  "default_lyric_model": {
+    "id": "qwen3-4b-q4_k_m",
+    "display_name": "Qwen3-4B (Q4_K_M GGUF)",
+    "official_repo": "https://huggingface.co/Qwen/Qwen3-4B-GGUF",
+    "official_blob_pointer": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/blob/main/Qwen3-4B-Q4_K_M.gguf",
+    "direct_download_url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+    "filename": "Qwen3-4B-Q4_K_M.gguf",
+    "revision": "main",
+    "expected_sha256": null,
+    "integrity_policy": "SETUP.bat computes the local SHA-256 checksum and records it in logs/model_integrity.json. Unless expected_sha256 is populated with a trusted official Hugging Face LFS hash and matches, status is reported honestly as 'checksum recorded; integrity not verified'.",
+    "license": "Apache-2.0",
+    "runtime": "llama.cpp (llama-server.exe, CPU-first, -ngl 0)",
+    "approx_file_size_gb": 2.5,
+    "estimated_ram_gb_min": 3.5,
+    "estimated_ram_gb_recommended": 5.5,
+    "fit_rationale": "At ~2.5 GB on disk plus KV cache and context buffers (~1-3 GB), total runtime memory is ~3.5-5.5 GB. It does NOT reliably fit inside a 3 GB GTX 1060 VRAM buffer with usable context, so CPU inference on the i7-8700 with 32 GB DDR4 RAM is the safe default.",
+    "supported_tasks": [
+      "Continue lyrics",
+      "Rewrite selected lyrics",
+      "Suggest rhymes",
+      "Write hook",
+      "Shorten selected lines",
+      "Adjust emotion"
+    ]
+  },
+  "future_candidates_not_installed": [
+    {
+      "milestone": 3,
+      "candidate": "Music-trained CLAP checkpoint",
+      "status": "Not implemented in Milestone 1"
+    },
+    {
+      "milestone": 4,
+      "candidate": "SmolVLM-500M-Instruct",
+      "status": "Not implemented in Milestone 1"
+    }
+  ]
+}

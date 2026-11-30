@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SongwriterAI Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btnToggleSetup" class="btn btn-ghost mobile-only" type="button" aria-expanded="false">Song Setup</button>
+      <span class="brand">AI Songwriter Studio</span>
+      <nav class="nav-tabs" aria-label="Workspace views">
+        <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
+        <button class="nav-btn" data-tab="diagnostics" type="button">Diagnostics</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <span id="saveStatus" class="meta-text">Saved locally</span>
+      <button id="btnCopyDiagTop" class="btn btn-secondary btn-compact" type="button">Copy Diagnostic Report</button>
+      <button id="btnExportTxt" class="btn btn-primary btn-compact" type="button">Export .txt</button>
+      <button id="btnToggleCowriter" class="btn btn-ghost mobile-only" type="button" aria-expanded="false">AI Co-writer</button>
+    </div>
+  </header>
+
+  <main id="tab-studio" class="studio-shell">
+    <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+
+    <div class="studio-grid">
+      <!-- LEFT PANEL: SONG SETUP -->
+      <aside id="panelSetup" class="panel panel-left" aria-label="Song Setup">
+        <div class="panel-header-mobile mobile-only">
+          <span class="panel-title">Song Setup</span>
+          <button id="btnCloseSetup" class="btn btn-ghost btn-compact" type="button">Close</button>
+        </div>
+
+        <section class="setup-group">
+          <div class="group-head">
+            <h2 class="group-title">Project</h2>
+            <button id="btnNewProject" class="btn btn-secondary btn-compact" type="button">New</button>
+          </div>
+          <select id="projectSelect" class="control" aria-label="Select project"></select>
+          <div id="projectError" class="alert-box hidden"></div>
+        </section>
+
+        <section class="setup-group">
+          <label class="field">
+            <span class="field-label">Song Title</span>
+            <input id="briefTitle" class="control" type="text" placeholder="Untitled Song" />
+          </label>
+        </section>
+
+        <section class="setup-group">
+          <div class="group-head">
+            <h2 class="group-title">Main Instrumental</h2>
+            <button id="btnRemoveAudio" class="btn btn-ghost btn-compact hidden" type="button">Remove</button>
+          </div>
+          <label class="upload-box">
+            <span>Upload MP3, WAV, or M4A</span>
+            <input id="audioFileInput" type="file" accept=".mp3,.wav,.m4a,audio/*" />
+          </label>
+          <div id="audioStatus" class="meta-text">No instrumental uploaded.</div>
+        </section>
+
+        <section class="setup-group">
+          <div class="group-head">
+            <h2 class="group-title">Tempo &amp; Key</h2>
+          </div>
+          <div class="estimate-row">
+            <span>Estimated BPM / Key</span>
+            <span class="meta-text">Not implemented (M2)</span>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">Manual BPM</span>
+              <input id="inputManualBpm" class="control" type="text" placeholder="e.g. 92" />
+            </label>
+            <label class="field">
+              <span class="field-label">Manual Key</span>
+              <input id="inputManualKey" class="control" type="text" placeholder="e.g. Am" />
+            </label>
+          </div>
+        </section>
+
+        <details class="collapsible">
+          <summary>Audio References (Max 3) <span class="meta-text">· Not implemented</span></summary>
+          <div class="collapsible-body">
+            <p class="meta-text">Local audio reference analysis is scheduled for Milestone 3 (Not implemented).</p>
+            <div class="slot-list">
+              <div class="slot-row"><span>Reference 1</span><span class="meta-text">Not implemented</span></div>
+              <div class="slot-row"><span>Reference 2</span><span class="meta-text">Not implemented</span></div>
+              <div class="slot-row"><span>Reference 3</span><span class="meta-text">Not implemented</span></div>
+            </div>
+          </div>
+        </details>
+
+        <details class="collapsible">
+          <summary>Image Reference <span class="meta-text">· Not implemented</span></summary>
+          <div class="collapsible-body">
+            <p class="meta-text">Local image analysis is scheduled for Milestone 4 (Not implemented).</p>
+            <div class="slot-row"><span>Image Slot</span><span class="meta-text">Not implemented</span></div>
+          </div>
+        </details>
+      </aside>
+
+      <!-- CENTER PANEL: LYRICS (DOMINANT) -->
+      <section class="panel-center" aria-label="Lyric Editor">
+        <div class="editor-toolbar">
+          <div class="toolbar-group" aria-label="Insert section tags">
+            <span class="toolbar-label">Insert:</span>
+            <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Verse" type="button">+ [Verse]</button>
+            <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Chorus" type="button">+ [Chorus]</button>
+            <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Hook" type="button">+ [Hook]</button>
+            <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Bridge" type="button">+ [Bridge]</button>
+          </div>
+
+          <div class="toolbar-group">
+            <button id="btnLockSelection" class="btn btn-secondary btn-compact" type="button">Lock Selection</button>
+            <button id="btnUndo" class="btn btn-secondary btn-compact" type="button" disabled>Undo</button>
+            <button id="btnRedo" class="btn btn-secondary btn-compact" type="button" disabled>Redo</button>
+            <button id="btnSave" class="btn btn-secondary btn-compact" type="button">Save</button>
+          </div>
+        </div>
+
+        <div class="editor-surface">
+          <textarea
+            id="lyricsEditor"
+            class="lyrics-textarea"
+            spellcheck="true"
+            placeholder="[Verse 1]&#10;Write your lyrics here..."
+            aria-label="Lyrics editor"
+          ></textarea>
+        </div>
+
+        <div id="lockedBar" class="locked-bar">
+          <div class="locked-head">
+            <span class="field-label">Locked Lines (Protected from AI overwrite)</span>
+            <span id="lockedCount" class="meta-text tabular-nums">0 locked</span>
+          </div>
+          <div id="lockedList" class="locked-list"></div>
+        </div>
+      </section>
+
+      <!-- RIGHT PANEL: AI CO-WRITER -->
+      <aside id="panelCowriter" class="panel panel-right" aria-label="AI Co-writer">
+        <div class="panel-header-mobile mobile-only">
+          <span class="panel-title">AI Co-writer</span>
+          <button id="btnCloseCowriter" class="btn btn-ghost btn-compact" type="button">Close</button>
+        </div>
+
+        <section class="setup-group">
+          <div class="group-head">
+            <h2 class="group-title">AI Co-writer</h2>
+            <span id="llamaBadge" class="meta-text">Checking...</span>
+          </div>
+          <label class="field">
+            <span class="field-label">What do you want changed or written?</span>
+            <textarea id="aiInstruction" class="control" rows="3" placeholder="e.g. Make the imagery sharper, keep 8 syllables, stay first-person..."></textarea>
+          </label>
+
+          <div class="alt-row">
+            <span class="field-label">Alternatives</span>
+            <div class="segmented" role="group" aria-label="Number of alternatives">
+              <button type="button" class="seg-btn active" data-alts="1">1</button>
+              <button type="button" class="seg-btn" data-alts="2">2</button>
+              <button type="button" class="seg-btn" data-alts="3">3</button>
+            </div>
+          </div>
+
+          <div class="cowriter-actions">
+            <button id="btnActContinue" class="btn btn-primary btn-compact" type="button">Continue</button>
+            <button id="btnActRewrite" class="btn btn-secondary btn-compact" type="button">Rewrite Selection</button>
+            <button id="btnActRhymes" class="btn btn-secondary btn-compact" type="button">Suggest Rhymes</button>
+            <button id="btnActHook" class="btn btn-secondary btn-compact" type="button">Write Hook</button>
+            <button id="btnActShorten" class="btn btn-secondary btn-compact" type="button">Shorten</button>
+            <button id="btnActEmotion" class="btn btn-secondary btn-compact" type="button">Adjust Emotion</button>
+          </div>
+          <div id="aiError" class="alert-box hidden"></div>
+        </section>
+
+        <details class="collapsible">
+          <summary>Song Brief &amp; References</summary>
+          <div class="collapsible-body">
+            <label class="field">
+              <span class="field-label">Subject</span>
+              <input id="briefSubject" class="control" type="text" placeholder="Core topic or story" />
+            </label>
+            <label class="field">
+              <span class="field-label">Perspective</span>
+              <input id="briefPerspective" class="control" type="text" placeholder="First person (I)" />
+            </label>
+            <label class="field">
+              <span class="field-label">Emotional Direction</span>
+              <input id="briefEmotion" class="control" type="text" placeholder="e.g. tense to resolved" />
+            </label>
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Intensity</span>
+                <select id="briefIntensity" class="control">
+                  <option value="Low">Low</option>
+                  <option value="Medium" selected>Medium</option>
+                  <option value="High">High</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Syllable Target</span>
+                <input id="briefSyllables" class="control" type="number" min="3" max="24" value="8" />
+              </label>
+            </div>
+            <label class="field">
+              <span class="field-label">Accepted Reference Notes (M3–M4 Not implemented)</span>
+              <textarea id="briefReferences" class="control" rows="2" placeholder="Optional manual mood/imagery notes"></textarea>
+            </label>
+          </div>
+        </details>
+
+        <section class="suggestions-area">
+          <div class="group-head">
+            <h2 class="group-title">Suggestions</h2>
+            <button id="btnClearSuggestions" class="btn btn-ghost btn-compact hidden" type="button">Clear</button>
+          </div>
+          <p class="meta-text">Suggestions stay separate until you click Insert or Replace Selection.</p>
+          <div id="suggestionsEmpty" class="meta-text empty-note">No suggestions yet.</div>
+          <div id="suggestionsList" class="suggestions-list"></div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- BOTTOM COMPACT INSTRUMENTAL PLAYER -->
+    <footer class="player-bar" aria-label="Instrumental Player">
+      <audio id="audioPlayer" preload="metadata"></audio>
+      <div class="player-left">
+        <button id="btnPlayPause" class="btn btn-primary btn-compact" type="button" disabled>Play</button>
+        <span id="playerTrackName" class="track-name">No instrumental</span>
+      </div>
+
+      <div class="player-center">
+        <span id="timeCurrent" class="mono tabular-nums meta-text">00:00</span>
+        <input id="seekBar" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" disabled aria-label="Seek audio" />
+        <span id="timeDuration" class="mono tabular-nums meta-text">00:00</span>
+      </div>
+
+      <div class="player-right">
+        <label class="vol-wrap">
+          <span class="meta-text">Vol</span>
+          <input id="volumeBar" class="vol-slider" type="range" min="0" max="1" step="0.02" value="0.9" aria-label="Volume" />
+        </label>
+        <div class="loop-wrap">
+          <button id="btnSetLoopA" class="btn btn-ghost btn-compact" type="button" disabled>A</button>
+          <button id="btnSetLoopB" class="btn btn-ghost btn-compact" type="button" disabled>B</button>
+          <button id="btnToggleLoop" class="btn btn-secondary btn-compact" type="button" disabled>Loop Off</button>
+          <button id="btnClearLoop" class="btn btn-ghost btn-compact" type="button" disabled>Clear</button>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- DIAGNOSTICS TAB -->
+  <main id="tab-diagnostics" class="diagnostics-page hidden">
+    <div class="diag-header">
+      <div>
+        <h1>Diagnostics &amp; Verification</h1>
+        <p class="meta-text">Private lyrics, song briefs, and audio filenames are excluded from diagnostic reports.</p>
+      </div>
+      <div class="diag-actions">
+        <button id="btnRefreshDiag" class="btn btn-secondary btn-compact" type="button">Refresh</button>
+        <button id="btnTestInference" class="btn btn-primary btn-compact" type="button">Run Real Inference Test</button>
+        <button id="btnCleanTemp" class="btn btn-secondary btn-compact" type="button">Clean Temp Files</button>
+        <button id="btnExportSourceReview" class="btn btn-secondary btn-compact" type="button">Export Source Review (.txt)</button>
+        <button id="btnCopyDiag" class="btn btn-secondary btn-compact" type="button">Copy Diagnostic Report</button>
+      </div>
+    </div>
+
+    <div id="diagActionMessage" class="info-box hidden"></div>
+
+    <div class="diag-grid">
+      <div class="diag-panel">
+        <h2>Component Status</h2>
+        <table class="diag-table">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Status</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="diagTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="diag-panel">
+        <h2>Copyable Diagnostic Report</h2>
+        <pre id="diagReportPre" class="diag-pre"></pre>
+      </div>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

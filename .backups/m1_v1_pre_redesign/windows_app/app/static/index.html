@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SongwriterAI — Offline Lyric Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">SongwriterAI</div>
+    <nav class="nav-tabs" aria-label="Workspace views">
+      <button class="nav-btn active" data-tab="studio">Studio</button>
+      <button class="nav-btn" data-tab="diagnostics">Diagnostics</button>
+    </nav>
+    <div class="topbar-actions">
+      <span id="saveStatus" class="meta-text">Saved locally</span>
+      <button id="btnUndo" class="btn btn-secondary" type="button" disabled>Undo</button>
+      <button id="btnSave" class="btn btn-secondary" type="button">Save</button>
+      <button id="btnExportTxt" class="btn btn-primary" type="button">Export .txt</button>
+    </div>
+  </header>
+
+  <main id="tab-studio" class="workspace">
+    <aside class="sidebar">
+      <section class="panel-block">
+        <div class="panel-head">
+          <h2>Projects on D:</h2>
+          <button id="btnNewProject" class="btn btn-small" type="button">New Song</button>
+        </div>
+        <select id="projectSelect" class="input-select" aria-label="Select project"></select>
+        <div id="projectError" class="inline-alert hidden"></div>
+      </section>
+
+      <section class="panel-block">
+        <div class="panel-head">
+          <h2>Main Instrumental</h2>
+        </div>
+        <p class="helper-text">Fixed writing context (MP3, WAV, M4A · Max 200 MB). Original files on your PC are never modified.</p>
+        <label class="file-btn">
+          <span>Choose Audio File</span>
+          <input id="audioFileInput" type="file" accept=".mp3,.wav,.m4a,audio/*" />
+        </label>
+        <div id="audioStatus" class="meta-text">No instrumental uploaded.</div>
+
+        <audio id="audioPlayer" preload="metadata"></audio>
+
+        <div class="player-controls">
+          <button id="btnPlayPause" class="btn btn-primary" type="button" disabled>Play</button>
+          <span id="timeDisplay" class="mono tabular-nums">00:00 / 00:00</span>
+        </div>
+
+        <label class="range-row">
+          <span class="meta-text">Seek</span>
+          <input id="seekBar" type="range" min="0" max="100" step="0.1" value="0" disabled />
+        </label>
+
+        <label class="range-row">
+          <span class="meta-text">Volume</span>
+          <input id="volumeBar" type="range" min="0" max="1" step="0.02" value="0.9" />
+        </label>
+
+        <div class="loop-controls">
+          <button id="btnSetLoopA" class="btn btn-small" type="button" disabled>Set A</button>
+          <button id="btnSetLoopB" class="btn btn-small" type="button" disabled>Set B</button>
+          <button id="btnToggleLoop" class="btn btn-small" type="button" disabled>Loop: Off</button>
+          <button id="btnClearLoop" class="btn btn-small" type="button" disabled>Clear</button>
+        </div>
+        <div id="loopInfo" class="meta-text tabular-nums">Loop: none</div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Manual BPM</span>
+            <input id="inputManualBpm" type="text" placeholder="e.g. 92" />
+          </label>
+          <label class="field">
+            <span>Manual Key</span>
+            <input id="inputManualKey" type="text" placeholder="e.g. Am" />
+          </label>
+        </div>
+        <p class="helper-text">Automatic BPM and key detection is scheduled for Milestone 2 (Not implemented yet).</p>
+      </section>
+
+      <section class="panel-block">
+        <div class="panel-head">
+          <h2>Song Brief</h2>
+        </div>
+        <label class="field">
+          <span>Title</span>
+          <input id="briefTitle" type="text" placeholder="Untitled Song" />
+        </label>
+        <label class="field">
+          <span>Subject / Theme</span>
+          <input id="briefSubject" type="text" placeholder="What is the song about?" />
+        </label>
+        <label class="field">
+          <span>Perspective</span>
+          <input id="briefPerspective" type="text" placeholder="First person (I)" />
+        </label>
+        <label class="field">
+          <span>Narrative Arc</span>
+          <textarea id="briefNarrative" rows="2" placeholder="Beginning -> turning point -> resolution"></textarea>
+        </label>
+        <label class="field">
+          <span>Emotional Direction</span>
+          <input id="briefEmotion" type="text" placeholder="e.g. quiet longing to resolve" />
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Intensity</span>
+            <select id="briefIntensity">
+              <option value="Low">Low</option>
+              <option value="Medium" selected>Medium</option>
+              <option value="High">High</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Syllable Target</span>
+            <input id="briefSyllables" type="number" min="3" max="24" value="8" />
+          </label>
+        </div>
+      </section>
+    </aside>
+
+    <section class="editor-pane">
+      <div class="editor-header">
+        <div>
+          <h1>Lyric Sheet</h1>
+          <p class="helper-text">Lock lines you want to keep unchanged. Select unlocked lines to revise only those lines.</p>
+        </div>
+        <div class="add-section-row">
+          <select id="newSectionType" aria-label="Section type">
+            <option value="Verse">Verse</option>
+            <option value="Chorus">Chorus</option>
+            <option value="Hook">Hook</option>
+            <option value="Bridge">Bridge</option>
+            <option value="Custom">Custom</option>
+          </select>
+          <button id="btnAddSection" class="btn btn-secondary" type="button">Add Section</button>
+        </div>
+      </div>
+
+      <div id="sectionsContainer" class="sections-list"></div>
+    </section>
+
+    <aside class="ai-pane">
+      <section class="panel-block">
+        <div class="panel-head">
+          <h2>Local Lyric Assistant</h2>
+        </div>
+        <p id="llamaBadge" class="meta-text">Checking local llama.cpp status...</p>
+
+        <label class="field">
+          <span>Target Section</span>
+          <select id="aiTargetSection"></select>
+        </label>
+
+        <label class="field">
+          <span>Instruction (Optional)</span>
+          <textarea id="aiInstruction" rows="3" placeholder="Describe what should happen next, imagery to use, or what to tighten."></textarea>
+        </label>
+
+        <div class="ai-actions">
+          <button id="btnGenContinue" class="btn btn-primary" type="button">Continue Lines</button>
+          <button id="btnGenAlternatives" class="btn btn-secondary" type="button">3 Short Alternatives</button>
+          <button id="btnGenRevise" class="btn btn-secondary" type="button">Revise Selected Lines</button>
+        </div>
+        <div id="aiError" class="inline-alert hidden"></div>
+      </section>
+
+      <section class="panel-block">
+        <div class="panel-head">
+          <h2>Suggestion Review</h2>
+        </div>
+        <p class="helper-text">AI output never replaces lyrics automatically. Locked lines are always preserved.</p>
+        <div id="suggestionEmpty" class="meta-text">No pending suggestion.</div>
+        <div id="suggestionBox" class="hidden">
+          <pre id="suggestionPreview" class="suggestion-pre"></pre>
+          <div class="suggestion-actions">
+            <button id="btnAcceptSuggestion" class="btn btn-primary" type="button">Accept &amp; Apply</button>
+            <button id="btnRejectSuggestion" class="btn btn-secondary" type="button">Reject</button>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <main id="tab-diagnostics" class="diagnostics-page hidden">
+    <div class="diag-header">
+      <div>
+        <h1>System Diagnostics &amp; Honest Status</h1>
+        <p class="helper-text">Verifies D: storage isolation, model integrity, and real local inference. Private lyrics and audio filenames are excluded from reports.</p>
+      </div>
+      <div class="diag-actions">
+        <button id="btnRefreshDiag" class="btn btn-secondary" type="button">Refresh Status</button>
+        <button id="btnTestInference" class="btn btn-primary" type="button">Run Real Inference Test</button>
+        <button id="btnCleanTemp" class="btn btn-secondary" type="button">Clean Temp Files</button>
+        <button id="btnCopyDiag" class="btn btn-secondary" type="button">Copy Report</button>
+      </div>
+    </div>
+
+    <div id="diagActionMessage" class="inline-info hidden"></div>
+
+    <section class="diag-grid">
+      <div class="diag-card">
+        <h3>Component Readiness</h3>
+        <table class="diag-table">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Status</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="diagTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="diag-card">
+        <h3>Copyable Diagnostic Report</h3>
+        <pre id="diagReportPre" class="diag-pre"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,889 @@
+import 'dotenv/config';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import zlib from 'zlib';
+
+const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
+const GEMINI_MODEL = 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+let hydrogenQuotaExhaustedUntil = 0;
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+interface GenerateResultWithModel {
+  response: any;
+  modelUsed: string;
+}
+
+async function generateContentWithRetryAndFallback(
+  ai: GoogleGenAI,
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string }
+): Promise<GenerateResultWithModel> {
+  const preferFallback = Date.now() < hydrogenQuotaExhaustedUntil;
+  const modelsToTry = preferFallback
+    ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL]
+    : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL];
+
+  let lastErr: unknown;
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const currentModel = modelsToTry[mIdx];
+    const isPrimary = currentModel === GEMINI_MODEL;
+    const maxAttempts = isPrimary ? 1 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const modelParams = { ...params, model: currentModel };
+        if (currentModel === GEMINI_FALLBACK_MODEL && modelParams.config?.thinkingConfig) {
+          modelParams.config = {
+            ...modelParams.config,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          };
+        }
+        const resp = await ai.models.generateContent(modelParams);
+        return { response: resp, modelUsed: currentModel };
+      } catch (err: any) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isQuota = /\b(429|RESOURCE_EXHAUSTED|quota exceeded|limit exceeded)\b/i.test(msg);
+        if (isQuota && isPrimary) {
+          hydrogenQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+          break; // Immediately try fallback model without sleeping
+        }
+        const isTransient = /\b(500|502|503|504|UNAVAILABLE|high demand|overloaded|ETIMEDOUT|ECONNRESET)\b/i.test(msg);
+        if (isTransient && isPrimary) {
+          break; // Try fallback model
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
+  }
+  throw lastErr;
+}
+
+function splitPreviewSuggestions(rawText: string, expectedCount: number): string[] {
+  const text = (rawText || '').trim();
+  if (!text) return [];
+  if (text.includes('---OPTION---')) {
+    return text
+      .split('---OPTION---')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, Math.max(1, expectedCount));
+  }
+  if (expectedCount > 1 && /^Option\s+\d+\s*:/m.test(text)) {
+    const parts = text
+      .split(/^Option\s+\d+\s*:\s*/m)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length) return parts.slice(0, expectedCount);
+  }
+  return [text];
+}
+
+const CRC_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC_TABLE[i] = c >>> 0;
+}
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+interface ZipEntry {
+  relPath: string;
+  data: Buffer;
+}
+
+function collectBundleFiles(dir: string, base: string = dir): ZipEntry[] {
+  const entries: ZipEntry[] = [];
+  if (!fs.existsSync(dir)) return entries;
+
+  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, item.name);
+    if (item.name === '__pycache__' || item.name.endsWith('.pyc')) continue;
+    if (item.isDirectory()) {
+      entries.push(...collectBundleFiles(fullPath, base));
+    } else if (item.isFile()) {
+      const rel = path.relative(base, fullPath).split(path.sep).join('/');
+      entries.push({
+        relPath: `SongwriterAI/${rel}`,
+        data: fs.readFileSync(fullPath),
+      });
+    }
+  }
+  return entries;
+}
+
+function buildSourceReviewText(): string {
+  const entries = collectBundleFiles(WINDOWS_APP_DIR)
+    .map((e) => ({
+      relPath: e.relPath.replace(/^SongwriterAI\//, ''),
+      content: e.data.toString('utf8'),
+    }))
+    .sort((a, b) => a.relPath.localeCompare(b.relPath));
+
+  const lines: string[] = [
+    'SONGWRITERAI - MILESTONE 1 SOURCE REVIEW EXPORT',
+    '='.repeat(80),
+    'Excludes models, executables, runtime archives, caches, logs, user projects, uploaded media, and secrets.',
+    '',
+    'FILE TREE:',
+    ...entries.map((e) => `  - ${e.relPath}`),
+    '',
+  ];
+
+  for (const entry of entries) {
+    lines.push('='.repeat(80));
+    lines.push(`FILE: ${entry.relPath}`);
+    lines.push('='.repeat(80));
+    lines.push(entry.content);
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+function buildZipBuffer(entries: ZipEntry[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.relPath, 'utf8');
+    const compressed = zlib.deflateRawSync(entry.data);
+    const crc = crc32(entry.data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(entry.data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, compressed);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(entry.data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
+  app.use(express.json({ limit: '25mb' }));
+
+  app.get('/api/status', (_req, res) => {
+    const geminiConfigured = Boolean(getGeminiClient());
+    res.json({
+      cloudPreview: true,
+      windowsBackendReachable: false,
+      geminiConfigured,
+      targetRoot: 'D:\\SongwriterAI',
+      message: geminiConfigured
+        ? 'Studio Preview connected to Gemini vision and lyric synthesis. Export bundle for offline Windows Qwen3-4B.'
+        : 'Running in AI Studio cloud sandbox. Windows 127.0.0.1 backend and local Qwen3-4B model on D:\\SongwriterAI are not accessible here.',
+    });
+  });
+
+  app.post('/api/preview/analyze-image', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured in server environment.',
+      });
+      return;
+    }
+    try {
+      const body = req.body || {};
+      const imageBase64 = String(body.imageBase64 || '').trim();
+      const mimeType = String(body.mimeType || 'image/png').trim() || 'image/png';
+      const fileName = String(body.fileName || 'artwork').trim();
+      const croppedImageBase64 = String(body.croppedImageBase64 || '').trim();
+      const cropSummary = String(body.cropSummary || '').trim();
+      if (!imageBase64) {
+        res.status(400).json({ error: 'imageBase64 is required.' });
+        return;
+      }
+
+      const parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> = [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        },
+      ];
+
+      if (croppedImageBase64) {
+        parts.push({
+          inlineData: {
+            mimeType: 'image/jpeg',
+            data: croppedImageBase64,
+          },
+        });
+      }
+
+      const cropHint = croppedImageBase64
+        ? ` The second image shows the exact zoomed/cropped frame currently displayed (${cropSummary || 'cropped area'}); include what the cropped focus emphasizes.`
+        : '';
+
+      parts.push({
+        text:
+          `Analyze this uploaded Song Album Artwork (${fileName}) accurately.${cropHint} ` +
+          'Describe the exact visible subject(s), scene/setting, action or composition, lighting, color palette, atmosphere, and any readable text in the image in 1 to 2 concise descriptive sentences (max 220 characters). ' +
+          'Do NOT include pixel dimensions, file size, or the filename. Output ONLY the plain description.',
+      });
+
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        contents: { parts },
+        config: {
+          systemInstruction:
+            'You are a precise visual analyst for songwriters. Describe strictly what is actually visible in the image clearly and concisely without guessing unseen details, pixel dimensions, or filenames.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const description = (response?.text || '').trim().replace(/\s+/g, ' ').slice(0, 260);
+      if (!description) {
+        res.status(502).json({ error: 'Gemini returned an empty image description.' });
+        return;
+      }
+      res.json({ description, model: modelUsed });
+    } catch (err) {
+      res.status(502).json({
+        error: `Image analysis failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/lyrics-generate', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured in server environment.',
+      });
+      return;
+    }
+
+    const started = Date.now();
+    try {
+      const body = req.body || {};
+      const mode = String(body.mode || 'continue').toLowerCase().trim();
+      const numAlternatives = Math.max(1, Math.min(3, Number(body.numAlternatives || 1) || 1));
+      const brief = (body.brief && typeof body.brief === 'object' ? body.brief : {}) as Record<string, any>;
+      const lyricsText = String(body.lyricsText || '');
+      const priorContext = String(body.priorContext || '');
+      const selectedText = String(body.selectedText || '');
+      const lockedLines: string[] = Array.isArray(body.lockedLines)
+        ? body.lockedLines.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const userInstruction = String(body.instruction || '').trim();
+      const buttonLabel = String(body.buttonLabel || '').trim();
+      const buttonInstruction = String(body.buttonInstruction || '').trim();
+      const emotionalIntensity = String(body.emotionalIntensity || 'Medium').trim();
+      const syllableTarget = body.syllableTarget ? Number(body.syllableTarget) : null;
+      const inst = (body.instrumental && typeof body.instrumental === 'object' ? body.instrumental : {}) as Record<string, any>;
+      const audioRefs: Array<Record<string, any>> = Array.isArray(body.audioReferences) ? body.audioReferences : [];
+      const imageRef = body.imageReference && typeof body.imageReference === 'object' ? (body.imageReference as Record<string, any>) : null;
+      const visibleSheetsRaw: Array<Record<string, any>> = Array.isArray(body.visibleSheets) ? body.visibleSheets : [];
+      const visibleSheets = visibleSheetsRaw
+        .filter((s) => s && typeof s === 'object' && !s.minimized && String(s.id || '').trim())
+        .slice(0, 3);
+      const activeSheetId = String(body.activeSheetId || visibleSheets[0]?.id || 'sheet-1').trim();
+      const lyricists: Array<Record<string, any>> = Array.isArray(body.lyricists)
+        ? body.lyricists
+        : Array.isArray(body.activeLyricists)
+        ? body.activeLyricists
+        : [];
+
+      const lockedTitle = String(brief.title || '').trim();
+      const manualBpm = String(inst.manualBpm || '').trim();
+      const manualKey = String(inst.manualKey || '').trim();
+      const detectedBpm = inst.estimatedBpm ? String(inst.estimatedBpm) : '';
+      const detectedKey = String(inst.estimatedKey || '').trim();
+      const effBpm = manualBpm || detectedBpm || 'Not set';
+      const effKey = manualKey || detectedKey || 'Not set';
+      const instName = String(inst.displayName || 'None uploaded').trim();
+      const instVibe = String(inst.vibeSummary || inst.analysis?.vibeSummary || '').trim();
+      const instLockedVibe = Boolean(inst.userLockedVibe);
+      const instNotes = String(inst.lyricsText || '').trim().slice(0, 4000);
+
+      const contextLabel = priorContext.trim() && ['next_line', 'continue', 'custom', 'prompt'].includes(mode)
+        ? 'PRIOR LYRICS BEFORE CURSOR'
+        : 'CURRENT LYRICS';
+      const contextBody = contextLabel === 'PRIOR LYRICS BEFORE CURSOR' ? priorContext.trim() : lyricsText.trim();
+      const cleanLines = contextBody
+        .split(/\r?\n/)
+        .map((ln) => ln.trim())
+        .filter((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
+      const lastLine = cleanLines[cleanLines.length - 1] || '';
+      const endWords = lastLine.match(/[A-Za-z']+/g) || [];
+      const anchorWord = (endWords[endWords.length - 1] || '').replace(/^'+|'+$/g, '');
+
+      const lyricistBlock = lyricists.length
+        ? lyricists
+            .map((l, idx) => {
+              const refs = Array.isArray(l.referenceLyrics) ? l.referenceLyrics : [];
+              const refStr = refs
+                .slice(0, 6)
+                .map((r: Record<string, any>) => `[${r.title || 'Ref'}]\n${String(r.text || '').slice(0, 500)}`)
+                .join('\n\n');
+              return [
+                `--- Lyricist ${idx + 1} of ${lyricists.length}: ${l.name || 'Lyricist'} ---`,
+                l.personality ? `MANDATORY PERSONALITY & RULES: ${l.personality}` : '',
+                l.voiceProfile ? `Voice Profile: ${l.voiceProfile}` : '',
+                refStr ? `Style & Song Influence References:\n${refStr}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n');
+            })
+            .join('\n\n')
+        : '(none applied)';
+
+      const refTextEntries: Array<{ idx: number; name: string }> = [];
+      const refsBlock = audioRefs.length
+        ? audioRefs
+            .slice(0, 3)
+            .map((r, i) => {
+              const idx = i + 1;
+              const rName = String(r.name || r.displayName || `Reference ${idx}`).trim();
+              const rVibe = String(r.vibeSummary || r.analysis?.vibeSummary || 'Uploaded audio reference').trim();
+              const rBpm = r.estimatedBpm || r.analysis?.estimatedBpm;
+              const rKey = String(r.estimatedKey || r.analysis?.estimatedKey || '').trim();
+              const extraBits = [
+                rBpm && !rVibe.includes(`${rBpm} BPM`) ? `${rBpm} BPM` : '',
+                rKey && !rVibe.includes(rKey) ? rKey : '',
+              ].filter(Boolean);
+              const extraNote = extraBits.length ? ` (${extraBits.join(', ')})` : '';
+              const rawAttached = String(r.lyricsText || r.attachedLyrics || '');
+              const attached = rawAttached.trim() ? rawAttached.slice(0, 4000) : '';
+              if (attached) {
+                refTextEntries.push({ idx, name: rName });
+              }
+              return [
+                `Audio Reference #${idx} — File: "${rName}"`,
+                `   Acoustic Vibe${r.userLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${rVibe}${extraNote}`,
+                attached
+                  ? `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}" ONLY — LOCKED IN SESSION):\n   <<<\n${attached}\n   >>>`
+                  : `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}"): (none attached)`,
+              ].join('\n');
+            })
+            .join('\n\n')
+        : '(none uploaded)';
+
+      const lyricistAudioBridge =
+        lyricists.length && audioRefs.length
+          ? `\n\nAUDIO REFERENCE AWARENESS FOR ALL ACTIVE LYRICISTS:\nActive Lyricist(s) also know all ${Math.min(3, audioRefs.length)} uploaded Audio Reference file(s) and each file's exact locked Attached Reference Lyrics/Text (${refTextEntries.length ? refTextEntries.map((e) => `#${e.idx} "${e.name}"`).join(', ') : 'none with attached text'}) shown under AUDIO REFERENCES below. Distinguish each Audio Reference cleanly 1-to-1 and apply them together or individually.`
+          : '';
+
+      let imgBlock = '(none uploaded)';
+      const imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+      if (imageRef) {
+        const desc = String(imageRef.description || imageRef.vibeSummary || '').trim();
+        const lockFlag = imageRef.userLockedDescription
+          ? 'USER-LOCKED DESCRIPTION (STRICTLY AUTHORITATIVE)'
+          : 'AI VISUAL DESCRIPTION';
+        const cropSummary = String(imageRef.cropSummary || imageRef.crop?.summary || '').trim();
+        imgBlock = [
+          `File: ${imageRef.name || 'Album Artwork'} ${imageRef.dimensionsText || ''}`.trim(),
+          desc ? `${lockFlag}: ${desc}` : '',
+          cropSummary ? `Active Cropped View: ${cropSummary}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        if (imageRef.imageBase64) {
+          imageParts.push({
+            inlineData: {
+              mimeType: String(imageRef.mimeType || 'image/jpeg'),
+              data: String(imageRef.imageBase64),
+            },
+          });
+        }
+        if (imageRef.croppedImageBase64) {
+          imageParts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: String(imageRef.croppedImageBase64),
+            },
+          });
+        }
+      }
+
+      const rhymeHint = lastLine && anchorWord
+        ? ` The immediately preceding lyric line is "${lastLine}" (end-rhyme word: "${anchorWord}").`
+        : '';
+
+      const isDefaultAction = [
+        'continue',
+        'rewrite',
+        'revise',
+        'rhymes',
+        'hook',
+        'shorten',
+        'emotion',
+        'next_line',
+      ].includes(mode);
+      const isDirectMode = true;
+      let taskPrompt = '';
+      if (mode === 'next_line') {
+        taskPrompt =
+          `ACTION: Generate Next Line — Write ONLY ONE single next lyric line directly following the cursor.${rhymeHint} Fit ${effBpm} BPM and ${effKey} Key.\n` +
+          (lyricsText.trim()
+            ? 'Return JSON { applyMode: "append", lyrics } with ONLY that single line — no quotes, no section tags, no commentary.'
+            : 'The lyrics sheet is currently empty: write a strong opening lyric line for the song. Return JSON { applyMode: "replace_all", lyrics }.');
+      } else if (mode === 'continue') {
+        taskPrompt =
+          `ACTION: Continue — Continue the lyrics directly following the cursor / last line written with 1 to 2 cohesive rhyming lines.${rhymeHint}\n` +
+          (lyricsText.trim()
+            ? 'Return JSON { applyMode: "append", lyrics } with ONLY the newly generated continuation lines (do NOT repeat existing lyrics).'
+            : 'The lyrics sheet is currently empty: write a fresh, catchy opening rhyming verse (2 to 4 lines) for the song. Return JSON { applyMode: "replace_all", lyrics }.');
+      } else if (mode === 'rewrite' || mode === 'revise') {
+        taskPrompt = selectedText.trim()
+          ? `ACTION: Rewrite Selection — Rewrite ONLY the SELECTED TEXT keeping ${effBpm} BPM and ${effKey} Key fit and keeping locked lines intact.\nReturn JSON { applyMode: "replace_selection", lyrics } with ONLY the clean rewritten replacement text.`
+          : lyricsText.trim()
+          ? `ACTION: Rewrite Selection — No text is highlighted, so rewrite and polish the current song lyrics draft cleanly while keeping locked lines intact.\nReturn JSON { applyMode: "replace_all", lyrics } with the complete polished lyrics.`
+          : `ACTION: Rewrite Selection — The lyrics sheet is currently empty: write a fresh, creative 4-line rhyming verse for the song.\nReturn JSON { applyMode: "replace_all", lyrics } with the new lyrics.`;
+      } else if (mode === 'rhymes') {
+        taskPrompt =
+          `ACTION: Suggest Rhymes — Write crisp, singable rhyming lines or rhyme pairs fitting${anchorWord ? ` "${anchorWord}"` : ' the lyrics'}, paced for ${effBpm} BPM in ${effKey}.\n` +
+          (lyricsText.trim()
+            ? 'Return JSON { applyMode: "append", lyrics } so they place cleanly directly under the last line written in the lyrics sheet (no commentary).'
+            : 'The lyrics sheet is currently empty: write a catchy rhyming verse (2 to 4 lines) for the song. Return JSON { applyMode: "replace_all", lyrics }.');
+      } else if (mode === 'hook') {
+        taskPrompt =
+          `ACTION: Write Hook — Write a memorable, rhyming [Hook] or [Chorus] section (2-4 lines) fitting ${effBpm} BPM and ${effKey} Key.\n` +
+          'Return JSON { applyMode: "append", lyrics } (or "replace_all" if lyrics sheet is completely empty) with ONLY the new hook lines.';
+      } else if (mode === 'shorten') {
+        taskPrompt = selectedText.trim()
+          ? `ACTION: Shorten — Write a tighter, shorter rhyming version of the SELECTED TEXT preserving core imagery and locked lines.\nReturn JSON { applyMode: "replace_selection", lyrics }.`
+          : lyricsText.trim()
+          ? `ACTION: Shorten — Write a tighter, shorter version of the current song draft preserving rhymes, core imagery, and locked lines.\nReturn JSON { applyMode: "replace_all", lyrics }.`
+          : `ACTION: Shorten — The lyrics sheet is currently empty: write a concise, punchy 2-line opening verse for the song.\nReturn JSON { applyMode: "replace_all", lyrics }.`;
+      } else if (mode === 'emotion') {
+        taskPrompt =
+          `ACTION: Adjust Emotion — Adjust the emotional intensity toward '${emotionalIntensity}' (${brief.emotionalDirection || 'deeper vivid emotion'}) on SELECTED TEXT (or current lyrics if none selected; or write new emotional lines if sheet is empty).\n` +
+          'Return JSON { applyMode: "replace_selection", lyrics } when SELECTED TEXT is non-empty, "replace_all" when updating existing sheet lyrics, or "append" if sheet is empty.';
+      } else if (mode === 'prompt') {
+        const literalPrompt = userInstruction || 'Write creative lyrics matching the session context.';
+        const lyrNote = lyricists.length
+          ? `Active Lyricist Persona(s) APPLIED (${lyricists.map((l) => l.name || 'Lyricist').join(', ')}): blend their personalities, rules, voices, and reference songs seamlessly alongside the prompt without ever overriding explicit instructions in the user prompt.`
+          : 'No Lyricist persona is applied: follow the user prompt and session context purely.';
+        taskPrompt =
+          `DIRECT USER PROMPT MODE (100% LITERAL EXECUTION — ZERO RESTRICTIONS):\n` +
+          `Execute the EXACT user prompt verbatim with 100% accuracy:\n<<<\n${literalPrompt}\n>>>\n\n` +
+          `Execution & Direct Page Placement Rules:\n` +
+          `- Return JSON matching schema { applyMode, lyrics }:\n` +
+          `  * Use applyMode = "append" BY DEFAULT whenever writing, adding, creating, or continuing new lyrics, lines, verses, choruses, or bridges to be placed directly under the last line written on the page (output ONLY the newly generated text in "lyrics" — do NOT repeat existing lyrics).\n` +
+          `  * Use applyMode = "replace_selection" ONLY when SELECTED TEXT is non-empty AND the prompt asks to edit, change, rewrite, fix, or replace that highlighted text.\n` +
+          `  * Use applyMode = "replace_all" ONLY when the prompt explicitly commands changing, editing, rewriting, revising, removing, fixing, adjusting, reformatting, or restructuring existing lyrics already written on the page (output the COMPLETE updated song text cleanly while keeping unchanged verses and locked lines intact).\n` +
+          `- Follow EVERY instruction, length, structure, style, formatting, target lines/section, or creative request literally with ZERO arbitrary line-count caps or refusals.\n` +
+          `- Full awareness of ALL Song Setup & session context is active at all times: Song Title, Main Instrumental (audio file/vibe), BPM & Key (manual locked overrides take priority over auto-detected), ALL Audio References (#1-#3) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text, Image Reference / Album Artwork (description, locked description, cropped view, and attached visual image bytes), Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually however prompted.\n` +
+          `- ${lyrNote}`;
+      } else {
+        const label = buttonLabel || 'Custom AI Button';
+        const exactDirections = buttonInstruction || `Perform "${label}" on the lyrics.`;
+        const extraAsk = userInstruction
+          ? `\nAdditional user request typed/pasted in "Ask AI to write or change lyrics...":\n<<<\n${userInstruction}\n>>>\nIntegrate and fulfill these user instructions seamlessly alongside the button directions.`
+          : '';
+        const lyrNote = lyricists.length
+          ? `Active Lyricist Persona(s) APPLIED (${lyricists.map((l) => l.name || 'Lyricist').join(', ')}): blend their personalities, rules, voices, and reference songs seamlessly alongside this button's Title and AI directions.`
+          : 'No Lyricist persona is applied: execute purely from this button\'s exact Title, AI directions, and session context.';
+        taskPrompt =
+          `CUSTOM AI BUTTON MODE — BUTTON TITLE: "${label}"\n` +
+          `Execute EXACTLY according to BOTH this button's Title above AND these exact AI directions for the button literally with 100% accuracy:\n<<<\n${exactDirections}\n>>>${extraAsk}\n\n` +
+          `Execution & Direct Page Placement Rules:\n` +
+          `- Return JSON matching schema { applyMode, lyrics }:\n` +
+          `  * Use applyMode = "append" BY DEFAULT whenever writing, adding, creating, or continuing new lyrics/lines/sections to go directly under the last line written (output ONLY the new lines in "lyrics" — do NOT repeat existing lyrics).\n` +
+          `  * Use applyMode = "replace_selection" ONLY when SELECTED TEXT is non-empty and the button directions ask to rewrite, change, edit, or replace the selected passage.\n` +
+          `  * Use applyMode = "replace_all" ONLY when the button directions ask to edit, rewrite, adjust, revise, remove, or restructure the existing song lyrics already written on the page (output the complete updated song text cleanly keeping unchanged lines & locked lines intact unless commanded otherwise).\n` +
+          `- ${lyrNote}\n` +
+          `- Use ALL Song Setup & session context (Audio References & 1-to-1 attached text, Image Reference, BPM & Key, Main Instrumental, Song Title) naturally as appropriate.`;
+      }
+
+      const multiSheetContextBlock = visibleSheets.length > 1
+        ? `DISPLAYED LYRICS SHEETS (${visibleSheets.length} VISIBLE SIDE-BY-SIDE — MINIMIZED SHEETS ARE EXCLUDED AND MUST NEVER BE MODIFIED):\n` +
+          visibleSheets
+            .map((s, idx) => {
+              const sid = String(s.id || `sheet-${idx + 1}`);
+              const sNum = Number(s.sheetNumber || idx + 1);
+              const posName =
+                visibleSheets.length === 2
+                  ? idx === 0
+                    ? 'Left'
+                    : 'Right'
+                  : idx === 0
+                  ? 'Left'
+                  : idx === 1
+                  ? 'Middle'
+                  : 'Right';
+              const isActive = sid === activeSheetId;
+              const sLocked = Array.isArray(s.lockedLines)
+                ? s.lockedLines.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+                : [];
+              const sSel = String(s.selectedText || '').trim();
+              const sText = String(s.lyricsText || '').trim();
+              return [
+                `- Sheet ${sNum} (sheetId="${sid}", Slot ${idx + 1} / ${posName})${isActive ? ' [ACTIVE / LAST CLICKED SHEET]' : ''}:`,
+                `  Locked Lines: ${sLocked.length ? sLocked.join(' | ') : '(none)'}`,
+                `  Selected Text: ${sSel || '(none)'}`,
+                `  Lyrics:\n${sText || '(empty)'}`,
+              ].join('\n');
+            })
+            .join('\n\n')
+        : '';
+
+      const multiSheetPromptRules =
+        visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom')
+          ? `\n- MULTI-SHEET TARGETING RULES (${visibleSheets.length} lyrics sheets are displayed):\n` +
+            `  * You may target ANY displayed sheet individually OR multiple/all displayed sheets at once using "sheetUpdates": [{ sheetId, applyMode, lyrics }].\n` +
+            `  * ONLY include sheets with sheetId in [${visibleSheets.map((s) => `"${String(s.id)}"`).join(', ')}]. NEVER touch minimized/hidden sheets.\n` +
+            `  * If the prompt explicitly names a sheet (e.g. "Sheet 1", "Sheet 2", "Sheet 3", "left sheet", "middle sheet", "right sheet", "first sheet", "second sheet", "third sheet") OR asks to edit/write across multiple/all displayed sheets, populate "sheetUpdates" for ONLY the requested sheet(s) AND put the primary sheet's text in "lyrics".\n` +
+            `  * If the prompt does NOT specify another sheet or multiple sheets, update ONLY the ACTIVE / LAST CLICKED sheet ("${activeSheetId}").`
+          : visibleSheets.length > 1
+          ? `\n- Target ONLY the ACTIVE / LAST CLICKED sheet ("${activeSheetId}") for this button action.`
+          : '';
+
+      const instSummaryLine = [
+        `Instrumental: ${instName}`,
+        instVibe ? `Acoustic Vibe${instLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${instVibe}` : '',
+        `Effective BPM: ${effBpm}${manualBpm ? ' (Manual Override Locked)' : detectedBpm ? ' (Auto-detected)' : ''} | Effective Key: ${effKey}${manualKey ? ' (Manual Override Locked)' : detectedKey ? ' (Auto-detected)' : ''}`,
+        instNotes ? `Attached Instrumental Reference Notes/Lyrics (LOCKED IN SESSION):\n<<<\n${instNotes}\n>>>` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const userCommandBlock = mode === 'prompt'
+        ? `USER PROMPT / COMMAND (100% LITERAL EXECUTION):\n${userInstruction || 'Write creative lyrics matching the session context.'}`
+        : isDefaultAction
+        ? `DEFAULT AI BUTTON ACTION: "${buttonLabel || mode}"\n(Execute ONLY the directions of this default AI button on the lyrics sheet without external prompt directions.)`
+        : buttonLabel
+        ? `CUSTOM AI BUTTON:\nTitle: "${buttonLabel}"${buttonInstruction ? `\nAI directions for the button: ${buttonInstruction}` : ''}`
+        : `USER PROMPT / COMMAND:\n${userInstruction || 'Keep it natural, rhyming, and singable.'}`;
+
+      const userPrompt = [
+        `SONG BRIEF:\nTitle: ${lockedTitle ? `${lockedTitle} (Locked)` : 'Untitled'}\nSubject: ${brief.subject || 'Not specified'}\nPerspective: ${brief.perspective || 'First person (I)'}\nEmotional Direction: ${brief.emotionalDirection || 'Not specified'}\nIntensity: ${emotionalIntensity}\nSyllables/line: ${syllableTarget || 'Flexible'}`,
+        `ACTIVE LYRICIST PERSONA(S):\n${lyricistBlock}${lyricistAudioBridge}`,
+        `INSTRUMENTAL CONTEXT:\n${instSummaryLine}`,
+        `AUDIO REFERENCES (1-TO-1 PER-FILE ATTRIBUTION & LOCKED TEXT):\n${refsBlock}`,
+        `ALBUM ARTWORK / IMAGE REFERENCE (APPLY AS VISUAL & VIBE INSPIRATION — NOTE CROPPED VIEW${imageParts.length > 1 ? '; image #1 is full upload, image #2 is active zoomed/cropped frame' : ''}):\n${imgBlock}`,
+        `LOCKED LINES FOR ACTIVE SHEET (DO NOT ALTER UNLESS PROMPT EXPLICITLY COMMANDS):\n${lockedLines.length ? lockedLines.join('\n') : '(none)'}`,
+        multiSheetContextBlock,
+        `${contextLabel} (ACTIVE SHEET "${activeSheetId}"):\n${contextBody || '(empty)'}`,
+        `SELECTED TEXT:\n${selectedText.trim() || '(none selected)'}`,
+        userCommandBlock,
+        `TASK:\n${taskPrompt}${multiSheetPromptRules}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        contents: {
+          parts: [...imageParts, { text: userPrompt }],
+        },
+        config: {
+          systemInstruction:
+            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#3 and every Audio Reference\'s exact 1-to-1 locked Attached Reference Lyrics/Text without ever mixing text between different Audio References), Album Artwork / Image Reference (visual image, description, user-locked description, and crop view), ALL Active Lyricist Personalities & References (when applied), All Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. When any AI button is clicked or prompt submitted, follow those exact button titles/directions literally with zero meta-commentary, returning clean lyrics directly for the lyrics sheet(s).',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          ...(isDirectMode
+            ? {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    applyMode: {
+                      type: Type.STRING,
+                      enum: ['append', 'replace_all', 'replace_selection'],
+                    },
+                    lyrics: {
+                      type: Type.STRING,
+                    },
+                    ...(visibleSheets.length > 1
+                      ? {
+                          sheetUpdates: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                sheetId: { type: Type.STRING },
+                                applyMode: {
+                                  type: Type.STRING,
+                                  enum: ['append', 'replace_all', 'replace_selection'],
+                                },
+                                lyrics: { type: Type.STRING },
+                              },
+                              required: ['sheetId', 'applyMode', 'lyrics'],
+                            },
+                          },
+                        }
+                      : {}),
+                  },
+                  required: ['applyMode', 'lyrics'],
+                },
+              }
+            : {}),
+        },
+      });
+
+      const rawOutput = (response?.text || '').trim();
+      if (!rawOutput) {
+        res.status(502).json({ error: 'Gemini returned empty lyric suggestions.' });
+        return;
+      }
+
+      if (isDirectMode) {
+        let applyMode: 'append' | 'replace_all' | 'replace_selection' =
+          (mode === 'rewrite' || mode === 'revise' || mode === 'shorten' || mode === 'emotion') && selectedText.trim()
+            ? 'replace_selection'
+            : (mode === 'rewrite' || mode === 'revise' || mode === 'shorten') && lyricsText.trim()
+            ? 'replace_all'
+            : lyricsText.trim()
+            ? 'append'
+            : 'replace_all';
+        let cleanLyrics = rawOutput;
+        const combinedCmd = `${userInstruction} ${buttonInstruction}`.trim();
+        const isExplicitEditAction =
+          mode === 'rewrite' ||
+          mode === 'revise' ||
+          mode === 'shorten' ||
+          mode === 'emotion' ||
+          /\b(change|edit|rewrite|revise|replace|adjust|remove|delete|fix|shorten|trim|condense|rework|rearrange|restructure|modify|update|polish|improve|redraft|swap|shift|clear|erase|whole song|entire song|existing lyrics)\b/i.test(
+            combinedCmd
+          );
+        let validatedSheetUpdates: Array<{ sheetId: string; applyMode: 'append' | 'replace_all' | 'replace_selection'; lyrics: string }> = [];
+        try {
+          let toParse = rawOutput.trim();
+          if (toParse.startsWith('```')) {
+            toParse = toParse.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+          }
+          const parsed = JSON.parse(toParse);
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.lyrics === 'string' && parsed.lyrics.trim()) {
+              cleanLyrics = parsed.lyrics.trim();
+            }
+            const candidateMode = String(parsed.applyMode || '').toLowerCase();
+            if (!lyricsText.trim()) {
+              applyMode = 'replace_all';
+            } else if (candidateMode === 'replace_all') {
+              const firstExistingContent = lyricsText
+                .split(/\r?\n/)
+                .map((ln) => ln.trim())
+                .find((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
+              const droppedExisting = Boolean(
+                firstExistingContent && !cleanLyrics.toLowerCase().includes(firstExistingContent.toLowerCase())
+              );
+              if (
+                selectedText.trim() &&
+                (mode === 'rewrite' || mode === 'revise' || mode === 'shorten' || mode === 'emotion') &&
+                droppedExisting
+              ) {
+                applyMode = 'replace_selection';
+              } else if (!lyricsText.trim() || isExplicitEditAction || !droppedExisting) {
+                applyMode = 'replace_all';
+              } else {
+                applyMode = 'append';
+              }
+            } else if (candidateMode === 'replace_selection' && selectedText.trim()) {
+              applyMode = 'replace_selection';
+            } else if (candidateMode === 'append') {
+              if (
+                selectedText.trim() &&
+                (mode === 'rewrite' || mode === 'revise' || mode === 'shorten')
+              ) {
+                applyMode = 'replace_selection';
+              } else {
+                applyMode = lyricsText.trim() ? 'append' : 'replace_all';
+              }
+            }
+
+            if (visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom') && Array.isArray(parsed.sheetUpdates)) {
+              const visibleMap = new Map(visibleSheets.map((s) => [String(s.id), s]));
+              for (const u of parsed.sheetUpdates) {
+                if (!u || typeof u !== 'object') continue;
+                const sid = String(u.sheetId || '').trim();
+                const targetSheet = visibleMap.get(sid);
+                const uLyrics = typeof u.lyrics === 'string' ? u.lyrics.trim() : '';
+                if (!targetSheet || !uLyrics) continue;
+                const targetExisting = String(targetSheet.lyricsText || '');
+                const targetSel = String(targetSheet.selectedText || '').trim();
+                const rawMode = String(u.applyMode || 'append').toLowerCase();
+                let resolvedMode: 'append' | 'replace_all' | 'replace_selection' = 'append';
+                if (!targetExisting.trim()) {
+                  resolvedMode = 'replace_all';
+                } else if (rawMode === 'replace_selection' && targetSel) {
+                  resolvedMode = 'replace_selection';
+                } else if (rawMode === 'replace_all') {
+                  resolvedMode = 'replace_all';
+                } else {
+                  resolvedMode = 'append';
+                }
+                validatedSheetUpdates.push({
+                  sheetId: sid,
+                  applyMode: resolvedMode,
+                  lyrics: uLyrics.replace(/^"(.*)"$/s, '$1').trim(),
+                });
+              }
+            }
+          }
+        } catch {
+          cleanLyrics = rawOutput.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        }
+
+        // Clean any outermost wrapping quotes if present
+        if (cleanLyrics.startsWith('"') && cleanLyrics.endsWith('"') && cleanLyrics.length > 2) {
+          cleanLyrics = cleanLyrics.slice(1, -1).trim();
+        }
+
+        res.json({
+          text: cleanLyrics,
+          suggestions: [cleanLyrics],
+          applyMode,
+          ...(validatedSheetUpdates.length ? { sheetUpdates: validatedSheetUpdates } : {}),
+          model: modelUsed,
+          elapsedMs: Date.now() - started,
+        });
+        return;
+      }
+    } catch (err) {
+      res.status(502).json({
+        error: `Lyric generation failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.get('/api/bundle-manifest', (_req, res) => {
+    try {
+      const files = collectBundleFiles(WINDOWS_APP_DIR).map((entry) => ({
+        path: entry.relPath.replace(/^SongwriterAI\//, ''),
+        bytes: entry.data.length,
+      }));
+      const totalBytes = files.reduce((acc, f) => acc + f.bytes, 0);
+      res.json({ files, totalBytes });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  app.get('/api/file', (req, res) => {
+    const rel = String(req.query.path || '').replace(/^\/+/, '');
+    if (!rel || rel.includes('..')) {
+      res.status(400).json({ error: 'Invalid file path' });
+      return;
+    }
+    const target = path.resolve(WINDOWS_APP_DIR, rel);
+    if (!target.startsWith(WINDOWS_APP_DIR + path.sep) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      res.status(404).json({ error: 'File not found' });
+      return;
+    }
+    res.json({
+      path: rel,
+      content: fs.readFileSync(target, 'utf8'),
+    });
+  });
+
+  app.get('/api/export-source-review', (_req, res) => {
+    try {
+      const text = buildSourceReviewText();
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="SongwriterAI-Source-Review.txt"');
+      res.setHeader('Content-Length', String(Buffer.byteLength(text, 'utf8')));
+      res.send(text);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to export source review: ${String(err)}` });
+    }
+  });
+
+  app.get('/api/download-bundle', (_req, res) => {
+    try {
+      const entries = collectBundleFiles(WINDOWS_APP_DIR);
+      const zipBuf = buildZipBuffer(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="SongwriterAI-Milestone1.zip"');
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to package bundle: ${String(err)}` });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SongwriterAI companion server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

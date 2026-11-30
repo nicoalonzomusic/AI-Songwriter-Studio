@@ -1,0 +1,245 @@
+@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+
+REM Resolve root directory relative to this script (handles spaces)
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+
+set "PINNED_LLAMA_ZIP=llama-b12628-bin-win-cpu-x64.zip"
+set "SETUP_FAILED=0"
+
+echo ============================================================
+echo   SongwriterAI - Milestone 1 Offline Setup (D: Drive Only)
+echo ============================================================
+echo.
+echo Script Root: "%ROOT%"
+echo.
+
+REM 1. Strict D: drive checks (never silently fall back to C:)
+if not exist "D:\" (
+    echo [ERROR] D:\ drive was not found on this PC.
+    echo SongwriterAI requires D:\ because C:\ has limited space.
+    echo Aborting without writing any files to C:\.
+    pause
+    exit /b 1
+)
+
+for %%I in ("%ROOT%") do set "ROOT_DRIVE=%%~dI"
+if /I not "%ROOT_DRIVE%"=="D:" (
+    echo [ERROR] This folder is currently on %ROOT_DRIVE%, not D:.
+    echo Please move this folder to D:\SongwriterAI and run SETUP.bat again.
+    echo Aborting without writing to %ROOT_DRIVE%.
+    pause
+    exit /b 1
+)
+
+REM 2. Check D: writability and free space before creating or extracting anything
+set "PROBE_DIR=%ROOT%\temp"
+if not exist "%PROBE_DIR%" mkdir "%PROBE_DIR%" 2>nul
+if errorlevel 1 (
+    echo [ERROR] Could not create "%PROBE_DIR%" on D:. Check drive permissions.
+    pause
+    exit /b 1
+)
+
+echo probe > "%PROBE_DIR%\_write_probe.tmp" 2>nul
+if errorlevel 1 (
+    echo [ERROR] D: drive is not writable at "%PROBE_DIR%".
+    pause
+    exit /b 1
+)
+del /q "%PROBE_DIR%\_write_probe.tmp" >nul 2>&1
+
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "[math]::Floor(([System.IO.DriveInfo]::new('D')).AvailableFreeSpace / 1GB)"`) do set "FREE_GB=%%S"
+if "%FREE_GB%"=="" (
+    echo [ERROR] Could not determine free space on D:.
+    pause
+    exit /b 1
+)
+
+echo D: Drive Status: Exists and writable
+echo D: Free Space  : %FREE_GB% GB available
+echo.
+echo Milestone 1 Storage Estimate:
+echo   - Downloaded files (in downloads\) : ~2.56 GB
+echo   - Installed runtime + model weights   : ~2.68 GB
+echo   - Temp, caches, and project headroom  : ~3.00 GB
+echo   - Minimum required free space         :  8.00 GB
+echo.
+echo Unavoidable C: Drive Activity (Windows OS behavior):
+echo   - Windows OS pagefile/virtual memory and hardware drivers
+echo   - Edge/Chrome browser profile and media playback buffer
+echo   - Windows USB/MTP transfer buffer when copying from phone
+echo   - Application-managed files, caches, and temp stay on D:\SongwriterAI
+echo.
+
+if %FREE_GB% LSS 8 (
+    echo [ERROR] Less than 8 GB free on D: (%FREE_GB% GB available).
+    echo Free at least 8 GB on D: and run SETUP.bat again.
+    pause
+    exit /b 1
+)
+
+set /p "CONFIRM=Proceed with Milestone 1 folder and runtime setup on D:? [Y/N]: "
+if /I not "%CONFIRM%"=="Y" (
+    echo Setup cancelled by user. No runtimes extracted.
+    pause
+    exit /b 1
+)
+
+REM 3. Create D:\SongwriterAI folder structure
+echo.
+echo [1/4] Creating SongwriterAI folders on D:...
+for %%D in (app runtime runtime\python runtime\llama models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+    if not exist "%ROOT%\%%D" (
+        mkdir "%ROOT%\%%D"
+        if errorlevel 1 (
+            echo [ERROR] Failed to create "%ROOT%\%%D".
+            pause
+            exit /b 1
+        )
+    )
+)
+
+REM 4. Scope cache and temp env vars strictly to D: for this process
+set "TEMP=%ROOT%\temp"
+set "TMP=%ROOT%\temp"
+set "PIP_CACHE_DIR=%ROOT%\cache\pip"
+set "HF_HOME=%ROOT%\cache\huggingface"
+set "TORCH_HOME=%ROOT%\cache\torch"
+set "LLAMA_CACHE=%ROOT%\cache\llama"
+set "PYTHONPYCACHEPREFIX=%ROOT%\cache\pycache"
+
+REM 5. Extract and validate Python 3.12 x86_64 Windows runtime (no arbitrary architectures)
+echo.
+echo [2/4] Checking Python 3.12 x86_64 Windows runtime...
+set "PY_EXE=%ROOT%\runtime\python\python.exe"
+if not exist "%PY_EXE%" (
+    set "PY_ARCHIVE="
+    set "PY_COUNT=0"
+    for %%F in ("%ROOT%\downloads\cpython-3.12.*-x86_64-pc-windows-msvc-install_only.tar.gz") do (
+        set "PY_ARCHIVE=%%~fF"
+        set /a PY_COUNT+=1
+    )
+    if !PY_COUNT! EQU 0 (
+        echo [FAIL] Exact Python 3.12 Windows x86_64 archive not found in "%ROOT%\downloads\".
+        echo Expected: cpython-3.12.*-x86_64-pc-windows-msvc-install_only.tar.gz
+        echo Source  : https://github.com/astral-sh/python-build-standalone/releases
+        set "SETUP_FAILED=1"
+    ) else if !PY_COUNT! GTR 1 (
+        echo [FAIL] Multiple matching Python archives found in "%ROOT%\downloads\". Keep only one valid Python 3.12 x86_64 archive.
+        set "SETUP_FAILED=1"
+    ) else (
+        echo Extracting "!PY_ARCHIVE!" to "%ROOT%\runtime"...
+        tar -xf "!PY_ARCHIVE!" -C "%ROOT%\runtime"
+        if errorlevel 1 (
+            echo [FAIL] Failed to extract Python archive.
+            set "SETUP_FAILED=1"
+        )
+    )
+)
+
+if exist "%PY_EXE%" (
+    "%PY_EXE%" -c "import sys, platform; assert sys.version_info[:2]==(3,12), f'Expected 3.12, got {sys.version}'; assert platform.machine().lower() in ('amd64','x86_64'), f'Expected x64, got {platform.machine()}'; assert sys.maxsize > 2**32, 'Expected 64-bit Python'"
+    if errorlevel 1 (
+        echo [FAIL] Python runtime failed 3.12 x86_64 validation at "%PY_EXE%".
+        set "SETUP_FAILED=1"
+    ) else (
+        echo [OK] Verified Python 3.12 x86_64 at "%PY_EXE%".
+    )
+) else (
+    echo [FAIL] Expected Python executable missing: "%PY_EXE%".
+    set "SETUP_FAILED=1"
+)
+
+REM 6. Extract and validate pinned llama.cpp Windows x64 CPU release (no arbitrary ZIPs)
+echo.
+echo [3/4] Checking pinned llama.cpp Windows x64 CPU release (%PINNED_LLAMA_ZIP%)...
+set "LLAMA_EXE="
+for /r "%ROOT%\runtime\llama" %%F in (llama-server.exe) do set "LLAMA_EXE=%%~fF"
+if "!LLAMA_EXE!"=="" (
+    set "LLAMA_ARCHIVE=%ROOT%\downloads\%PINNED_LLAMA_ZIP%"
+    if not exist "!LLAMA_ARCHIVE!" (
+        echo [FAIL] Required pinned llama.cpp release not found:
+        echo   "!LLAMA_ARCHIVE!"
+        echo Do not rename or substitute arbitrary ZIPs.
+        echo Source: https://github.com/ggml-org/llama.cpp/releases/download/b12628/%PINNED_LLAMA_ZIP%
+        set "SETUP_FAILED=1"
+    ) else (
+        echo Extracting "!LLAMA_ARCHIVE!" to "%ROOT%\runtime\llama"...
+        powershell -NoProfile -Command "Expand-Archive -LiteralPath '!LLAMA_ARCHIVE!' -DestinationPath '%ROOT%\runtime\llama' -Force"
+        if errorlevel 1 (
+            echo [FAIL] Failed to extract "%PINNED_LLAMA_ZIP%".
+            set "SETUP_FAILED=1"
+        ) else (
+            for /r "%ROOT%\runtime\llama" %%F in (llama-server.exe) do set "LLAMA_EXE=%%~fF"
+        )
+    )
+)
+
+if "!LLAMA_EXE!"=="" (
+    echo [FAIL] Expected executable llama-server.exe not found inside "%ROOT%\runtime\llama".
+    set "SETUP_FAILED=1"
+) else (
+    REM Verify PE64 (0x8664 AMD64) machine header if Python is available
+    if exist "%PY_EXE%" (
+        "%PY_EXE%" -c "import struct; d=open(r'!LLAMA_EXE!','rb').read(4096); pe=struct.unpack_from('<I',d,60)[0]; m=struct.unpack_from('<H',d,pe+4)[0]; assert d[:2]==b'MZ' and m==0x8664, f'Unexpected PE machine 0x{m:x}'"
+        if errorlevel 1 (
+            echo [FAIL] llama-server.exe failed Windows x64 PE binary validation.
+            set "SETUP_FAILED=1"
+        ) else (
+            echo [OK] Verified Windows x64 llama-server.exe at "!LLAMA_EXE!".
+        )
+    ) else (
+        echo [OK] Found llama-server.exe at "!LLAMA_EXE!".
+    )
+)
+
+REM 7. Place model and record SHA-256 checksum (never claim integrity verified without trusted expected hash)
+echo.
+echo [4/4] Checking Qwen3-4B Q4_K_M GGUF model...
+set "MODEL_TARGET=%ROOT%\models\Qwen3-4B-Q4_K_M.gguf"
+if not exist "%MODEL_TARGET%" (
+    if exist "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf" (
+        echo Moving Qwen3-4B-Q4_K_M.gguf from downloads\ to models\...
+        move /Y "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf" "%MODEL_TARGET%" >nul
+        if errorlevel 1 (
+            echo [FAIL] Could not move model file to "%MODEL_TARGET%".
+            set "SETUP_FAILED=1"
+        )
+    )
+)
+
+if exist "%MODEL_TARGET%" (
+    echo Computing local SHA-256 checksum (takes ~15 seconds)...
+    for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash -LiteralPath '%MODEL_TARGET%' -Algorithm SHA256).Hash"`) do set "MODEL_HASH=%%H"
+    if "!MODEL_HASH!"=="" (
+        echo [FAIL] Failed to compute SHA-256 checksum for "%MODEL_TARGET%".
+        set "SETUP_FAILED=1"
+    ) else (
+        powershell -NoProfile -Command "$manifest = Get-Content -LiteralPath '%ROOT%\manifests\models.json' -Raw | ConvertFrom-Json; $expected = $manifest.default_lyric_model.expected_sha256; $verified = $false; $status = 'checksum recorded; integrity not verified'; if ($expected -and ($expected -ne '')) { if ($expected.ToUpper() -eq '!MODEL_HASH!'.ToUpper()) { $verified = $true; $status = 'integrity verified' } else { Write-Error 'Model SHA-256 mismatch against expected_sha256 in manifests/models.json'; exit 2 } }; $obj = @{ filename='Qwen3-4B-Q4_K_M.gguf'; sha256='!MODEL_HASH!'; expected_sha256=$expected; verified_against_expected=$verified; status=$status; bytes=(Get-Item -LiteralPath '%MODEL_TARGET%').Length; recorded_at=(Get-Date).ToString('o') }; $obj | ConvertTo-Json | Set-Content -LiteralPath '%ROOT%\logs\model_integrity.json' -Encoding UTF8; Write-Host ('[INFO] Model status: ' + $status + ' (SHA-256: !MODEL_HASH!)')"
+        if errorlevel 1 (
+            echo [FAIL] Model checksum verification failed.
+            set "SETUP_FAILED=1"
+        )
+    )
+) else (
+    echo [FAIL] Model not found at "%MODEL_TARGET%" or "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf".
+    echo Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+    set "SETUP_FAILED=1"
+)
+
+echo.
+if "%SETUP_FAILED%"=="1" (
+    echo ============================================================
+    echo   [FAIL] Setup did NOT complete. Fix the errors above.
+    echo ============================================================
+    pause
+    exit /b 1
+)
+
+echo ============================================================
+echo   [OK] Milestone 1 setup ready. Next step: run CHECK_APP.bat
+echo ============================================================
+pause
+exit /b 0

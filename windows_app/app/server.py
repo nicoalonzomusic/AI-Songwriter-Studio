@@ -1,0 +1,883 @@
+"""Local HTTP server for SongwriterAI bound strictly to 127.0.0.1."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import signal
+import sys
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from .config import (
+    AppPaths,
+    MAX_AUDIO_UPLOAD_BYTES,
+    SERVER_HOST,
+    SERVER_PORT,
+    apply_process_cache_env,
+)
+from .diagnostics import collect_diagnostics, format_text_report
+from .llama_manager import LlamaError, LlamaServerManager, build_lyric_messages
+from .project_store import ProjectError, ProjectStore
+
+
+def build_source_review_text(root: Path) -> str:
+    """Build a single plain-text source review excluding models, binaries, media, and secrets."""
+    include_files: list[Path] = []
+    excluded_dirs = {
+        "models",
+        "runtime",
+        "env",
+        "cache",
+        "temp",
+        "logs",
+        "projects",
+        "downloads",
+        "__pycache__",
+        ".git",
+    }
+    allowed_exts = {".py", ".bat", ".md", ".json", ".html", ".css", ".js", ".txt"}
+
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part in excluded_dirs for part in rel.parts):
+            continue
+        if p.name == ".gitignore" or p.suffix.lower() in allowed_exts:
+            include_files.append(rel)
+
+    out: list[str] = [
+        "SONGWRITERAI - PLAIN-TEXT SOURCE REVIEW EXPORT",
+        "=" * 80,
+        "Excludes models, executables, runtime archives, caches, logs, user projects, and media.",
+        "",
+        "FILE TREE:",
+    ]
+    for rel in include_files:
+        out.append(f"  - {rel.as_posix()}")
+    out.append("")
+
+    for rel in include_files:
+        out.append("=" * 80)
+        out.append(f"FILE: {rel.as_posix()}")
+        out.append("=" * 80)
+        try:
+            out.append((root / rel).read_text(encoding="utf-8"))
+        except Exception as exc:
+            out.append(f"[Unreadable file: {exc}]")
+        out.append("")
+
+    return "\n".join(out)
+
+
+class SongwriterAppContext:
+    def __init__(self, paths: AppPaths, llama_mgr: LlamaServerManager | None = None) -> None:
+        self.paths = paths
+        self.paths.ensure_managed_dirs()
+        apply_process_cache_env(self.paths)
+        self.store = ProjectStore(self.paths)
+        self.llama = llama_mgr or LlamaServerManager(self.paths)
+
+
+def create_handler(ctx: SongwriterAppContext):
+    class SongwriterHandler(BaseHTTPRequestHandler):
+        server_version = "SongwriterAI/0.2"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            log_file = ctx.paths.logs_dir / "app_server.log"
+            try:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(f"{self.address_string()} - {fmt % args}\n")
+            except OSError:
+                pass
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self, max_bytes: int = 16 * 1024 * 1024) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > max_bytes:
+                raise ProjectError("Invalid request body size.")
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise ProjectError("Malformed JSON request body.") from exc
+            if not isinstance(data, dict):
+                raise ProjectError("JSON body must be an object.")
+            return data
+
+        def _serve_static(self, rel_path: str) -> None:
+            clean = rel_path.lstrip("/") or "index.html"
+            target = (ctx.paths.static_dir / clean).resolve()
+            try:
+                target.relative_to(ctx.paths.static_dir.resolve())
+            except ValueError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+
+            if not target.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
+            ctype, _ = mimetypes.guess_type(str(target))
+            data = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _serve_audio_with_range(self, file_path: Path) -> None:
+            size = file_path.stat().st_size
+            ctype, _ = mimetypes.guess_type(str(file_path))
+            if not ctype:
+                ext = file_path.suffix.lower()
+                ctype = {
+                    ".mp3": "audio/mpeg",
+                    ".wav": "audio/wav",
+                    ".m4a": "audio/mp4",
+                    ".m4b": "audio/mp4",
+                    ".m4r": "audio/mp4",
+                    ".alac": "audio/mp4",
+                    ".flac": "audio/flac",
+                    ".ogg": "audio/ogg",
+                    ".oga": "audio/ogg",
+                    ".opus": "audio/opus",
+                    ".aac": "audio/aac",
+                    ".aiff": "audio/aiff",
+                    ".aif": "audio/aiff",
+                    ".webm": "audio/webm",
+                    ".mka": "audio/x-matroska",
+                    ".wma": "audio/x-ms-wma",
+                    ".caf": "audio/x-caf",
+                    ".amr": "audio/amr",
+                    ".ac3": "audio/ac3",
+                    ".mp2": "audio/mpeg",
+                    ".mid": "audio/midi",
+                    ".midi": "audio/midi",
+                }.get(ext, "application/octet-stream")
+
+            range_hdr = self.headers.get("Range")
+            if range_hdr:
+                match = re.match(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+                if match:
+                    start_str, end_str = match.groups()
+                    start = int(start_str) if start_str else 0
+                    end = int(end_str) if end_str else size - 1
+                    end = min(end, size - 1)
+                    if start >= size or start > end:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                    chunk_len = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(chunk_len))
+                    self.end_headers()
+                    with open(file_path, "rb") as fh:
+                        fh.seek(start)
+                        remaining = chunk_len
+                        while remaining > 0:
+                            buf = fh.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                    return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(file_path, "rb") as fh:
+                while True:
+                    buf = fh.read(65536)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "root": str(ctx.paths.root)})
+                return
+
+            if path == "/api/diagnostics":
+                diag = collect_diagnostics(ctx.paths, ctx.llama)
+                diag["text_report"] = format_text_report(diag)
+                self._send_json(200, diag)
+                return
+
+            if path == "/api/source-review":
+                text = build_source_review_text(ctx.paths.root)
+                raw = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="SongwriterAI-Source-Review.txt"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/projects":
+                self._send_json(200, {"projects": ctx.store.list_projects()})
+                return
+
+            if path == "/api/lyricists":
+                self._send_json(200, {"lyricists": ctx.store.list_lyricists()})
+                return
+
+            if path == "/api/lyricist-references":
+                self._send_json(200, {"references": ctx.store.list_reference_items()})
+                return
+
+            if path == "/api/custom-buttons":
+                self._send_json(200, {"buttons": ctx.store.list_custom_buttons()})
+                return
+
+            m_lyr_media = re.fullmatch(r"/api/lyricist-references/media/([^/]+)", path)
+            if m_lyr_media:
+                try:
+                    fname = unquote(m_lyr_media.group(1))
+                    media_path = ctx.store.resolve_lyricist_media_path(fname)
+                    ctype, _ = mimetypes.guess_type(str(media_path))
+                    if not ctype:
+                        ext = media_path.suffix.lower()
+                        ctype = {
+                            ".jpg": "image/jpeg",
+                            ".jpeg": "image/jpeg",
+                            ".png": "image/png",
+                            ".webp": "image/webp",
+                            ".gif": "image/gif",
+                            ".svg": "image/svg+xml",
+                            ".bmp": "image/bmp",
+                            ".avif": "image/avif",
+                            ".ico": "image/x-icon",
+                            ".tif": "image/tiff",
+                            ".tiff": "image/tiff",
+                        }.get(ext, "application/octet-stream")
+                    size = media_path.stat().st_size
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(media_path, "rb") as fh:
+                        while True:
+                            buf = fh.read(65536)
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_proj = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)", path)
+            if m_proj:
+                try:
+                    self._send_json(200, ctx.store.load_project(m_proj.group(1)))
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_audio = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/instrumental", path)
+            if m_audio:
+                try:
+                    audio_path = ctx.store.resolve_instrumental_path(m_audio.group(1))
+                    self._serve_audio_with_range(audio_path)
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_ref_audio = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references/([A-Za-z0-9_-]+)", path)
+            if m_ref_audio:
+                try:
+                    ref_path = ctx.store.resolve_reference_path(m_ref_audio.group(1), m_ref_audio.group(2))
+                    self._serve_audio_with_range(ref_path)
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_img = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/image", path)
+            if m_img:
+                try:
+                    img_path, stored_ctype = ctx.store.resolve_image_reference_path(m_img.group(1))
+                    ctype, _ = mimetypes.guess_type(str(img_path))
+                    if not ctype:
+                        ext = img_path.suffix.lower()
+                        ctype = {
+                            ".jpg": "image/jpeg",
+                            ".jpeg": "image/jpeg",
+                            ".png": "image/png",
+                            ".webp": "image/webp",
+                            ".gif": "image/gif",
+                            ".svg": "image/svg+xml",
+                            ".bmp": "image/bmp",
+                            ".avif": "image/avif",
+                            ".ico": "image/x-icon",
+                            ".tif": "image/tiff",
+                            ".tiff": "image/tiff",
+                        }.get(ext, stored_ctype or "application/octet-stream")
+                    size = img_path.stat().st_size
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(img_path, "rb") as fh:
+                        while True:
+                            buf = fh.read(65536)
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_export = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/export", path)
+            if m_export:
+                try:
+                    text = ctx.store.export_plain_text(m_export.group(1))
+                    raw = text.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{m_export.group(1)}.txt"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except ProjectError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            if path == "/" or path in ("/index.html", "/styles.css", "/app.js"):
+                self._serve_static("index.html" if path == "/" else path.lstrip("/"))
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/projects":
+                try:
+                    body = self._read_json_body()
+                    created = ctx.store.create_project(str(body.get("title") or ""))
+                    self._send_json(201, created)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/lyricists":
+                try:
+                    body = self._read_json_body()
+                    ref_list = body.get("referenceLyrics")
+                    created = ctx.store.create_lyricist(
+                        str(body.get("name") or ""),
+                        str(body.get("sampleLyrics") or ""),
+                        str(body.get("styleNotes") or ""),
+                        personality=str(body.get("personality") or ""),
+                        reference_lyrics=ref_list if isinstance(ref_list, list) else None,
+                    )
+                    self._send_json(201, created)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/lyricist-references":
+                try:
+                    body = self._read_json_body()
+                    created = ctx.store.create_reference_item(body)
+                    self._send_json(201, created)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/custom-buttons":
+                try:
+                    body = self._read_json_body()
+                    created = ctx.store.create_custom_button(
+                        str(body.get("label") or ""),
+                        str(body.get("instruction") or ""),
+                    )
+                    self._send_json(201, created)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/lyricist-references/upload":
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise ProjectError("Empty upload body.")
+                    if length > 50 * 1024 * 1024:
+                        raise ProjectError("Reference file exceeds 50 MB limit.")
+                    filename = unquote(self.headers.get("X-Filename") or "reference.txt")
+                    file_ctype = self.headers.get("X-File-Type") or self.headers.get("Content-Type") or ""
+                    raw_analysis = self.headers.get("X-Image-Analysis")
+                    client_analysis = None
+                    if raw_analysis:
+                        try:
+                            client_analysis = json.loads(unquote(raw_analysis))
+                        except Exception:
+                            client_analysis = None
+                    raw = self.rfile.read(length)
+                    created = ctx.store.ingest_uploaded_reference_file(
+                        filename,
+                        raw,
+                        content_type=file_ctype,
+                        client_analysis=client_analysis,
+                    )
+                    self._send_json(201, created)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_upload = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/instrumental", path)
+            if m_upload:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise ProjectError("Empty upload body.")
+                    if length > MAX_AUDIO_UPLOAD_BYTES:
+                        raise ProjectError("Audio file exceeds the 200 MB limit.")
+                    filename = unquote(self.headers.get("X-Filename") or "instrumental.wav")
+                    audio_ctype = self.headers.get("X-Audio-Type") or self.headers.get("Content-Type") or ""
+                    raw_analysis = self.headers.get("X-Instrumental-Analysis")
+                    client_analysis = None
+                    if raw_analysis:
+                        try:
+                            client_analysis = json.loads(unquote(raw_analysis))
+                        except Exception:
+                            client_analysis = None
+                    raw = self.rfile.read(length)
+                    updated = ctx.store.attach_instrumental(
+                        m_upload.group(1),
+                        filename,
+                        raw,
+                        content_type=audio_ctype,
+                        client_analysis=client_analysis,
+                    )
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_ref_upload = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references", path)
+            if m_ref_upload:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise ProjectError("Empty upload body.")
+                    if length > MAX_AUDIO_UPLOAD_BYTES:
+                        raise ProjectError("Audio file exceeds the 200 MB limit.")
+                    filename = unquote(self.headers.get("X-Filename") or "reference.wav")
+                    audio_ctype = self.headers.get("X-Audio-Type") or self.headers.get("Content-Type") or ""
+                    raw_analysis = self.headers.get("X-Reference-Analysis")
+                    client_analysis = None
+                    if raw_analysis:
+                        try:
+                            client_analysis = json.loads(unquote(raw_analysis))
+                        except Exception:
+                            client_analysis = None
+                    raw = self.rfile.read(length)
+                    updated = ctx.store.attach_audio_reference(
+                        m_ref_upload.group(1),
+                        filename,
+                        raw,
+                        content_type=audio_ctype,
+                        client_analysis=client_analysis,
+                    )
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_img_upload = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/image", path)
+            if m_img_upload:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise ProjectError("Empty image upload body.")
+                    filename = unquote(self.headers.get("X-Filename") or "artwork.png")
+                    img_ctype = self.headers.get("X-Image-Type") or self.headers.get("Content-Type") or ""
+                    raw_analysis = self.headers.get("X-Image-Analysis")
+                    client_analysis = None
+                    if raw_analysis:
+                        try:
+                            client_analysis = json.loads(unquote(raw_analysis))
+                        except Exception:
+                            client_analysis = None
+                    updated = ctx.store.attach_image_reference_stream(
+                        m_img_upload.group(1),
+                        filename,
+                        self.rfile,
+                        length,
+                        content_type=img_ctype,
+                        client_analysis=client_analysis,
+                    )
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/lyrics/generate":
+                try:
+                    body = self._read_json_body()
+                    num_alts = max(1, min(3, int(body.get("numAlternatives") or 1)))
+                    audio_refs = body.get("audioReferences")
+                    image_ref = body.get("imageReference")
+                    inst_meta = body.get("instrumental")
+                    active_lyricist_id = body.get("activeLyricistId")
+                    active_lyricist_ids = body.get("activeLyricistIds")
+                    lyricist_obj = body.get("lyricist") if isinstance(body.get("lyricist"), dict) else None
+                    lyricists_list = [x for x in (body.get("lyricists") or []) if isinstance(x, dict)] if isinstance(body.get("lyricists"), list) else []
+                    visible_sheets = [
+                        s
+                        for s in (body.get("visibleSheets") or [])
+                        if isinstance(s, dict) and not s.get("minimized") and s.get("id")
+                    ][:3]
+                    active_sheet_id = str(body.get("activeSheetId") or (visible_sheets[0]["id"] if visible_sheets else "sheet-1")).strip()
+                    if body.get("projectId"):
+                        try:
+                            proj_data = ctx.store.load_project(str(body["projectId"]))
+                            stored_refs = proj_data.get("audioReferences") or []
+                            if not audio_refs:
+                                audio_refs = stored_refs
+                            elif isinstance(audio_refs, list) and stored_refs:
+                                stored_by_id = {
+                                    str(r.get("id") or ""): r
+                                    for r in stored_refs
+                                    if isinstance(r, dict) and r.get("id")
+                                }
+                                merged_refs = []
+                                for inc in audio_refs:
+                                    if not isinstance(inc, dict):
+                                        continue
+                                    rid = str(inc.get("id") or "")
+                                    st_ref = stored_by_id.get(rid)
+                                    if st_ref:
+                                        comb = dict(st_ref)
+                                        if "lyricsText" in inc:
+                                            comb["lyricsText"] = inc["lyricsText"]
+                                        if "userLockedVibe" in inc:
+                                            comb["userLockedVibe"] = bool(inc["userLockedVibe"])
+                                        if isinstance(inc.get("analysis"), dict):
+                                            st_an = dict(st_ref.get("analysis") or {})
+                                            st_an.update(inc["analysis"])
+                                            comb["analysis"] = st_an
+                                        elif inc.get("vibeSummary"):
+                                            st_an = dict(st_ref.get("analysis") or {})
+                                            st_an["vibeSummary"] = inc["vibeSummary"]
+                                            comb["analysis"] = st_an
+                                        merged_refs.append(comb)
+                                    else:
+                                        merged_refs.append(inc)
+                                audio_refs = merged_refs
+                            stored_img = proj_data.get("imageReference")
+                            if not image_ref:
+                                image_ref = stored_img
+                            elif isinstance(stored_img, dict) and isinstance(image_ref, dict):
+                                merged_img = dict(stored_img)
+                                if isinstance(image_ref.get("crop"), dict):
+                                    merged_img["crop"] = image_ref["crop"]
+                                if not stored_img.get("userLockedDescription") and isinstance(image_ref.get("analysis"), dict):
+                                    merged_analysis = dict(stored_img.get("analysis") or {})
+                                    if image_ref["analysis"].get("description"):
+                                        merged_analysis["description"] = image_ref["analysis"]["description"]
+                                    merged_img["analysis"] = merged_analysis
+                                image_ref = merged_img
+                            if "activeLyricistIds" not in body and "activeLyricistId" not in body:
+                                active_lyricist_ids = proj_data.get("activeLyricistIds") or []
+                                active_lyricist_id = proj_data.get("activeLyricistId")
+                            if not isinstance(inst_meta, dict) or not inst_meta:
+                                inst_meta = proj_data.get("instrumental") or {}
+                            else:
+                                stored_inst = proj_data.get("instrumental") or {}
+                                merged_inst = dict(stored_inst)
+                                merged_inst.update(inst_meta)
+                                if stored_inst.get("userLockedVibe") and not inst_meta.get("userLockedVibe") and stored_inst.get("vibeSummary"):
+                                    merged_inst["vibeSummary"] = stored_inst["vibeSummary"]
+                                    merged_inst["userLockedVibe"] = True
+                                inst_meta = merged_inst
+                        except ProjectError:
+                            audio_refs = audio_refs or []
+
+                    candidate_ids: list[str] = []
+                    if isinstance(active_lyricist_ids, list):
+                        for lid in active_lyricist_ids:
+                            s = str(lid or "").strip()
+                            if s and s not in candidate_ids:
+                                candidate_ids.append(s)
+                    if active_lyricist_id:
+                        s = str(active_lyricist_id).strip()
+                        if s and s not in candidate_ids:
+                            candidate_ids.append(s)
+
+                    resolved_lyricists: list[dict[str, Any]] = []
+                    for lid in candidate_ids:
+                        stored_lyr = ctx.store.get_lyricist(lid)
+                        if stored_lyr:
+                            resolved_lyricists.append(stored_lyr)
+                    if resolved_lyricists:
+                        lyricist_obj = resolved_lyricists[0]
+                    elif lyricists_list:
+                        resolved_lyricists = lyricists_list
+                        lyricist_obj = resolved_lyricists[0]
+
+                    messages = build_lyric_messages(
+                        mode=str(body.get("mode") or "continue"),
+                        brief=body.get("brief") or {},
+                        lyrics_text=str(body.get("lyricsText") or ""),
+                        prior_context=str(body.get("priorContext") or ""),
+                        selected_text=str(body.get("selectedText") or ""),
+                        locked_lines=body.get("lockedLines") or [],
+                        num_alternatives=num_alts,
+                        section_name=str(body.get("sectionName") or "Verse"),
+                        lines=body.get("lines") or None,
+                        selected_indices=[int(i) for i in (body.get("selectedIndices") or [])],
+                        user_instruction=str(body.get("instruction") or ""),
+                        syllable_target=body.get("syllableTarget"),
+                        emotional_intensity=str(body.get("emotionalIntensity") or "Medium"),
+                        instrumental_meta=inst_meta or {},
+                        audio_references=audio_refs or [],
+                        image_reference=image_ref,
+                        lyricist=lyricist_obj,
+                        lyricists=resolved_lyricists,
+                        button_label=str(body.get("buttonLabel") or ""),
+                        button_instruction=str(body.get("buttonInstruction") or ""),
+                        visible_sheets=visible_sheets,
+                        active_sheet_id=active_sheet_id,
+                    )
+                    mode_str = str(body.get("mode") or "continue").lower().strip()
+                    is_direct_mode = mode_str in ("prompt", "custom") or bool(body.get("directApply"))
+                    max_tok = 1024 if mode_str in ("prompt", "custom") else (512 if is_direct_mode else (480 if num_alts > 1 else 260))
+                    result = ctx.llama.chat_completion(
+                        messages,
+                        max_tokens=max_tok,
+                        expected_alternatives=1 if is_direct_mode else num_alts,
+                        direct_mode=is_direct_mode,
+                        has_selection=bool(str(body.get("selectedText") or "").strip()),
+                        lyrics_empty=not bool(str(body.get("lyricsText") or "").strip()),
+                        action_mode=mode_str,
+                        visible_sheets=visible_sheets,
+                    )
+                    self._send_json(200, result)
+                except (ProjectError, LlamaError, ValueError) as exc:
+                    self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
+                return
+
+            if path == "/api/diagnostics/test-inference":
+                try:
+                    result = ctx.llama.run_self_test()
+                    self._send_json(200, result)
+                except LlamaError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/diagnostics/clean-temp":
+                cleaned = 0
+                for item in ctx.paths.temp_dir.iterdir():
+                    try:
+                        if item.is_file():
+                            item.unlink()
+                            cleaned += 1
+                    except OSError:
+                        pass
+                self._send_json(200, {"cleaned_files": cleaned})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            m_proj = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)", parsed.path)
+            if m_proj:
+                try:
+                    body = self._read_json_body()
+                    saved = ctx.store.save_project(m_proj.group(1), body)
+                    self._send_json(200, saved)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_inst_put = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/instrumental", parsed.path)
+            if m_inst_put:
+                try:
+                    body = self._read_json_body()
+                    updated = ctx.store.update_instrumental_metadata(m_inst_put.group(1), body)
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_img_put = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/image", parsed.path)
+            if m_img_put:
+                try:
+                    body = self._read_json_body()
+                    updated = ctx.store.update_image_reference_metadata(m_img_put.group(1), body)
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_ref_put = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references/([A-Za-z0-9_-]+)", parsed.path)
+            if m_ref_put:
+                try:
+                    body = self._read_json_body()
+                    updated = ctx.store.update_audio_reference_metadata(
+                        m_ref_put.group(1),
+                        m_ref_put.group(2),
+                        body,
+                    )
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_lyr = re.fullmatch(r"/api/lyricists/([A-Za-z0-9_-]+)", parsed.path)
+            if m_lyr:
+                try:
+                    body = self._read_json_body()
+                    ref_list = body.get("referenceLyrics")
+                    updated = ctx.store.update_lyricist(
+                        m_lyr.group(1),
+                        str(body.get("name") or ""),
+                        str(body.get("sampleLyrics") or ""),
+                        str(body.get("styleNotes") or ""),
+                        personality=str(body.get("personality") or ""),
+                        reference_lyrics=ref_list if isinstance(ref_list, list) else None,
+                    )
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_lref_put = re.fullmatch(r"/api/lyricist-references/([A-Za-z0-9_-]+)", parsed.path)
+            if m_lref_put:
+                try:
+                    body = self._read_json_body()
+                    updated = ctx.store.update_reference_item(m_lref_put.group(1), body)
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_cbtn_put = re.fullmatch(r"/api/custom-buttons/([A-Za-z0-9_-]+)", parsed.path)
+            if m_cbtn_put:
+                try:
+                    body = self._read_json_body()
+                    updated = ctx.store.update_custom_button(
+                        m_cbtn_put.group(1),
+                        str(body.get("label") or ""),
+                        str(body.get("instruction") or ""),
+                    )
+                    self._send_json(200, {"button": updated, "buttons": ctx.store.list_custom_buttons()})
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            m_audio = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/instrumental", parsed.path)
+            if m_audio:
+                try:
+                    updated = ctx.store.remove_instrumental(m_audio.group(1))
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_ref_del = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references/([A-Za-z0-9_-]+)", parsed.path)
+            if m_ref_del:
+                try:
+                    updated = ctx.store.remove_audio_reference(m_ref_del.group(1), m_ref_del.group(2))
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_img_del = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/image", parsed.path)
+            if m_img_del:
+                try:
+                    updated = ctx.store.remove_image_reference(m_img_del.group(1))
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_lyr_del = re.fullmatch(r"/api/lyricists/([A-Za-z0-9_-]+)", parsed.path)
+            if m_lyr_del:
+                try:
+                    remaining = ctx.store.delete_lyricist(m_lyr_del.group(1))
+                    self._send_json(200, {"lyricists": remaining})
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_lref_del = re.fullmatch(r"/api/lyricist-references/([A-Za-z0-9_-]+)", parsed.path)
+            if m_lref_del:
+                try:
+                    remaining = ctx.store.delete_reference_item(m_lref_del.group(1))
+                    self._send_json(200, {"references": remaining})
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_cbtn_del = re.fullmatch(r"/api/custom-buttons/([A-Za-z0-9_-]+)", parsed.path)
+            if m_cbtn_del:
+                try:
+                    remaining = ctx.store.delete_custom_button(m_cbtn_del.group(1))
+                    self._send_json(200, {"buttons": remaining})
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    return SongwriterHandler
+
+
+def create_server(
+    paths: AppPaths | None = None,
+    host: str = SERVER_HOST,
+    port: int = SERVER_PORT,
+    llama_mgr: LlamaServerManager | None = None,
+) -> tuple[ThreadingHTTPServer, SongwriterAppContext]:
+    resolved_paths = paths or AppPaths.from_root()
+    ctx = SongwriterAppContext(resolved_paths, llama_mgr=llama_mgr)
+    httpd = ThreadingHTTPServer((host, port), create_handler(ctx))
+    return httpd, ctx
+
+
+def main() -> int:
+    paths = AppPaths.from_root()
+    httpd, ctx = create_server(paths)
+    print(f"SongwriterAI serving at http://{SERVER_HOST}:{SERVER_PORT} (root: {paths.root})")
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        print("\nShutting down SongwriterAI cleanly...")
+        ctx.llama.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctx.llama.stop()
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

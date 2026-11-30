@@ -1,0 +1,55 @@
+{
+  "milestone": 1,
+  "app_name": "SongwriterAI",
+  "target_os": "Windows 11 x64",
+  "target_root": "D:\\SongwriterAI",
+  "pc_internet_required_for_milestone_1": false,
+  "pip_packages_required_for_milestone_1": [],
+  "runtimes": [
+    {
+      "id": "python",
+      "name": "python-build-standalone (CPython 3.12 Windows x86_64)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\python",
+      "expected_executable": "D:\\SongwriterAI\\runtime\\python\\python.exe",
+      "required_version_prefix": "3.12.",
+      "required_arch": "x86_64-pc-windows-msvc",
+      "expected_archive_pattern": "cpython-3.12.*-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "official_source": "https://github.com/astral-sh/python-build-standalone/releases",
+      "license": "PSF-2.0",
+      "approx_download_mb": 28,
+      "approx_installed_mb": 90,
+      "purpose": "Self-contained 64-bit Python 3.12 runtime on D: with pip and venv ready for Milestones 2+, without writing to C: or Windows Registry."
+    },
+    {
+      "id": "llama_cpp",
+      "name": "llama.cpp Windows x64 CPU (Pinned Release b12628)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\llama",
+      "expected_executable": "D:\\SongwriterAI\\runtime\\llama\\llama-server.exe",
+      "pinned_release_tag": "b12628",
+      "required_archive_filename": "llama-b12628-bin-win-cpu-x64.zip",
+      "direct_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12628/llama-b12628-bin-win-cpu-x64.zip",
+      "official_source": "https://github.com/ggml-org/llama.cpp/releases/tag/b12628",
+      "license": "MIT",
+      "approx_download_mb": 35,
+      "approx_installed_mb": 85,
+      "purpose": "Runs llama-server.exe as a separate CPU-first inference process bound to 127.0.0.1."
+    },
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg Essentials (Optional in Milestone 1, Required in Milestone 2)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\ffmpeg",
+      "official_source": "https://www.gyan.dev/ffmpeg/builds/",
+      "expected_archive_pattern": "ffmpeg-release-essentials.zip",
+      "license": "GPL-3.0 (essentials build)",
+      "approx_download_mb": 85,
+      "approx_installed_mb": 140,
+      "required_for_milestone_1": false,
+      "purpose": "Audio decoding and signal conversion for BPM/key/reference analysis in Milestones 2+."
+    }
+  ],
+  "planned_future_pip_dependencies": [
+    { "milestone": 2, "packages": ["numpy", "scipy", "librosa", "soundfile"] },
+    { "milestone": 3, "packages": ["torch (CPU)", "transformers", "CLAP checkpoint"] },
+    { "milestone": 4, "packages": ["transformers", "pillow", "accelerate"] }
+  ]
+}

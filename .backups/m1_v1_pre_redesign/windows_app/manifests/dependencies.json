@@ -1,0 +1,50 @@
+{
+  "milestone": 1,
+  "app_name": "SongwriterAI",
+  "target_os": "Windows 11 x64",
+  "target_root": "D:\\SongwriterAI",
+  "pc_internet_required_for_milestone_1": false,
+  "pip_packages_required_for_milestone_1": [],
+  "runtimes": [
+    {
+      "id": "python",
+      "name": "python-build-standalone (CPython 3.12)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\python",
+      "official_source": "https://github.com/astral-sh/python-build-standalone/releases",
+      "expected_archive_pattern": "cpython-3.12.*-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "license": "PSF-2.0",
+      "approx_download_mb": 28,
+      "approx_installed_mb": 90,
+      "purpose": "Portable Python 3.12 runtime on D: with pip and venv ready for Milestones 2+, without writing to C: or Windows Registry."
+    },
+    {
+      "id": "llama_cpp",
+      "name": "llama.cpp Windows x64 CPU binaries",
+      "target_dir": "D:\\SongwriterAI\\runtime\\llama",
+      "official_source": "https://github.com/ggml-org/llama.cpp/releases",
+      "expected_archive_pattern": "llama-*-bin-win-cpu-x64.zip",
+      "alternative_archive_pattern": "llama-*-bin-win-avx2-x64.zip",
+      "license": "MIT",
+      "approx_download_mb": 35,
+      "approx_installed_mb": 85,
+      "purpose": "Runs llama-server.exe as a separate CPU-first inference process bound to 127.0.0.1."
+    },
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg Essentials (Optional in Milestone 1, Required in Milestone 2)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\ffmpeg",
+      "official_source": "https://www.gyan.dev/ffmpeg/builds/",
+      "expected_archive_pattern": "ffmpeg-release-essentials.zip",
+      "license": "GPL-3.0 (essentials build)",
+      "approx_download_mb": 85,
+      "approx_installed_mb": 140,
+      "required_for_milestone_1": false,
+      "purpose": "Audio decoding and signal conversion for BPM/key/reference analysis in Milestones 2+."
+    }
+  ],
+  "planned_future_pip_dependencies": [
+    { "milestone": 2, "packages": ["numpy", "scipy", "librosa", "soundfile"] },
+    { "milestone": 3, "packages": ["torch (CPU)", "transformers", "laion-clap or CLAP checkpoint"] },
+    { "milestone": 4, "packages": ["transformers", "pillow", "accelerate"] }
+  ]
+}

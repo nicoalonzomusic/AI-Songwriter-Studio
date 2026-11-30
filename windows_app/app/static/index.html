@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="darkreader-lock" />
+  <title>SongwriterAI Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btnToggleSetup" class="btn btn-secondary btn-compact" type="button" aria-expanded="true">Song Setup</button>
+      <span class="brand">AI Songwriter Studio</span>
+      <nav class="nav-tabs" aria-label="Workspace views">
+        <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
+        <button class="nav-btn" data-tab="diagnostics" type="button">Diagnostics</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btnCopyDiagTop" class="btn btn-ghost btn-compact" type="button">Copy Diagnostic Report</button>
+      <button id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export .txt</button>
+    </div>
+  </header>
+
+  <main id="tab-studio" class="studio-shell">
+    <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+
+    <div id="studioLayout" class="studio-layout">
+      <!-- LEFT PANEL: SONG SETUP (Collapsible) -->
+      <aside id="panelSetup" class="panel-left" aria-label="Song Setup">
+        <div class="panel-head-row">
+          <span class="group-title">Song Setup</span>
+          <button id="btnCloseSetup" class="btn btn-ghost btn-compact" type="button">Hide</button>
+        </div>
+
+        <section class="setup-group">
+          <div class="group-head">
+            <h2 class="group-title">Project</h2>
+            <button id="btnNewProject" class="btn btn-secondary btn-compact" type="button">New</button>
+          </div>
+          <select id="projectSelect" class="control" aria-label="Select project"></select>
+          <div id="projectError" class="alert-box hidden"></div>
+        </section>
+
+        <section class="setup-group">
+          <input id="briefTitle" class="control" type="text" placeholder="Song title" aria-label="Song title" />
+          <div id="titleLockItem" class="tempo-locked-box hidden">
+            <span id="titleLockText" class="tempo-locked-text"></span>
+            <button id="btnClearTitleLock" class="tempo-unlock-btn hidden" type="button" title="Unlock and clear Song Title" aria-label="Unlock and clear Song Title">&times;</button>
+          </div>
+        </section>
+
+        <details class="collapsible" id="mainInstDetails" open>
+          <summary class="ref-details-summary">
+            <span>Main Instrumental</span>
+          </summary>
+          <div class="collapsible-body">
+          <label id="audioUploadLabel" class="upload-box">
+            <svg class="upload-folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+            <span class="upload-text-stack">
+              <span>Upload Audio</span>
+              <span class="upload-subtext">(Any File)</span>
+            </span>
+            <input id="audioFileInput" type="file" accept="audio/*" />
+          </label>
+          <div id="mainInstCard" class="ref-item hidden">
+            <div class="ref-row-top">
+              <button id="btnMainCardPlayPause" class="ref-play-btn" type="button" aria-label="Play Main Instrumental"></button>
+              <span id="mainCardName" class="ref-name"></span>
+              <div class="ref-row-actions">
+                <button id="btnMainCardLyrics" class="ref-lyrics-btn" type="button" title="Add text &amp; lyrics for Main Instrumental" aria-label="Add text &amp; lyrics for Main Instrumental">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
+                </button>
+                <button id="btnRemoveAudio" class="tempo-unlock-btn hidden" type="button" title="Remove Main Instrumental" aria-label="Remove Main Instrumental">&times;</button>
+              </div>
+            </div>
+            <div class="ref-mini-player">
+              <span id="mainCardTimeCurrent" class="ref-time">00:00</span>
+              <input id="mainCardSeekSlider" class="ref-seek-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek Main Instrumental" />
+              <span id="mainCardTimeDuration" class="ref-time">00:00</span>
+            </div>
+            <button id="mainCardVibeBtn" class="ref-vibe-btn" type="button" title="Click to edit vibe, BPM, or Key (Enter or click outside to lock)"></button>
+            <textarea id="mainCardVibeInput" class="ref-vibe-input hidden" rows="1" placeholder="Describe beat vibe, BPM, and Key..." aria-label="Edit Main Instrumental description"></textarea>
+          </div>
+          <div id="audioStatus" class="meta-text">No instrumental uploaded.</div>
+          </div>
+        </details>
+
+        <section class="setup-group">
+          <div class="grid-2">
+            <div class="field">
+              <label for="inputManualBpm" class="group-title">BPM</label>
+              <input id="inputManualBpm" class="control" type="text" placeholder="93" />
+              <div id="bpmLockItem" class="tempo-locked-box hidden">
+                <span id="bpmLockText" class="tempo-locked-text mono"></span>
+                <button id="btnClearBpmLock" class="tempo-unlock-btn hidden" type="button" title="Unlock and clear BPM" aria-label="Unlock and clear BPM">&times;</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="inputManualKey" class="group-title">Key</label>
+              <input id="inputManualKey" class="control" type="text" placeholder="C" />
+              <div id="keyLockItem" class="tempo-locked-box hidden">
+                <span id="keyLockText" class="tempo-locked-text mono"></span>
+                <button id="btnClearKeyLock" class="tempo-unlock-btn hidden" type="button" title="Unlock and clear Key" aria-label="Unlock and clear Key">&times;</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <details class="collapsible" id="refDetails" open>
+          <summary class="ref-details-summary">
+            <span>Audio References</span>
+            <span id="refCountBadge" class="meta-text tabular-nums hidden"></span>
+          </summary>
+          <div class="collapsible-body">
+            <label id="refUploadLabel" class="upload-box">
+              <svg class="upload-folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+              <span class="upload-text-stack">
+                <span>Upload Audio</span>
+                <span class="upload-subtext">(MP3, WAV, M4A)</span>
+              </span>
+              <input id="refFileInput" type="file" accept="audio/*" multiple />
+            </label>
+            <div id="refStatus" class="meta-text">No audio references uploaded.</div>
+            <div id="refList" class="ref-list"></div>
+          </div>
+        </details>
+
+        <details class="collapsible" id="imgDetails" open>
+          <summary class="img-details-summary">
+            <span>Image Reference</span>
+            <button id="btnRemoveImg" class="btn btn-ghost btn-compact hidden" type="button">Remove</button>
+          </summary>
+          <div class="collapsible-body">
+            <label id="imgUploadLabel" class="upload-box img-upload-box">
+              <svg class="upload-folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+              <span class="upload-text-stack">
+                <span>Upload Artwork</span>
+                <span class="upload-subtext">(Any Image)</span>
+              </span>
+              <input id="imgFileInput" type="file" accept="image/*" />
+            </label>
+            <div id="imgStatus" class="meta-text img-status-inline">No image uploaded.</div>
+            <div id="imgVibeText" class="ref-vibe hidden"></div>
+            <div id="artworkThumbStage" class="artwork-square-stage hidden">
+              <button id="artworkThumbBtn" class="artwork-square-btn hidden" type="button" title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen">
+                <img id="artworkThumbImg" class="artwork-square-img" alt="Song Album Artwork" draggable="false" />
+              </button>
+            </div>
+          </div>
+        </details>
+      </aside>
+      <div
+        id="setupResizeHandle"
+        class="setup-resize-handle"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Song Setup sidebar"
+      ></div>
+
+      <!-- CENTER DOMINANT WORKSPACE: SUNO-INSPIRED LYRIC SHEET + BOTTOM CO-WRITER DOCK -->
+      <section id="centerStage" class="center-stage" aria-label="Lyrics Workspace">
+        <!-- Header row spanning corner-to-corner: Left (Saved lyrics + Undo/Redo), Dead Center (+ [Verse]..+ [Bridge]), Right (1/3 + Lock Selection + Saved locally + Save) -->
+        <div class="lyric-header">
+          <div class="lyric-header-row">
+            <div class="lyric-header-left">
+              <span class="saved-title">Saved lyrics</span>
+              <button id="btnUndo" class="icon-circle-btn" type="button" title="Undo" disabled aria-label="Undo">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="transform: scaleX(-1);"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+              </button>
+              <button id="btnRedo" class="icon-circle-btn" type="button" title="Redo" disabled aria-label="Redo">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+              </button>
+            </div>
+
+            <div class="insert-inline lyric-header-center-tags">
+              <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Verse" type="button">+ [Verse]</button>
+              <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Chorus" type="button">+ [Chorus]</button>
+              <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Hook" type="button">+ [Hook]</button>
+              <button class="btn btn-ghost btn-compact sec-insert-btn" data-tag="Bridge" type="button">+ [Bridge]</button>
+            </div>
+
+            <div class="lyric-header-right-cluster">
+              <div class="lyric-header-center">
+                <button
+                  id="btnAddLyricSheet"
+                  class="ref-lyrics-btn"
+                  type="button"
+                  title="Manifest or restore lyrics sheet (up to 3 side-by-side)"
+                  aria-label="Add or restore lyrics sheet"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
+                </button>
+                <span id="sheetCountBadge" class="meta-text tabular-nums">2/3</span>
+              </div>
+
+              <div class="lyric-header-right">
+                <button id="btnLockSelection" class="btn btn-ghost btn-compact" type="button"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right: 4px;"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Lock Selection</span></button>
+                <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Preview displayed lyrics sheets fullscreen">Preview</button>
+                <span id="saveStatus" class="meta-text">Saved locally</span>
+                <button id="btnSave" class="btn btn-done" type="button">Save</button>
+              </div>
+            </div>
+          </div>
+          <div id="headerLyricistBar" class="header-lyricist-bar hidden" aria-label="Active Lyricists in AI context"></div>
+        </div>
+
+        <div id="lyricColumn" class="lyric-column">
+          <div id="sheetsStage" class="sheets-stage single-sheet">
+            <div id="sheetCard-sheet-1" class="sheet-card active" data-sheet-id="sheet-1">
+              <div id="sheetBar-sheet-1" class="sheet-card-bar hidden" title="Drag left or right to swap sheet position">
+                <span class="sheet-card-title">Sheet 1</span>
+                <div class="sheet-card-actions">
+                  <button class="sheet-card-btn sheet-min-btn" data-sheet-id="sheet-1" type="button" title="Minimize sheet" aria-label="Minimize Sheet 1">&minus;</button>
+                  <button class="sheet-card-btn sheet-del-btn" data-sheet-id="sheet-1" type="button" title="Delete sheet" aria-label="Delete Sheet 1">&times;</button>
+                </div>
+              </div>
+              <!-- Clean Dominant Lyric Editor -->
+              <div class="editor-wrap">
+                <textarea
+                  id="lyricsEditor"
+                  class="lyrics-textarea"
+                  data-sheet-id="sheet-1"
+                  spellcheck="true"
+                  placeholder="[Verse]&#10;Write your text here one line at a time&#10;Every word that you add, AI will rhyme&#10;Tag each part in brackets like you see&#10;A verse and a bridge, a chorus to repeat&#10;&#10;[Chorus]&#10;Rules and moods influence style&#10;Lyricist, guide the AI with a text file&#10;Add personality to each, make it rhyme&#10;Upload or write lyrics it will use all the time&#10;&#10;[Outro]&#10;Paste your own words or start from scratch&#10;Work with AI and go from where you're at"
+                  aria-label="Lyrics editor"
+                ></textarea>
+                <button
+                  id="lyricWidthResizeHandle"
+                  class="lyric-width-resize-handle"
+                  data-sheet-id="sheet-1"
+                  type="button"
+                  title="Drag left/right to resize Sheet 1 width, or up/down to resize all sheets' height"
+                  aria-label="Resize Sheet 1 width"
+                >
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                    <line x1="12" y1="4" x2="4" y2="12" stroke="#f4f4f5" stroke-width="1.35" stroke-linecap="round" />
+                    <line x1="12" y1="8.5" x2="8.5" y2="12" stroke="#f4f4f5" stroke-width="1.35" stroke-linecap="round" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Compact Locked Lines Strip -->
+          <div id="lockedBar" class="locked-bar hidden">
+            <div class="locked-head">
+              <span class="field-label">Locked Lines (Protected from AI overwrite)</span>
+              <span id="lockedCount" class="meta-text tabular-nums">0 locked</span>
+            </div>
+            <div id="lockedList" class="locked-list"></div>
+          </div>
+        </div>
+
+        <!-- BOTTOM FLOATING LYRICIST DROPDOWN BAR (Suno + Lyricist style) -->
+        <div id="dockAnchor" class="dock-anchor">
+          <!-- Dropdown Menu / Make your own button opening ONLY via > or right-click on a created custom AI button -->
+          <div id="cowriterDropdown" class="cowriter-dropdown hidden" role="region" aria-label="Make your own button">
+            <button id="btnCloseDropdown" class="tempo-unlock-btn cowriter-close-x" type="button" title="Close" aria-label="Close">&times;</button>
+
+            <details class="brief-details" open>
+              <summary>Make your own button</summary>
+              <div class="custom-buttons-panel">
+                <div class="custom-buttons-form custom-buttons-stack">
+                  <input
+                    id="inputCustomBtnLabel"
+                    class="control"
+                    type="text"
+                    maxlength="64"
+                    placeholder="Title"
+                  />
+                  <textarea
+                    id="inputCustomBtnInstruction"
+                    class="control auto-expand-textarea"
+                    rows="2"
+                    placeholder="AI directions for the button"
+                  ></textarea>
+                </div>
+                <div id="customButtonsError" class="alert-box hidden"></div>
+                <div id="customButtonsManageList" class="custom-buttons-manage-list hidden"></div>
+                <div class="custom-btn-submit-row">
+                  <button id="btnAddCustomAiButton" class="btn btn-primary btn-compact" type="button">+ Add Button</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div id="dockDirectError" class="alert-box hidden"></div>
+
+          <!-- Floating Lyricist Dock Bar -->
+          <div id="cowriterDock" class="cowriter-dock">
+            <button
+              id="btnMinimizeDock"
+              class="dock-minimize-x"
+              type="button"
+              title="Minimize AI bar to floating magic circle"
+              aria-label="Minimize AI bar"
+            >&times;</button>
+            <div class="dock-top-strip">
+              <div id="dockChipsRow" class="dock-chips-row">
+                <button id="btnOpenLyricist" class="dock-plus-btn" type="button" aria-haspopup="dialog" aria-expanded="false">+ Lyricist</button>
+                <button class="dock-chip" data-action="continue" type="button">Continue</button>
+                <button class="dock-chip" data-action="rewrite" type="button">Rewrite Selection</button>
+                <button class="dock-chip" data-action="rhymes" type="button">Suggest Rhymes</button>
+                <button class="dock-chip" data-action="hook" type="button">Write Hook</button>
+                <button class="dock-chip" data-action="shorten" type="button">Shorten</button>
+                <button class="dock-chip" data-action="emotion" type="button">Adjust Emotion</button>
+                <span id="dockCustomChips" class="dock-custom-chips"></span>
+              </div>
+              <span id="llamaBadge" class="dock-status meta-text">Checking...</span>
+              <button id="btnToggleCowriterDropdown" class="dock-chevron-btn" type="button" aria-expanded="false" title="Create a custom AI button" aria-label="Create a custom AI button">&rsaquo;</button>
+            </div>
+
+            <div id="dockScrollTrack" class="dock-scroll-track" role="scrollbar" aria-controls="dockChipsRow" aria-orientation="horizontal" aria-label="Drag left or right to browse all AI buttons">
+              <div id="dockScrollThumb" class="dock-scroll-thumb"></div>
+            </div>
+
+            <div class="dock-input-row">
+              <input
+                id="aiInstruction"
+                class="dock-input"
+                type="text"
+                placeholder="Ask AI to write or change lyrics..."
+              />
+              <button id="btnDockSend" class="dock-send-btn" type="button" title="Run AI Lyricist" aria-label="Generate">&#8593;</button>
+            </div>
+          </div>
+
+          <button
+            id="floatingMagicDockBtn"
+            class="magic-wand-fab hidden"
+            type="button"
+            title="Click to open AI Lyrics bar (or drag to move)"
+            aria-label="Open AI Lyrics bar"
+          >
+            <svg width="24" height="24" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <rect x="13" y="21.5" width="21" height="5" rx="2.2" transform="rotate(-45 24 24)" fill="#ffffff" />
+              <rect x="27.8" y="22.35" width="4.2" height="3.3" rx="0.9" transform="rotate(-45 24 24)" fill="#242429" />
+              <path d="M16.5 11.5 Q17.2 15.8 21.5 16.5 Q17.2 17.2 16.5 21.5 Q15.8 17.2 11.5 16.5 Q15.8 15.8 16.5 11.5 Z" fill="#ffffff" />
+              <path d="M33.5 9.5 Q34.2 13.8 38.5 14.5 Q34.2 15.2 33.5 19.5 Q32.8 15.2 28.5 14.5 Q32.8 13.8 33.5 9.5 Z" fill="#ffffff" />
+              <path d="M33 25.5 Q33.7 29.8 38 30.5 Q33.7 31.2 33 35.5 Q32.3 31.2 28 30.5 Q32.3 29.8 33 25.5 Z" fill="#ffffff" />
+            </svg>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <!-- RIGHT-CLICK CONTEXT DROPDOWN MENU -->
+    <div id="lyricContextMenu" class="context-menu hidden" role="menu" aria-label="Lyric line actions">
+      <button id="ctxCut" class="context-item" type="button" role="menuitem">Cut</button>
+      <button id="ctxCopy" class="context-item" type="button" role="menuitem">Copy</button>
+      <button id="ctxPaste" class="context-item" type="button" role="menuitem">Paste</button>
+      <button id="ctxSelectAll" class="context-item" type="button" role="menuitem">Select all</button>
+      <button id="ctxGenerateNext" class="context-item context-item-primary" type="button" role="menuitem">Generate next line</button>
+      <div class="context-sep"></div>
+      <button id="ctxRewriteSelection" class="context-item" type="button" role="menuitem">Rewrite selection</button>
+      <button id="ctxSuggestRhymes" class="context-item" type="button" role="menuitem">Suggest rhymes</button>
+      <button id="ctxLockLine" class="context-item" type="button" role="menuitem">Lock line</button>
+      <div class="context-sep"></div>
+      <button class="context-item ctx-insert-tag" data-tag="Verse" type="button" role="menuitem">[Verse] Insert</button>
+      <button class="context-item ctx-insert-tag" data-tag="Bridge" type="button" role="menuitem">[Bridge] Insert</button>
+      <button class="context-item ctx-insert-tag" data-tag="Chorus" type="button" role="menuitem">[Chorus] Insert</button>
+    </div>
+
+    <!-- BOTTOM COMPACT INSTRUMENTAL PLAYER -->
+    <footer class="player-bar" aria-label="Instrumental Player">
+      <audio id="audioPlayer" preload="auto"></audio>
+      <div class="player-left">
+        <button id="btnPlayPause" class="btn btn-player-gray btn-compact" type="button" disabled><span id="btnPlayPauseIcon" class="play-btn-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="#101012" stroke="#101012" stroke-width="2" stroke-linejoin="round"><polygon points="6,4 20,12 6,20"/></svg></span><span id="btnPlayPauseLabel">Play</span></button>
+        <span id="playerTrackName" class="track-name">No instrumental</span>
+      </div>
+
+      <div class="player-center">
+        <span id="timeCurrent" class="mono tabular-nums meta-text">00:00</span>
+        <input id="seekBar" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" disabled aria-label="Seek audio" />
+        <span id="timeDuration" class="mono tabular-nums meta-text">00:00</span>
+      </div>
+
+      <div class="player-right">
+        <label class="vol-wrap">
+          <span class="meta-text">Vol</span>
+          <input id="volumeBar" class="vol-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
+        </label>
+        <div class="loop-wrap">
+          <button id="btnToggleLoop" class="btn btn-secondary btn-compact" type="button" aria-pressed="false" disabled>Loop Off</button>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- DIAGNOSTICS TAB -->
+  <main id="tab-diagnostics" class="diagnostics-page hidden">
+    <div class="diag-header">
+      <div>
+        <h1>Diagnostics &amp; Verification</h1>
+        <p class="meta-text">Private lyrics, song briefs, and audio filenames are excluded from diagnostic reports.</p>
+      </div>
+      <div class="diag-actions">
+        <button id="btnRefreshDiag" class="btn btn-secondary btn-compact" type="button">Refresh</button>
+        <button id="btnTestInference" class="btn btn-primary btn-compact" type="button">Run Real Inference Test</button>
+        <button id="btnCleanTemp" class="btn btn-secondary btn-compact" type="button">Clean Temp Files</button>
+        <button id="btnExportSourceReview" class="btn btn-secondary btn-compact" type="button">Export Source Review (.txt)</button>
+        <button id="btnCopyDiag" class="btn btn-secondary btn-compact" type="button">Copy Diagnostic Report</button>
+      </div>
+    </div>
+
+    <div id="diagActionMessage" class="info-box hidden"></div>
+
+    <div class="diag-grid">
+      <div class="diag-panel">
+        <h2>Component Status</h2>
+        <table class="diag-table">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Status</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="diagTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="diag-panel">
+        <h2>Copyable Diagnostic Report</h2>
+        <pre id="diagReportPre" class="diag-pre"></pre>
+      </div>
+    </div>
+  </main>
+
+  <!-- FULLSCREEN SPOTIFY-STYLE ALBUM ARTWORK MODAL (ONLY WHEN ARTWORK IS CLICKED) -->
+  <div id="artworkModal" class="artwork-modal hidden" role="dialog" aria-modal="true" aria-label="Album Artwork Full Screen">
+    <button id="btnCloseArtworkModal" class="artwork-modal-close" type="button" aria-label="Close Full Screen">&times;</button>
+    <div class="artwork-modal-card">
+      <div id="artworkModalTopMeta" class="artwork-modal-meta artwork-modal-meta-list artwork-modal-top-meta hidden"></div>
+      <div id="artworkFullStage" class="artwork-modal-stage" title="Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering">
+        <img id="artworkFullImg" class="artwork-modal-img" alt="Full Screen Album Artwork" draggable="false" />
+      </div>
+      <div class="artwork-modal-meta">
+        <div id="artworkModalMetaList" class="artwork-modal-meta-list">
+          <div id="artworkModalTitleRow" class="artwork-modal-meta-row artwork-modal-title-wrap" data-meta-key="title" title="Click Song Title to edit (Enter to lock) — drag above or below image to reorder">
+            <button id="artworkModalTitle" class="artwork-modal-title artwork-modal-title-btn hidden" type="button" title="Click to edit Song Title (press Enter to lock)"></button>
+            <input id="artworkModalTitleInput" class="artwork-modal-inline-input hidden" type="text" placeholder="Song title" aria-label="Edit Song Title" />
+          </div>
+          <div id="artworkModalFilenameRow" class="artwork-modal-meta-row" data-meta-key="filename" title="Uploaded filename (read-only) — drag above or below image to reorder">
+            <div id="artworkModalFilename" class="artwork-modal-filename"></div>
+          </div>
+          <div id="artworkModalDescRow" class="artwork-modal-meta-row" data-meta-key="description" title="Click description to edit (Enter to lock) — drag above or below image to reorder">
+            <div id="artworkModalVibe" class="meta-text artwork-modal-vibe-line">
+              <button id="artworkModalDescText" class="artwork-modal-desc-edit" type="button" title="Click to edit visual description (press Enter to lock)"></button>
+              <textarea id="artworkModalDescInput" class="artwork-modal-inline-input artwork-modal-desc-input hidden" rows="1" placeholder="Describe the artwork visuals..." aria-label="Edit artwork description"></textarea>
+              <span id="artworkModalDims" class="artwork-modal-dims"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LYRICIST PERSONA MODAL (SUNO CREATE LYRICIST WORKFLOW WITHOUT PINK "NEW" BADGE) -->
+  <div id="lyricistModal" class="lyricist-modal hidden" role="dialog" aria-modal="true" aria-label="Lyricist">
+    <div class="lyricist-modal-card">
+      <button id="btnCloseLyricistModal" class="lyricist-modal-close" type="button" aria-label="Close Lyricist modal">&times;</button>
+
+      <!-- VIEW 1: LYRICIST LIBRARY -->
+      <div id="lyricistListView" class="lyricist-view">
+        <div class="lyricist-header">
+          <h2 class="lyricist-title">Lyricist</h2>
+          <p class="lyricist-subtitle">Save a lyrics persona to guide how AI writes.</p>
+        </div>
+
+        <button id="btnStartCreateLyricist" class="lyricist-create-card" type="button">
+          <span class="lyricist-plus-circle" aria-hidden="true">+</span>
+          <span class="lyricist-create-text">
+            <span class="lyricist-create-title">Create a Lyricist</span>
+            <span class="lyricist-create-desc">Build a Lyricist from lyrics that capture a voice</span>
+          </span>
+          <span class="lyricist-chevron" aria-hidden="true">&rsaquo;</span>
+        </button>
+
+        <div id="lyricistEmpty" class="lyricist-empty">No Lyricists yet</div>
+        <div id="lyricistList" class="lyricist-list hidden"></div>
+        <div id="lyricistLimitHint" class="lyricist-limit-hint hidden">Apply 1 or multiple Lyricist personas at once (unlimited saved in library).</div>
+      </div>
+
+      <!-- VIEW 2: CREATE / EDIT LYRICIST (EXACT MATCH TO SCREENSHOT) -->
+      <div id="lyricistFormView" class="lyricist-view hidden">
+        <div class="lyricist-form-head">
+          <button id="btnLyricistBack" class="lyricist-back-icon-btn" type="button" aria-label="Back">&lsaquo;</button>
+          <h2 id="lyricistFormTitle" class="lyricist-form-title">Create a Lyricist</h2>
+          <span class="lyricist-form-spacer"></span>
+        </div>
+        <p class="lyricist-form-subtitle">Save a lyrics persona to guide how AI writes.</p>
+
+        <div class="lyricist-field-block">
+          <label for="inputLyricistName" class="lyricist-field-label">Name</label>
+          <input id="inputLyricistName" class="lyricist-name-input" type="text" maxlength="80" placeholder="Name your Lyricist" />
+        </div>
+
+        <div class="lyricist-field-block">
+          <div class="lyricist-field-head">
+            <span class="lyricist-field-head-left">
+              <label for="inputLyricistPersonality" class="lyricist-field-label">Personality</label>
+              <button id="btnPersonalityHelp" class="lyricist-help-btn" type="button" title="Personality tips" aria-label="Personality help">?</button>
+            </span>
+            <span id="personalityCharCount" class="lyricist-char-count tabular-nums">0/240</span>
+          </div>
+          <div id="personalityHelpBox" class="lyricist-help-box hidden">
+            Describe themes, tone, imagery rules, perspective, and stylistic references (up to 240 characters).
+          </div>
+          <textarea
+            id="inputLyricistPersonality"
+            class="lyricist-personality-input"
+            rows="4"
+            maxlength="240"
+            placeholder="Describe how this Lyricist should write, including themes, tone, references and rules"
+          ></textarea>
+        </div>
+
+        <div class="lyricist-field-block">
+          <div class="lyricist-field-head">
+            <span class="lyricist-field-label">Add reference lyrics</span>
+            <span id="lyricistRefsCount" class="lyricist-char-count hidden">0 added</span>
+          </div>
+          <div class="lyricist-ref-btn-row">
+            <button id="btnBrowseLyricist" class="lyricist-pill-action-btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <span>Browse</span>
+            </button>
+            <button id="btnNewLyricistLyrics" class="lyricist-pill-action-btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
+              <span>New lyrics</span>
+            </button>
+          </div>
+          <div id="lyricistRefsList" class="lyricist-attached-refs hidden"></div>
+        </div>
+
+        <div id="lyricistFormError" class="alert-box hidden"></div>
+
+        <button id="btnSaveLyricist" class="lyricist-submit-btn is-incomplete" type="button">Create Lyricist</button>
+      </div>
+
+      <!-- VIEW 3: REFERENCE LYRICS & SONGS (MATCHES SUNO BROWSE SCREENSHOT) -->
+      <div id="lyricistBrowseView" class="lyricist-view hidden">
+        <div class="lyricist-form-head">
+          <button id="btnBrowseBack" class="lyricist-back-icon-btn" type="button" aria-label="Back to Create a Lyricist">&lsaquo;</button>
+          <h2 class="lyricist-form-title">Reference lyrics &amp; songs</h2>
+          <span class="lyricist-form-spacer"></span>
+        </div>
+
+        <div class="browse-tabs" role="tablist" aria-label="Reference source type">
+          <button id="btnBrowseTabLyrics" class="browse-tab active" type="button" role="tab" aria-selected="true">Lyrics</button>
+          <button id="btnBrowseTabSongs" class="browse-tab" type="button" role="tab" aria-selected="false">Songs</button>
+        </div>
+
+        <div class="browse-search-row">
+          <button
+            id="btnBrowseUploadFiles"
+            class="browse-upload-circle-btn"
+            type="button"
+            title="Upload lyric files (.txt, .md, .lrc, .srt, .rtf, any text) or images"
+            aria-label="Upload lyric or image files from PC"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="4" y="6" width="16" height="5" rx="2"/>
+              <rect x="4" y="13" width="16" height="5" rx="2"/>
+            </svg>
+          </button>
+          <input
+            id="inputLyricistTxtFiles"
+            class="browse-hidden-file-input"
+            type="file"
+            accept=".txt,.md,.lrc,.srt,.vtt,.rtf,.csv,.json,.log,.html,.xml,text/*,image/*"
+            multiple
+          />
+          <div class="browse-search-wrap">
+            <svg class="browse-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="inputBrowseSearch" class="browse-search-input" type="text" placeholder="Search lyrics" aria-label="Search lyrics or songs" />
+          </div>
+        </div>
+
+        <div id="browseLyricsError" class="alert-box hidden"></div>
+
+        <div id="browseLyricsTabPanel" class="browse-tab-panel">
+          <div id="browseCardsGrid" class="browse-cards-grid is-empty">
+            <button id="btnAddOrWriteNewLyrics" class="browse-add-card" type="button">
+              <span class="browse-add-plus" aria-hidden="true">+</span>
+              <span class="browse-add-label">Add or write new lyrics</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="browseSongsTabPanel" class="browse-tab-panel hidden">
+          <div id="browseSongsEmpty" class="lyricist-empty-compact">No saved song lyrics found yet.</div>
+          <div id="browseSongsGrid" class="browse-cards-grid hidden"></div>
+        </div>
+
+        <button id="btnBrowseConfirmApply" class="browse-apply-btn is-incomplete" type="button">Apply</button>
+      </div>
+
+      <!-- VIEW 4: ADD LYRICS COMPOSER (MATCHES UPLOADED ADD LYRICS SCREENSHOT) -->
+      <div id="lyricistNewLyricsView" class="lyricist-view hidden">
+        <div class="lyricist-form-head">
+          <button id="btnNewLyricsBack" class="lyricist-back-icon-btn" type="button" aria-label="Back">&lsaquo;</button>
+          <h2 id="newLyricsViewTitle" class="lyricist-form-title">Add lyrics</h2>
+          <span class="lyricist-form-spacer"></span>
+        </div>
+
+        <textarea
+          id="inputNewRefText"
+          class="lyricist-addlyrics-textarea"
+          rows="9"
+          placeholder="Paste a piece of lyrics that captures the voice..."
+        ></textarea>
+
+        <div id="newLyricsError" class="alert-box hidden"></div>
+
+        <button id="btnNewLyricsConfirmOk" class="lyricist-submit-btn is-incomplete" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
