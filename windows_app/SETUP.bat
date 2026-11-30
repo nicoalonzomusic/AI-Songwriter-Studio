@@ -259,12 +259,19 @@ set "FB_DIR=%ROOT%\runtime\foobar2000"
 set "FB_EXE=%FB_DIR%\foobar2000.exe"
 if not exist "%FB_EXE%" (
     set "FB_INSTALLER="
-    for /f "delims=" %%F in ('dir /b /a-d /o-d "%ROOT%\downloads\foobar2000-x64_v2*.exe" "%ROOT%\downloads\foobar2000_v2*.exe" 2^>nul') do (
+    for /f "delims=" %%F in ('dir /b /a-d /o-d "%ROOT%\downloads\foobar2000-x64_v2*.exe" 2^>nul') do (
         if "!FB_INSTALLER!"=="" set "FB_INSTALLER=%ROOT%\downloads\%%F"
+    )
+    if "!FB_INSTALLER!"=="" (
+        for /f "delims=" %%F in ('dir /b /a-d /o-d "%ROOT%\downloads\foobar2000_v2*.exe" 2^>nul') do (
+            if "!FB_INSTALLER!"=="" set "FB_INSTALLER=%ROOT%\downloads\%%F"
+        )
     )
     if defined FB_INSTALLER (
         echo Installing Foobar2000 silently to "%FB_DIR%" ^(portable D: mode^)...
-        "!FB_INSTALLER!" /S /D=%FB_DIR%
+        if not exist "%FB_DIR%" mkdir "%FB_DIR%" >nul 2>&1
+        type nul > "%FB_DIR%\portable_mode_enabled"
+        start /wait "" "!FB_INSTALLER!" /S /D=%FB_DIR%
         if not exist "%FB_EXE%" (
             echo [WARN] Foobar2000 installer finished without finding "%FB_EXE%".
         )
@@ -290,9 +297,18 @@ if exist "%FB_EXE%" (
     if defined BEEF_PKG (
         set "SW_BEEF_PKG=!BEEF_PKG!"
         set "SW_BEEF_DEST=%FB_DIR%\profile\user-components-x64\foo_beefweb"
-        powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $dest=$env:SW_BEEF_DEST; New-Item -ItemType Directory -Force -Path $dest | Out-Null; $zip=[System.IO.Compression.ZipFile]::OpenRead($env:SW_BEEF_PKG); try { $x64=$zip.Entries | Where-Object { $_.FullName -match '^(x64/)?foo_beefweb\.dll$' -or $_.FullName -like 'x64/*' }; if ($x64) { foreach ($e in $x64) { if (-not $e.FullName.EndsWith('/')) { $name=Split-Path $e.FullName -Leaf; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dest $name), $true) } } } else { [System.IO.Compression.ZipFile]::ExtractToDirectory($env:SW_BEEF_PKG, $dest, $true) } } finally { $zip.Dispose() }"
+        powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $dest=$env:SW_BEEF_DEST; New-Item -ItemType Directory -Force -Path $dest | Out-Null; $zip=[System.IO.Compression.ZipFile]::OpenRead($env:SW_BEEF_PKG); try { $x64Dll=$zip.Entries | Where-Object { $_.FullName -ieq 'x64/foo_beefweb.dll' -or $_.FullName -like 'x64/*' }; if ($x64Dll) { foreach ($e in $x64Dll) { if (-not $e.FullName.EndsWith('/')) { $name=Split-Path $e.FullName -Leaf; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dest $name), $true) } } } else { $rootDll=$zip.Entries | Where-Object { $_.FullName -ieq 'foo_beefweb.dll' }; foreach ($e in $rootDll) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dest 'foo_beefweb.dll'), $true) } }; $webEntries=$zip.Entries | Where-Object { $_.FullName -like 'beefweb.root/*' -and -not $_.FullName.EndsWith('/') }; foreach ($e in $webEntries) { $rel=$e.FullName.Replace('/', '\'); $outPath=Join-Path $dest $rel; New-Item -ItemType Directory -Force -Path (Split-Path $outPath -Parent) | Out-Null; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $outPath, $true) } } finally { $zip.Dispose() }"
         if exist "%FB_DIR%\profile\user-components-x64\foo_beefweb\foo_beefweb.dll" (
-            echo [OK] Installed foo_beefweb x64 REST bridge for full Foobar2000 seek/volume/loop sync.
+            if exist "%PY_EXE%" (
+                "%PY_EXE%" -c "import struct; d=open(r'%FB_DIR%\profile\user-components-x64\foo_beefweb\foo_beefweb.dll','rb').read(4096); pe=struct.unpack_from('<I',d,60)[0]; m=struct.unpack_from('<H',d,pe+4)[0]; assert d[:2]==b'MZ' and m==0x8664, f'Unexpected DLL PE machine 0x{m:x}'"
+                if errorlevel 1 (
+                    echo [WARN] foo_beefweb.dll is not 64-bit x64 ^(expected x64/foo_beefweb.dll from foo_beefweb component^).
+                ) else (
+                    echo [OK] Verified and installed x64 foo_beefweb REST bridge for full Foobar2000 seek/volume/loop sync.
+                )
+            ) else (
+                echo [OK] Installed foo_beefweb x64 REST bridge for full Foobar2000 seek/volume/loop sync.
+            )
         ) else (
             echo [WARN] Extracted foo_beefweb archive, verify foo_beefweb.dll inside "%FB_DIR%\profile\user-components-x64\foo_beefweb".
         )
@@ -300,6 +316,13 @@ if exist "%FB_EXE%" (
         echo [OK] Verified foo_beefweb x64 component installed.
     ) else (
         echo [INFO] foo_beefweb not found yet ^(running Foobar2000 in CLI mode^). Download from https://www.foobar2000.org/components/view/foo_beefweb into downloads\ for full seek/volume sync.
+    )
+    if exist "%FB_DIR%\profile\user-components-x64\foo_beefweb\foo_beefweb.dll" (
+        if not exist "%FB_DIR%\profile\beefweb\config.json" (
+            set "SW_BEEF_CFG=%FB_DIR%\profile\beefweb\config.json"
+            powershell -NoProfile -Command "$p=$env:SW_BEEF_CFG; New-Item -ItemType Directory -Force -Path (Split-Path $p -Parent) | Out-Null; $cfg=@{ port=8880; allowRemote=$false; authRequired=$false; permissions=@{ changePlaylists=$true; changeOutput=$true; changeClientConfig=$true } }; $cfg | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding UTF8"
+            echo [OK] Configured foo_beefweb strictly on loopback 127.0.0.1:8880.
+        )
     )
 ) else (
     echo [INFO] Foobar2000 x64 not yet in "%FB_DIR%" ^(browser bit-transparent audio fallback remains active^).

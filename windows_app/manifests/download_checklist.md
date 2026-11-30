@@ -17,9 +17,9 @@ If you want strict cryptographic verification beyond file presence:
 
 ### Official Foobar2000 v2.x x64 Playback Engine (Recommended — ~8 MB total on `D:`)
 To route Windows audio playback directly through **foobar2000.exe** on `D:\SongwriterAI\runtime\foobar2000` without altering any SongwriterAI screens:
-- **foobar2000 v2.26.3+ (Windows 64-bit):** https://www.foobar2000.org/windows (`foobar2000-x64_v2*.exe`, ~7 MB).
-- **Beefweb Remote Control (`foo_beefweb`):** https://www.foobar2000.org/components/view/foo_beefweb (`foo_beefweb-*.fb2k-component`, ~1 MB — enables real-time Seek, Volume, Track Repeat Loop, and Timer sync via `127.0.0.1:8880`).
-- Copy both into `D:\SongwriterAI\downloads\` and run `SETUP.bat` (auto-installs in strict `portable_mode_enabled` mode on `D:`).
+- **foobar2000 v2.26.3+ (Windows 64-bit):** https://www.foobar2000.org/windows (`foobar2000-x64_v2.26.3.exe` or latest `foobar2000-x64_v2*.exe`, ~7.6 MB).
+- **Beefweb Remote Control (`foo_beefweb` v0.10):** https://www.foobar2000.org/components/view/foo_beefweb (`foo_beefweb-0.10.fb2k-component`, ~1.1 MB — enables real-time Seek, Volume, Track Repeat Loop, and Timer sync via `127.0.0.1:8880`).
+- Copy both into `D:\SongwriterAI\downloads\` and run `SETUP.bat` (auto-installs in strict `portable_mode_enabled` mode on `D:` and configures loopback-only `127.0.0.1:8880`).
 
 ### Optional (Only Needed Starting Milestone 2)
 - **FFmpeg Essentials (Windows x64):** https://www.gyan.dev/ffmpeg/builds/ (`ffmpeg-release-essentials.zip`, ~85 MB download / ~140 MB installed, GPL-3.0). Milestone 1 plays MP3, WAV, and M4A directly through Foobar2000 or your Windows browser fallback without FFmpeg.

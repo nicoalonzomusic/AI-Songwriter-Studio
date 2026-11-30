@@ -174,6 +174,28 @@ class AppPaths:
             marker.write_text("", encoding="utf-8")
         return marker
 
+    def ensure_foobar_beefweb_config(self) -> Path | None:
+        """Write loopback-only foo_beefweb config.json inside portable profile if absent."""
+        exe = self.find_foobar_exe()
+        if exe is None:
+            return None
+        cfg_dir = exe.parent / "profile" / "beefweb"
+        cfg_path = cfg_dir / "config.json"
+        if not cfg_path.exists():
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "port": FOOBAR_BEEFWEB_PORT,
+                "allowRemote": False,
+                "authRequired": False,
+                "permissions": {
+                    "changePlaylists": True,
+                    "changeOutput": True,
+                    "changeClientConfig": True,
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return cfg_path
+
     def default_model_path(self) -> Path:
         return self.models_dir / DEFAULT_MODEL_FILENAME
 

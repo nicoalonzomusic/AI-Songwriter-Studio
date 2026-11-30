@@ -141,6 +141,7 @@ class FoobarPlaybackEngine:
         if exe is None or not exe.is_file():
             return False
         self.paths.ensure_foobar_portable_marker()
+        self.paths.ensure_foobar_beefweb_config()
         env = dict(os.environ)
         env.update(apply_process_cache_env(self.paths))
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -182,44 +183,75 @@ class FoobarPlaybackEngine:
         playlists = pdata.get("playlists") if isinstance(pdata, dict) else None
         if isinstance(playlists, list) and playlists:
             for item in playlists:
-                if isinstance(item, dict) and item.get("isCurrent"):
-                    return str(item.get("id") or "0")
+                if isinstance(item, dict) and str(item.get("title") or "").strip().lower() == "songwriterai":
+                    if item.get("id") is not None:
+                        return str(item["id"])
+        try:
+            _, created = self._http_json(
+                "POST",
+                "/api/playlists/add",
+                {"title": "SongwriterAI", "setCurrent": True},
+                timeout=1.5,
+            )
+            if isinstance(created, dict) and created.get("id") is not None:
+                return str(created["id"])
+        except FoobarError:
+            pass
+        if isinstance(playlists, list) and playlists:
+            for item in playlists:
+                if isinstance(item, dict) and item.get("isCurrent") and item.get("id") is not None:
+                    return str(item["id"])
             first = playlists[0]
             if isinstance(first, dict) and first.get("id") is not None:
                 return str(first["id"])
-        _, created = self._http_json(
-            "POST",
-            "/api/playlists/add",
-            {"title": "SongwriterAI", "setCurrent": True},
-            timeout=1.5,
-        )
-        if isinstance(created, dict) and created.get("id") is not None:
-            return str(created["id"])
         return "0"
 
-    def _resolve_loop_mode_payload(self, player_data: dict[str, Any], loop_enabled: bool) -> dict[str, Any]:
+    def _extract_playback_order_meta(self, player_data: dict[str, Any]) -> tuple[list[str], int | None]:
         modes = player_data.get("playbackModes")
+        mode_idx = player_data.get("playbackMode")
         if isinstance(modes, list) and modes:
+            return [str(m or "") for m in modes], (mode_idx if isinstance(mode_idx, int) else None)
+        options = player_data.get("options")
+        if isinstance(options, list):
+            for opt in options:
+                if isinstance(opt, dict) and str(opt.get("id") or "") == "playbackOrder":
+                    names = opt.get("enumNames") if isinstance(opt.get("enumNames"), list) else []
+                    val = opt.get("value")
+                    return [str(n or "") for n in names], (val if isinstance(val, int) else None)
+        return [], (mode_idx if isinstance(mode_idx, int) else None)
+
+    def _resolve_loop_mode_payload(self, player_data: dict[str, Any], loop_enabled: bool) -> dict[str, Any]:
+        modes, _ = self._extract_playback_order_meta(player_data)
+        target_idx = 2 if loop_enabled else 0
+        if modes:
             target = "repeat (track)" if loop_enabled else "default"
+            matched = False
             for idx, name in enumerate(modes):
                 if str(name or "").strip().lower() == target:
-                    return {"playbackMode": idx}
-            if loop_enabled:
+                    target_idx = idx
+                    matched = True
+                    break
+            if not matched and loop_enabled:
                 for idx, name in enumerate(modes):
-                    if "repeat" in str(name or "").lower() and "track" in str(name or "").lower():
-                        return {"playbackMode": idx}
-            return {"playbackMode": 2 if loop_enabled else 0}
-        return {"playbackMode": 2 if loop_enabled else 0}
+                    low = str(name or "").lower()
+                    if "repeat" in low and "track" in low:
+                        target_idx = idx
+                        break
+        payload: dict[str, Any] = {"playbackMode": target_idx}
+        options = player_data.get("options")
+        if isinstance(options, list) and any(isinstance(o, dict) and o.get("id") == "playbackOrder" for o in options):
+            payload["options"] = [{"id": "playbackOrder", "value": target_idx}]
+        return payload
 
     def _format_beefweb_status(self, wrapper: dict[str, Any]) -> dict[str, Any]:
         player = wrapper.get("player") if isinstance(wrapper.get("player"), dict) else {}
         active = player.get("activeItem") if isinstance(player.get("activeItem"), dict) else {}
         vol_meta = player.get("volume") if isinstance(player.get("volume"), dict) else {}
-        modes = player.get("playbackModes") if isinstance(player.get("playbackModes"), list) else []
-        mode_idx = player.get("playbackMode")
+        modes, mode_idx = self._extract_playback_order_meta(player)
         loop_on = False
         if isinstance(mode_idx, int) and 0 <= mode_idx < len(modes):
-            loop_on = "repeat" in str(modes[mode_idx]).lower() and "track" in str(modes[mode_idx]).lower()
+            low = str(modes[mode_idx]).lower()
+            loop_on = "repeat" in low and "track" in low
         elif isinstance(mode_idx, int):
             loop_on = mode_idx == 2
 
@@ -328,15 +360,24 @@ class FoobarPlaybackEngine:
                     self._http_json("POST", "/api/player", {"position": max(0.0, float(offset))}, timeout=1.5)
 
                 updated = self._probe_beefweb(timeout=1.0)
+                if offset > 0.5 and updated is not None:
+                    cur_pos = float(((updated.get("player") or {}).get("activeItem") or {}).get("position") or 0.0)
+                    if cur_pos < offset - 0.5:
+                        time.sleep(0.12)
+                        self._http_json("POST", "/api/player", {"position": max(0.0, float(offset))}, timeout=1.5)
+                        updated = self._probe_beefweb(timeout=1.0) or updated
                 if updated is not None:
                     return self._format_beefweb_status(updated)
                 return self.status()
 
             if mode == "foobar2000-cli":
+                was_running = self._proc is not None and self._proc.poll() is None
                 self._cli_loop = bool(loop)
                 self._cli_volume = max(0.0, min(1.0, float(volume)))
-                self._run_cli([f'/command:{"Repeat (track)" if loop else "Default"}'])
                 self._run_cli([resolved_path])
+                if not was_running:
+                    time.sleep(0.35)
+                self._run_cli([f'/command:{"Repeat (track)" if loop else "Default"}'])
                 self._cli_playing = True
                 return self.status()
 

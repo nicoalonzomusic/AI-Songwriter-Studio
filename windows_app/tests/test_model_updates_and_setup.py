@@ -128,6 +128,13 @@ class TestModelUpdatesAndSetup(unittest.TestCase):
         self.assertIn('"--n-gpu-layers",\n                "0"', llama_py)
         self.assertIn("threads = max(2, min(cpu_count, 6))", llama_py)
 
+        # Foobar2000 v2.x x64 portable + foo_beefweb x64 extraction + PE64 & loopback config checks
+        self.assertIn("portable_mode_enabled", setup_bat)
+        self.assertIn("x64/foo_beefweb.dll", setup_bat)
+        self.assertIn("beefweb.root/*", setup_bat)
+        self.assertIn("0x8664", setup_bat)
+        self.assertIn("allowRemote=$false", setup_bat)
+
     def test_error_visibility_and_model_switcher_ui_contracts(self) -> None:
         win_root = Path(__file__).resolve().parents[1]
         html = (win_root / "app" / "static" / "index.html").read_text(encoding="utf-8")

@@ -115,6 +115,7 @@
       pollTimer: null,
       seekTimer: null,
       volTimer: null,
+      seekPendingUntil: 0,
     },
     refUiMap: {},
   };
@@ -134,7 +135,10 @@
     fb.playbackState = snap.playbackState || "stopped";
     fb.activeProjectId = snap.activeProjectId || null;
     fb.activeSourceKey = snap.activeSourceKey || null;
-    fb.position = Number.isFinite(Number(snap.position)) ? Number(snap.position) : 0;
+    const isSeeking = Date.now() < (fb.seekPendingUntil || 0);
+    if (!isSeeking) {
+      fb.position = Number.isFinite(Number(snap.position)) ? Number(snap.position) : 0;
+    }
     fb.duration = Number.isFinite(Number(snap.duration)) ? Number(snap.duration) : 0;
 
     if (isFoobarEngineActive()) {
@@ -147,8 +151,10 @@
           if (fb.duration > 0 && ui.seekSlider) {
             ui.seekSlider.max = String(fb.duration);
           }
-          if (ui.seekSlider) ui.seekSlider.value = String(fb.position);
-          if (ui.timeCur) ui.timeCur.textContent = fmtTime(fb.position);
+          if (!isSeeking) {
+            if (ui.seekSlider) ui.seekSlider.value = String(fb.position);
+            if (ui.timeCur) ui.timeCur.textContent = fmtTime(fb.position);
+          }
           if (fb.duration > 0 && ui.timeDur) ui.timeDur.textContent = fmtTime(fb.duration);
         }
       } else {
@@ -159,8 +165,10 @@
         const tc = el("timeCurrent");
         const td = el("timeDuration");
         if (fb.duration > 0 && sb) sb.max = String(fb.duration);
-        if (sb) sb.value = String(fb.position);
-        if (tc) tc.textContent = fmtTime(fb.position);
+        if (!isSeeking) {
+          if (sb) sb.value = String(fb.position);
+          if (tc) tc.textContent = fmtTime(fb.position);
+        }
         if (fb.duration > 0 && td) td.textContent = fmtTime(fb.duration);
       }
       syncMainInstrumentalPlaybackUi();
@@ -690,6 +698,9 @@
   async function loadProject(projectId) {
     el("projectError").classList.add("hidden");
     try {
+      if (state.project && state.project.id !== projectId && isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey) {
+        await foobarApiPost("/api/playback/stop").catch(() => {});
+      }
       const proj = await apiJson(`/api/projects/${projectId}`);
       state.project = proj;
       state.editingMainVibe = false;
@@ -1254,6 +1265,8 @@
         const nextPos = Number(seekSlider.value);
         timeCur.textContent = fmtTime(nextPos);
         if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === `ref:${ref.id}` && state.foobarPlayback?.beefwebConnected) {
+          state.foobarPlayback.position = nextPos;
+          state.foobarPlayback.seekPendingUntil = Date.now() + 450;
           if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
           state.foobarPlayback.seekTimer = setTimeout(() => {
             foobarApiPost("/api/playback/seek", { position: nextPos }).catch(() => {});
@@ -1441,6 +1454,7 @@
       });
       state.project = updated;
       renderAudioReferences();
+      await refreshFoobarEngineStatus();
     } catch (err) {
       el("refStatus").textContent = `Remove error: ${err.message}`;
     }
@@ -6351,6 +6365,9 @@
       el("audioStatus").classList.remove("hidden");
       el("audioStatus").textContent = "Analyzing BPM/Key & saving instrumental to D:...";
       try {
+        if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === "instrumental") {
+          await foobarApiPost("/api/playback/stop").catch(() => {});
+        }
         const analysis = await analyzeAudioReferenceFile(file);
         const headers = {
           "X-Filename": encodeURIComponent(file.name),
@@ -6384,6 +6401,7 @@
         state.project = updated;
         state.loopEnabled = false;
         renderProject();
+        await refreshFoobarEngineStatus();
       } catch (err) {
         el("audioStatus").textContent = `Remove error: ${err.message}`;
       }
@@ -7179,6 +7197,7 @@
       el("timeCurrent").textContent = fmtTime(nextTime);
       if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === "instrumental" && state.foobarPlayback?.beefwebConnected) {
         state.foobarPlayback.position = nextTime;
+        state.foobarPlayback.seekPendingUntil = Date.now() + 450;
         if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
         state.foobarPlayback.seekTimer = setTimeout(() => {
           foobarApiPost("/api/playback/seek", { position: nextTime }).catch(() => {});
@@ -7199,6 +7218,7 @@
       el("timeCurrent").textContent = fmtTime(nextTime);
       if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === "instrumental" && state.foobarPlayback?.beefwebConnected) {
         state.foobarPlayback.position = nextTime;
+        state.foobarPlayback.seekPendingUntil = Date.now() + 450;
         if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
         state.foobarPlayback.seekTimer = setTimeout(() => {
           foobarApiPost("/api/playback/seek", { position: nextTime }).catch(() => {});
