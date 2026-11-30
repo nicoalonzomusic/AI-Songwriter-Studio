@@ -227,6 +227,10 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, diag)
                 return
 
+            if path == "/api/models":
+                self._send_json(200, ctx.llama.list_models_info())
+                return
+
             if path == "/api/source-review":
                 text = build_source_review_text(ctx.paths.root)
                 raw = text.encode("utf-8")
@@ -682,6 +686,17 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(200, result)
                 except (ProjectError, LlamaError, ValueError) as exc:
                     self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
+                return
+
+            if path == "/api/models/select":
+                try:
+                    body = self._read_json_body()
+                    info = ctx.llama.switch_model(str(body.get("filename") or ""))
+                    self._send_json(200, info)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except LlamaError as exc:
+                    self._send_json(503, {"error": str(exc)})
                 return
 
             if path == "/api/diagnostics/test-inference":

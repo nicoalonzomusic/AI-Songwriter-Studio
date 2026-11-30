@@ -35,4 +35,12 @@ Even with all application-managed files, caches, and temp directories directed t
 - Windows USB/MTP file transfer or Windows Defender scanning may buffer briefly on `C:` during copy.
 - Hardware/audio drivers operate from `C:\Windows\System32`.
 
+## Updating or Swapping AI Models Anytime
+You can upgrade or replace the local AI model whenever you want without reinstalling:
+1. Copy any newer `.gguf` model file into `D:\SongwriterAI\models\` (for example a newer Qwen GGUF or Llama GGUF).
+2. Open the **Diagnostics** tab in the app, click **Refresh Model List**, choose the model, and click **Switch Active Model** (the app automatically restarts `llama-server.exe` on the new weights).
+3. You can also place a new `.gguf` in `D:\SongwriterAI\downloads\` and re-run `SETUP.bat`—it automatically moves it into `D:\SongwriterAI\models\`, records its SHA-256, and activates it if `Qwen3-4B-Q4_K_M.gguf` was replaced.
+4. Hardware note for your GTX 1060 3 GB / 32 GB DDR4: CPU mode (`-ngl 0`, 6 threads) safely supports any ~2 GB–12 GB GGUF model inside your 32 GB system RAM without crashing the 3 GB VRAM GPU.
+
 We do not claim absolutely zero `C:` writes by Windows itself; all application-managed files, caches, and temp files stay on `D:\SongwriterAI`.
+

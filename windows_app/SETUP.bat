@@ -195,37 +195,60 @@ if "!LLAMA_EXE!"=="" (
     )
 )
 
-REM 7. Place model and record SHA-256 checksum (never claim integrity verified without trusted expected hash)
+REM 7. Place GGUF model (default or updated .gguf) and record SHA-256 checksum
 echo.
-echo [4/4] Checking Qwen3-4B Q4_K_M GGUF model...
-set "MODEL_TARGET=%ROOT%\models\Qwen3-4B-Q4_K_M.gguf"
-if not exist "%MODEL_TARGET%" (
-    if exist "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf" (
-        echo Moving Qwen3-4B-Q4_K_M.gguf from downloads\ to models\...
-        move /Y "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf" "%MODEL_TARGET%" >nul
+echo [4/4] Checking GGUF AI model (default Qwen3-4B-Q4_K_M.gguf or any .gguf update)...
+for %%M in ("%ROOT%\downloads\*.gguf") do (
+    if not exist "%ROOT%\models\%%~nxM" (
+        echo Moving %%~nxM from downloads\ to models\...
+        move /Y "%%~fM" "%ROOT%\models\%%~nxM" >nul
         if errorlevel 1 (
-            echo [FAIL] Could not move model file to "%MODEL_TARGET%".
+            echo [FAIL] Could not move "%%~nxM" to "%ROOT%\models\%%~nxM".
             set "SETUP_FAILED=1"
         )
     )
 )
 
-if exist "%MODEL_TARGET%" (
-    echo Computing local SHA-256 checksum (takes ~15 seconds)...
-    for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash -LiteralPath '%MODEL_TARGET%' -Algorithm SHA256).Hash"`) do set "MODEL_HASH=%%H"
-    if "!MODEL_HASH!"=="" (
-        echo [FAIL] Failed to compute SHA-256 checksum for "%MODEL_TARGET%".
-        set "SETUP_FAILED=1"
-    ) else (
-        powershell -NoProfile -Command "$manifest = Get-Content -LiteralPath '%ROOT%\manifests\models.json' -Raw | ConvertFrom-Json; $expected = $manifest.default_lyric_model.expected_sha256; $verified = $false; $status = 'checksum recorded; integrity not verified'; if ($expected -and ($expected -ne '')) { if ($expected.ToUpper() -eq '!MODEL_HASH!'.ToUpper()) { $verified = $true; $status = 'integrity verified' } else { Write-Error 'Model SHA-256 mismatch against expected_sha256 in manifests/models.json'; exit 2 } }; $obj = @{ filename='Qwen3-4B-Q4_K_M.gguf'; sha256='!MODEL_HASH!'; expected_sha256=$expected; verified_against_expected=$verified; status=$status; bytes=(Get-Item -LiteralPath '%MODEL_TARGET%').Length; recorded_at=(Get-Date).ToString('o') }; $obj | ConvertTo-Json | Set-Content -LiteralPath '%ROOT%\logs\model_integrity.json' -Encoding UTF8; Write-Host ('[INFO] Model status: ' + $status + ' (SHA-256: !MODEL_HASH!)')"
-        if errorlevel 1 (
-            echo [FAIL] Model checksum verification failed.
-            set "SETUP_FAILED=1"
+set "MODEL_TARGET=%ROOT%\models\Qwen3-4B-Q4_K_M.gguf"
+set "MODEL_NAME=Qwen3-4B-Q4_K_M.gguf"
+if not exist "%MODEL_TARGET%" (
+    set "MODEL_TARGET="
+    set "MODEL_NAME="
+    for /f "delims=" %%F in ('dir /b /a-d /o-d "%ROOT%\models\*.gguf" 2^>nul') do (
+        if "!MODEL_TARGET!"=="" (
+            set "MODEL_TARGET=%ROOT%\models\%%F"
+            set "MODEL_NAME=%%F"
         )
     )
+)
+
+if defined MODEL_TARGET (
+    if exist "!MODEL_TARGET!" (
+        echo Active GGUF model found: "!MODEL_NAME!"
+        echo Computing local SHA-256 checksum ^(takes ~15 seconds^)...
+        set "SW_SETUP_ROOT=%ROOT%"
+        set "SW_MODEL_TARGET=!MODEL_TARGET!"
+        set "SW_MODEL_NAME=!MODEL_NAME!"
+        for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash -LiteralPath $env:SW_MODEL_TARGET -Algorithm SHA256).Hash"`) do set "MODEL_HASH=%%H"
+        if "!MODEL_HASH!"=="" (
+            echo [FAIL] Failed to compute SHA-256 checksum for "!MODEL_TARGET!".
+            set "SETUP_FAILED=1"
+        ) else (
+            set "SW_MODEL_HASH=!MODEL_HASH!"
+            powershell -NoProfile -Command "$root=$env:SW_SETUP_ROOT; $modelPath=$env:SW_MODEL_TARGET; $modelName=$env:SW_MODEL_NAME; $hash=$env:SW_MODEL_HASH; $manifestPath=Join-Path $root 'manifests\models.json'; $manifest=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json; $expected=$null; if ($modelName -eq $manifest.default_lyric_model.filename) { $expected=$manifest.default_lyric_model.expected_sha256 }; $verified=$false; $status='checksum recorded; integrity not verified'; if ($expected -and ($expected -ne '')) { if ($expected.ToUpper() -eq $hash.ToUpper()) { $verified=$true; $status='integrity verified' } else { Write-Error 'Model SHA-256 mismatch against expected_sha256 in manifests/models.json'; exit 2 } }; $obj=@{ filename=$modelName; sha256=$hash; expected_sha256=$expected; verified_against_expected=$verified; status=$status; bytes=(Get-Item -LiteralPath $modelPath).Length; recorded_at=(Get-Date).ToString('o') }; $obj | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'logs\model_integrity.json') -Encoding UTF8; if ($modelName -ne $manifest.default_lyric_model.filename) { @{ filename=$modelName; updated_at=(Get-Date).ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'models\active_model.json') -Encoding UTF8 }; Write-Host ('[INFO] Model: ' + $modelName + ' | Status: ' + $status + ' (SHA-256: ' + $hash + ')')"
+            if errorlevel 1 (
+                echo [FAIL] Model checksum verification failed.
+                set "SETUP_FAILED=1"
+            )
+        )
+    ) else (
+        echo [FAIL] No .gguf model found in "%ROOT%\models\" or "%ROOT%\downloads\".
+        echo Default Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+        set "SETUP_FAILED=1"
+    )
 ) else (
-    echo [FAIL] Model not found at "%MODEL_TARGET%" or "%ROOT%\downloads\Qwen3-4B-Q4_K_M.gguf".
-    echo Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+    echo [FAIL] No .gguf model found in "%ROOT%\models\" or "%ROOT%\downloads\".
+    echo Default Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
     set "SETUP_FAILED=1"
 )
 

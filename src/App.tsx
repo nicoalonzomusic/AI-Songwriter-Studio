@@ -4844,6 +4844,22 @@ export default function App() {
                 )}
               </div>
               )}
+              {previewAiError && (dockMinimized || lyricsPreviewFullscreen) && (
+                <div
+                  role="alert"
+                  className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[80] max-w-[min(720px,92vw)] px-3 py-2 rounded-xl border border-red-900/70 bg-[#241013] text-xs text-red-300 shadow-2xl flex items-center gap-2"
+                >
+                  <span>{previewAiError}</span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss floating error"
+                    onClick={() => setPreviewAiError(null)}
+                    className="text-red-300 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </section>
           </div>
 

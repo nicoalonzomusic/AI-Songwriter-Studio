@@ -6,7 +6,9 @@ on Windows). No component may silently fall back to C: if D: is unavailable.
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -128,6 +130,77 @@ class AppPaths:
 
     def default_model_path(self) -> Path:
         return self.models_dir / DEFAULT_MODEL_FILENAME
+
+    def active_model_config_file(self) -> Path:
+        return self.models_dir / "active_model.json"
+
+    def list_available_models(self) -> list[Path]:
+        if not self.models_dir.exists():
+            return []
+        models = [
+            p
+            for p in self.models_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".gguf"
+        ]
+        models.sort(key=lambda p: (0 if p.name == DEFAULT_MODEL_FILENAME else 1, p.name.lower()))
+        return models
+
+    def active_model_path(self) -> Path:
+        env_model = os.environ.get("SONGWRITER_MODEL", "").strip()
+        if env_model:
+            candidate = Path(env_model)
+            if not candidate.is_absolute():
+                candidate = self.models_dir / candidate.name
+            if candidate.is_file() and candidate.suffix.lower() == ".gguf":
+                return candidate
+
+        cfg_file = self.active_model_config_file()
+        if cfg_file.is_file():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                fname = str(data.get("filename") or "").strip()
+                if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+                    candidate = (self.models_dir / fname).resolve()
+                    if (
+                        candidate.parent == self.models_dir.resolve()
+                        and candidate.is_file()
+                        and candidate.suffix.lower() == ".gguf"
+                    ):
+                        return candidate
+            except Exception:
+                pass
+
+        default_path = self.default_model_path()
+        if default_path.is_file():
+            return default_path
+
+        available = self.list_available_models()
+        if available:
+            # Auto-pick the most recently updated .gguf model when the default filename was replaced
+            newest = max(available, key=lambda p: (p.stat().st_mtime, p.name))
+            return newest
+
+        return default_path
+
+    def set_active_model(self, filename: str) -> Path:
+        clean = str(filename or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            raise ValueError("Model filename must be a plain .gguf filename inside the models folder.")
+        if not clean.lower().endswith(".gguf"):
+            raise ValueError("Selected model file must have a .gguf extension.")
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        models_resolved = self.models_dir.resolve()
+        candidate = (self.models_dir / clean).resolve()
+        if candidate.parent != models_resolved or not candidate.is_file():
+            raise ValueError(f"Model '{clean}' was not found in '{self.models_dir}'.")
+        payload = {
+            "filename": candidate.name,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp_cfg = self.active_model_config_file().with_suffix(".json.tmp")
+        tmp_cfg.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_cfg, self.active_model_config_file())
+        return candidate
 
     def lyricists_file(self) -> Path:
         return self.root / "lyricists.json"

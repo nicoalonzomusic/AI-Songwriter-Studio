@@ -11,9 +11,16 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-from .config import AppPaths, LLAMA_HOST, LLAMA_PORT, apply_process_cache_env
+from .config import (
+    AppPaths,
+    DEFAULT_MODEL_FILENAME,
+    LLAMA_HOST,
+    LLAMA_PORT,
+    apply_process_cache_env,
+)
 
 
 class LlamaError(RuntimeError):
@@ -713,6 +720,7 @@ class LlamaServerManager:
         self.port = port
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._loaded_model_path: Path | None = None
         self._log_handle: Any = None
         self._last_error: str | None = None
         self._last_inference_ok: bool = False
@@ -742,9 +750,48 @@ class LlamaServerManager:
                 return True
         return False
 
+    def list_models_info(self) -> dict[str, Any]:
+        active = self.paths.active_model_path()
+        proc_running = self._proc is not None and self._proc.poll() is None
+        loaded_name = self._loaded_model_path.name if (proc_running and self._loaded_model_path) else None
+        available = self.paths.list_available_models()
+        entries: list[dict[str, Any]] = []
+        for p in available:
+            size_bytes = p.stat().st_size
+            entries.append(
+                {
+                    "filename": p.name,
+                    "bytes": size_bytes,
+                    "size_gb": round(size_bytes / (1024 ** 3), 2),
+                    "is_active": p.name == active.name,
+                    "is_default": p.name == DEFAULT_MODEL_FILENAME,
+                    "is_loaded": loaded_name == p.name,
+                }
+            )
+        return {
+            "active_filename": active.name,
+            "active_present": active.is_file(),
+            "loaded_filename": loaded_name,
+            "models_dir": str(self.paths.models_dir),
+            "models": entries,
+        }
+
+    def switch_model(self, filename: str) -> dict[str, Any]:
+        target = self.paths.set_active_model(filename)
+        with self._lock:
+            changed = self._loaded_model_path is None or self._loaded_model_path != target
+        if changed:
+            self.stop()
+            self._last_error = None
+            self._last_inference_ok = False
+            self._last_inference_ms = None
+            self._last_inference_at = None
+        return self.list_models_info()
+
     def status_snapshot(self) -> dict[str, Any]:
         exe = self.paths.find_llama_server()
-        model = self.paths.default_model_path()
+        model = self.paths.active_model_path()
+        available = self.paths.list_available_models()
         healthy = self.is_healthy()
         proc_running = self._proc is not None and self._proc.poll() is None
 
@@ -762,6 +809,8 @@ class LlamaServerManager:
             "llama_exe": str(exe) if exe else None,
             "llama_exe_present": exe is not None,
             "model_path": str(model),
+            "active_model_filename": model.name,
+            "available_models": [p.name for p in available],
             "model_present": model.is_file(),
             "model_size_bytes": model.stat().st_size if model.is_file() else None,
             "server_url": self.base_url,
@@ -774,8 +823,29 @@ class LlamaServerManager:
             "last_error": self._last_error,
         }
 
-    def ensure_started(self, wait_seconds: float = 45.0) -> None:
+    def ensure_started(self, wait_seconds: float = 90.0) -> None:
         with self._lock:
+            model = self.paths.active_model_path()
+
+            # If we own a running process for a DIFFERENT model (user updated/switched models), restart it cleanly.
+            if (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._loaded_model_path is not None
+                and self._loaded_model_path != model
+            ):
+                proc = self._proc
+                self._proc = None
+                self._loaded_model_path = None
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
             if self.is_healthy():
                 return
 
@@ -787,11 +857,10 @@ class LlamaServerManager:
                 )
                 raise LlamaError(self._last_error)
 
-            model = self.paths.default_model_path()
             if not model.is_file():
                 self._last_error = (
                     f"Model file not found at '{model}'. "
-                    "Copy Qwen3-4B-Q4_K_M.gguf to models\\ or run SETUP.bat."
+                    "Copy any .gguf model (default: Qwen3-4B-Q4_K_M.gguf) into models\\ or run SETUP.bat."
                 )
                 raise LlamaError(self._last_error)
 
@@ -843,6 +912,7 @@ class LlamaServerManager:
                     stderr=subprocess.STDOUT,
                     creationflags=creationflags,
                 )
+                self._loaded_model_path = model
             except OSError as exc:
                 self._last_error = f"Failed to launch llama-server: {exc}"
                 raise LlamaError(self._last_error) from exc
@@ -960,7 +1030,7 @@ class LlamaServerManager:
             "text": content,
             "suggestions": suggestions,
             "elapsed_ms": elapsed_ms,
-            "model": parsed.get("model", self.paths.default_model_path().name),
+            "model": parsed.get("model", self.paths.active_model_path().name),
             "usage": parsed.get("usage", {}),
         }
         if apply_mode:
@@ -991,6 +1061,7 @@ class LlamaServerManager:
         with self._lock:
             proc = self._proc
             self._proc = None
+            self._loaded_model_path = None
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()

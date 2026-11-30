@@ -3158,9 +3158,30 @@
     return true;
   }
 
+  function showAiErrorBanner(message) {
+    const dockErrEl = el("dockDirectError");
+    const floatingEl = el("floatingAiError");
+    const floatingTextEl = el("floatingAiErrorText");
+    const dockHiddenOrFullscreen = Boolean(state.dockMinimized || state.lyricsPreviewFullscreen);
+    if (dockHiddenOrFullscreen && floatingEl && floatingTextEl) {
+      floatingTextEl.textContent = message;
+      floatingEl.classList.remove("hidden");
+      if (dockErrEl) dockErrEl.classList.add("hidden");
+    } else if (dockErrEl) {
+      dockErrEl.textContent = message;
+      dockErrEl.classList.remove("hidden");
+      if (floatingEl) floatingEl.classList.add("hidden");
+    }
+  }
+
+  function clearAiErrorBanner() {
+    el("dockDirectError")?.classList.add("hidden");
+    el("floatingAiError")?.classList.add("hidden");
+    el("aiError")?.classList.add("hidden");
+  }
+
   function applyDirectLyricsResult(resp, selStart, selEnd, opts = {}) {
     if (!state.project) return;
-    const dockErrEl = el("dockDirectError");
     const targetSheet = getSheetById(opts.sheetId || state.activeSheetId) || getActiveSheet();
     const visibleMap = new Map(getVisibleSheets().map((s) => [s.id, s]));
 
@@ -3177,10 +3198,7 @@
             if (en > st) {
               const hit = selectionTouchesLocked(cur.slice(st, en), sh.lockedLines);
               if (hit) {
-                if (dockErrEl) {
-                  dockErrEl.textContent = `Protected locked line cannot be replaced: "${hit}"`;
-                  dockErrEl.classList.remove("hidden");
-                }
+                showAiErrorBanner(`Protected locked line cannot be replaced: "${hit}"`);
                 return;
               }
             }
@@ -3213,10 +3231,7 @@
       const targetSlice = current.slice(selStart, selEnd);
       const lockedHit = selectionTouchesLocked(targetSlice, targetSheet.lockedLines);
       if (lockedHit) {
-        if (dockErrEl) {
-          dockErrEl.textContent = `Protected locked line cannot be replaced: "${lockedHit}"`;
-          dockErrEl.classList.remove("hidden");
-        }
+        showAiErrorBanner(`Protected locked line cannot be replaced: "${lockedHit}"`);
         return;
       }
     }
@@ -3229,9 +3244,7 @@
 
   async function requestAi(mode, opts = {}) {
     if (!state.project) return;
-    const dockErrEl = el("dockDirectError");
-    if (dockErrEl) dockErrEl.classList.add("hidden");
-    el("aiError")?.classList.add("hidden");
+    clearAiErrorBanner();
 
     const targetSheet = getSheetById(opts.sheetId || state.activeSheetId) || getActiveSheet();
     const editor = (targetSheet && getEditorForSheet(targetSheet.id)) || getActiveEditor();
@@ -3308,10 +3321,7 @@
       });
       el("llamaBadge").textContent = `Ready (${resp.elapsed_ms} ms)`;
     } catch (err) {
-      if (dockErrEl) {
-        dockErrEl.textContent = err.message;
-        dockErrEl.classList.remove("hidden");
-      }
+      showAiErrorBanner(err.message);
       await refreshDiagnostics();
     } finally {
       el("aiThinking")?.classList.add("hidden");
@@ -3511,6 +3521,38 @@
     }
   }
 
+  function renderModelSwitcher(modelsInfo) {
+    const sel = el("diagModelSelect");
+    const hint = el("diagModelHint");
+    const switchBtn = el("btnSwitchModel");
+    if (!sel || !hint) return;
+    sel.innerHTML = "";
+    const models = Array.isArray(modelsInfo?.models) ? modelsInfo.models : [];
+    if (models.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No .gguf models found in models\\";
+      sel.appendChild(opt);
+      if (switchBtn) switchBtn.disabled = true;
+      hint.textContent = `Copy any .gguf model file into ${modelsInfo?.models_dir || "D:\\SongwriterAI\\models"} and click Refresh Model List.`;
+      return;
+    }
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.filename;
+      const tags = [];
+      if (m.is_active) tags.push("Active");
+      if (m.is_loaded) tags.push("Loaded in RAM");
+      if (m.is_default) tags.push("Default");
+      const suffix = tags.length ? ` [${tags.join(", ")}]` : "";
+      opt.textContent = `${m.filename} (${m.size_gb} GB)${suffix}`;
+      if (m.is_active) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    if (switchBtn) switchBtn.disabled = false;
+    hint.textContent = `Active model: ${modelsInfo.active_filename}${modelsInfo.loaded_filename ? ` | Loaded: ${modelsInfo.loaded_filename}` : ""} | Folder: ${modelsInfo.models_dir}`;
+  }
+
   async function refreshDiagnostics() {
     try {
       const diag = await apiJson("/api/diagnostics");
@@ -3530,6 +3572,7 @@
         tbody.appendChild(tr);
       }
       el("diagReportPre").textContent = diag.text_report || "";
+      if (diag.models) renderModelSwitcher(diag.models);
       return diag;
     } catch (err) {
       el("llamaBadge").textContent = "Diagnostics unavailable";
@@ -6160,6 +6203,34 @@
       msg.textContent = `Cleaned ${res.cleaned_files} temporary file(s) from D:\\SongwriterAI\\temp.`;
       msg.classList.remove("hidden");
       await refreshDiagnostics();
+    });
+    el("btnRefreshModels")?.addEventListener("click", async () => {
+      const info = await apiJson("/api/models");
+      renderModelSwitcher(info);
+      await refreshDiagnostics();
+    });
+    el("btnSwitchModel")?.addEventListener("click", async () => {
+      const sel = el("diagModelSelect");
+      const msg = el("diagActionMessage");
+      const filename = sel ? String(sel.value || "").trim() : "";
+      if (!filename) return;
+      msg.textContent = `Switching active AI model to ${filename}...`;
+      msg.classList.remove("hidden");
+      try {
+        const info = await apiJson("/api/models/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename }),
+        });
+        renderModelSwitcher(info);
+        msg.textContent = `Switched active AI model to ${info.active_filename}. The next generation or inference test will load it cleanly.`;
+      } catch (err) {
+        msg.textContent = `Failed to switch model: ${err.message}`;
+      }
+      await refreshDiagnostics();
+    });
+    el("btnCloseFloatingAiError")?.addEventListener("click", () => {
+      clearAiErrorBanner();
     });
   }
 

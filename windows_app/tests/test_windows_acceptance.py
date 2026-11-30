@@ -14,4 +14,4 @@ class TestWindowsAcceptance(unittest.TestCase):
         self.assertTrue(storage["ok"], msg=f"D: storage issues: {storage['issues']}")
         self.assertIsNotNone(paths.find_python_exe(), "Portable Python missing on D:\\SongwriterAI\\runtime\\python")
         self.assertIsNotNone(paths.find_llama_server(), "llama-server.exe missing on D:\\SongwriterAI\\runtime\\llama")
-        self.assertTrue(paths.default_model_path().is_file(), "Qwen3-4B-Q4_K_M.gguf missing in D:\\SongwriterAI\\models")
+        self.assertTrue(paths.active_model_path().is_file(), f"No active GGUF model found in {paths.models_dir} (expected {paths.active_model_path().name})")

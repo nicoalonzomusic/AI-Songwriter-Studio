@@ -2971,3 +2971,51 @@ body.is-lyrics-fullscreen .magic-wand-fab {
 body.is-lyrics-fullscreen .studio-layout {
   grid-template-columns: minmax(0, 1fr) !important;
 }
+
+.floating-ai-error {
+  position: fixed;
+  left: 50%;
+  bottom: 62px;
+  transform: translateX(-50%);
+  z-index: 80;
+  max-width: min(720px, 92vw);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--err-border);
+  background: #241013;
+  color: var(--err-text);
+  font-size: 12px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+}
+
+.floating-ai-error-close {
+  background: transparent;
+  border: 0;
+  color: var(--err-text);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.diag-model-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diag-model-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diag-model-row .control {
+  flex: 1 1 280px;
+}

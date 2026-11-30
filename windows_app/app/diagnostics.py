@@ -47,9 +47,9 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
     storage = check_root_storage(paths, require_d_on_windows=(os.name == "nt"))
     python_exe = paths.find_python_exe()
     llama_exe = paths.find_llama_server()
-    model_path = paths.default_model_path()
+    model_path = paths.active_model_path()
 
-    expected_sha256 = _load_expected_model_sha256(paths)
+    expected_sha256 = _load_expected_model_sha256(paths) if model_path.name == DEFAULT_MODEL_FILENAME else None
     integrity_file = paths.logs_dir / "model_integrity.json"
     integrity_record = None
     checksum_recorded = False
@@ -61,7 +61,7 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
             recorded_sha = str(integrity_record.get("sha256") or "").strip().lower()
             if (
                 model_path.is_file()
-                and integrity_record.get("filename") == DEFAULT_MODEL_FILENAME
+                and integrity_record.get("filename") == model_path.name
                 and integrity_record.get("bytes") == model_path.stat().st_size
                 and bool(recorded_sha)
             ):
@@ -71,10 +71,9 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
         except Exception:
             integrity_record = None
 
-    if llama_mgr is not None:
-        llama_status = llama_mgr.status_snapshot()
-    else:
-        llama_status = LlamaServerManager(paths).status_snapshot()
+    resolved_mgr = llama_mgr if llama_mgr is not None else LlamaServerManager(paths)
+    llama_status = resolved_mgr.status_snapshot()
+    models_info = resolved_mgr.list_models_info()
 
     if not model_path.is_file():
         model_state = "File missing"
@@ -120,7 +119,7 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
             "detail": str(llama_exe) if llama_exe else f"Missing under {paths.llama_dir}",
         },
         {
-            "name": f"Lyric Model ({DEFAULT_MODEL_FILENAME})",
+            "name": f"Lyric Model ({model_path.name})",
             "status": model_state,
             "detail": model_detail,
         },
@@ -169,6 +168,7 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
         },
         "storage": storage,
         "llama": llama_status,
+        "models": models_info,
         "integrity_record": integrity_record,
         "components": components,
         "strict_ok": strict_ok,

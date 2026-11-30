@@ -389,6 +389,11 @@
         </div>
       </div>
     </footer>
+
+    <div id="floatingAiError" class="floating-ai-error hidden" role="alert">
+      <span id="floatingAiErrorText"></span>
+      <button id="btnCloseFloatingAiError" class="floating-ai-error-close" type="button" aria-label="Dismiss error">&times;</button>
+    </div>
   </main>
 
   <!-- DIAGNOSTICS TAB -->
@@ -428,6 +433,21 @@
         <h2>Copyable Diagnostic Report</h2>
         <pre id="diagReportPre" class="diag-pre"></pre>
       </div>
+    </div>
+
+    <div class="diag-panel">
+      <div class="diag-model-head">
+        <div>
+          <h2>Local AI Model (Updates &amp; Hot-Swap)</h2>
+          <p class="meta-text">Drop any new <code>.gguf</code> model into <code>D:\SongwriterAI\models\</code> anytime, click Refresh List, then Switch Active Model without reinstalling.</p>
+        </div>
+        <button id="btnRefreshModels" class="btn btn-secondary btn-compact" type="button">Refresh Model List</button>
+      </div>
+      <div class="diag-model-row">
+        <select id="diagModelSelect" class="control" aria-label="Select local GGUF model"></select>
+        <button id="btnSwitchModel" class="btn btn-primary btn-compact" type="button">Switch Active Model</button>
+      </div>
+      <div id="diagModelHint" class="meta-text"></div>
     </div>
   </main>
 
