@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -5,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+import zipfile
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -502,6 +505,12 @@ class FakeElement {
   }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(n) { this.children.push(n); return n; }
+  insertBefore(n, ref) {
+    const idx = this.children.indexOf(ref);
+    if (idx === -1) this.children.push(n);
+    else this.children.splice(idx, 0, n);
+    return n;
+  }
   addEventListener(type, fn) {
     if (!this.listeners[type]) this.listeners[type] = [];
     this.listeners[type].push(fn);
@@ -537,6 +546,11 @@ class FakeElement {
   }
   blur() {
     if (typeof fakeDocument !== "undefined" && fakeDocument.activeElement === this) fakeDocument.activeElement = null;
+  }
+  click() {}
+  select() {}
+  closest(sel) {
+    return fakeMatchesSelector(this, sel) ? this : null;
   }
   remove() {}
   load() {}
@@ -659,6 +673,13 @@ function reg(tag, id, extra = {}) {
   ["tbody", "diagTableBody"], ["pre", "diagReportPre"], ["div", "diagActionMessage", { hidden: true }],
   ["button", "btnCopyDiagTop"], ["button", "btnCopyDiag"], ["button", "btnRefreshDiag"],
   ["button", "btnExportSourceReview"], ["button", "btnTestInference"], ["button", "btnCleanTemp"],
+  ["div", "exportModal", { hidden: true }], ["button", "btnCloseExportModal"],
+  ["button", "btnExportModeZip"], ["button", "btnExportModeSeparate"],
+  ["div", "exportArchiveField"], ["input", "inputExportArchiveName"],
+  ["select", "selectExportTextFormat", { value: "txt" }], ["input", "inputExportCustomExt", { hidden: true }],
+  ["input", "exportSelectAll"], ["span", "exportSelectedSummary"],
+  ["div", "exportItemsList"], ["div", "exportModalError", { hidden: true }],
+  ["button", "btnCancelExport"], ["button", "btnConfirmExport"],
 ].forEach(([t, id, ex]) => reg(t, id, ex));
 
 byId["btnSaveLyricist"].classList.add("is-incomplete");
@@ -741,9 +762,18 @@ const winListeners = {};
 let osClipboard = "";
 let clipboardReadBlocked = false;
 
+const downloadedRecords = [];
 const fakeDocument = {
   activeElement: null,
-  body: { classList: makeClassList() },
+  body: {
+    classList: makeClassList(),
+    appendChild: (node) => {
+      if (node && node.tagName === "A") {
+        downloadedRecords.push({ href: node.href, download: node.download });
+      }
+      return node;
+    },
+  },
   getElementById: (id) => byId[id] || null,
   createElement: (tag) => new FakeElement(tag),
   querySelectorAll: (sel) => {
@@ -791,6 +821,7 @@ const sandbox = {
   document: fakeDocument,
   navigator: fakeNavigator,
   localStorage: fakeLocalStorage,
+  URL: { createObjectURL: (b) => { sandbox.__lastBlob = b; return "blob:mock-export"; }, revokeObjectURL: () => {} },
   fetch: (url, opts) => fetch(url.startsWith("/") ? `${baseUrl}${url}` : url, opts),
   Audio: function () { return new FakeElement("audio"); },
   setTimeout,
@@ -1479,7 +1510,8 @@ vm.runInNewContext(appJsCode, sandbox);
     await initS2DelBtn.dispatch("click");
   }
   assert.strictEqual(byId["sheetCountBadge"].textContent, "1/3");
-  assert.strictEqual(byId["sheetBar-sheet-1"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["sheetBar-sheet-1"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["sheetsStage"].classList.contains("single-sheet"), true);
 
   const centerStageEl = byId["centerStage"];
   const lyricColEl = byId["lyricColumn"];
@@ -2191,11 +2223,13 @@ vm.runInNewContext(appJsCode, sandbox);
 
   // 10b. Multi-Sheet Lifecycle (1/3 -> 2/3 -> 3/3, width inherit, independent resize, drag-swap, minimize/restore, delete/undo, multi-sheet AI)
   assert.strictEqual(byId["sheetCountBadge"].textContent, "1/3");
-  assert.strictEqual(byId["sheetBar-sheet-1"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["sheetBar-sheet-1"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["sheetsStage"].classList.contains("single-sheet"), true);
 
   await byId["btnAddLyricSheet"].dispatch("click");
   assert.strictEqual(byId["sheetCountBadge"].textContent, "2/3");
   assert.strictEqual(byId["sheetBar-sheet-1"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["sheetsStage"].classList.contains("single-sheet"), false);
   const s2Card = byId["sheetsStage"].children.find((c) => c.id === "sheetCard-sheet-2");
   assert.ok(s2Card);
   assert.strictEqual(s2Card.style.width, "420px"); // inherited Sheet 1's width
@@ -2416,6 +2450,68 @@ vm.runInNewContext(appJsCode, sandbox);
   assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), true);
   assert.strictEqual(s1CardEl.style.width, fsS1Width);
   assert.strictEqual(s1CardEl.style.height, fsSharedH);
+
+  // 10f. Fullscreen Preview right-click context menu parity (Generate next line on Sheet 1 & Sheet 2),
+  // editable/clearable Sheet Titles in both normal & fullscreen modes, Export Cancel return state, and bit-transparent audio props!
+  ed.value = "First line in fullscreen";
+  ed.setSelectionRange(ed.value.length, ed.value.length);
+  await ed.dispatch("contextmenu", { clientX: 240, clientY: 180 });
+  assert.strictEqual(byId["lyricContextMenu"].classList.contains("hidden"), false);
+  await byId["ctxGenerateNext"].dispatch("click");
+  await waitForAiDone();
+  assert.ok(ed.value.includes("Shining down the open lane"));
+
+  s2Ed.value = "Second sheet fullscreen line";
+  s2Ed.setSelectionRange(s2Ed.value.length, s2Ed.value.length);
+  await s2Ed.dispatch("contextmenu", { clientX: 640, clientY: 180 });
+  assert.strictEqual(byId["lyricContextMenu"].classList.contains("hidden"), false);
+  await byId["ctxGenerateNext"].dispatch("click");
+  await waitForAiDone();
+  assert.ok(s2Ed.value.includes("Shining down the open lane"));
+
+  // Lock Song Title to "The Dark Knight", edit Sheet 2 title -> revert back to "Sheet 2", delete Sheet 1 title to blank -> verify carries over & Cancel keeps fullscreen!
+  byId["briefTitle"].value = "The Dark Knight";
+  await byId["briefTitle"].dispatch("keydown", { key: "Enter" });
+  const s1TitleBtn = byId["sheetBar-sheet-1"].querySelector(".sheet-card-title");
+  const s1TitleInput = byId["sheetBar-sheet-1"].querySelector(".sheet-card-title-input");
+  assert.ok(s1TitleBtn && s1TitleInput);
+  await s1TitleBtn.dispatch("click");
+  s1TitleInput.value = "";
+  await s1TitleInput.dispatch("keydown", { key: "Enter" });
+  assert.strictEqual(s1TitleBtn.textContent, "");
+  assert.strictEqual(s1TitleBtn.classList.contains("is-blank"), true);
+
+  // Exit Fullscreen -> blank Sheet 1 title carries over to normal mode; test 1-sheet editable title too; re-enter Fullscreen for Export test
+  await byId["btnLyricsPreview"].dispatch("click");
+  assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), false);
+  assert.strictEqual(s1TitleBtn.textContent, "");
+  await byId["btnLyricsPreview"].dispatch("click");
+  assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), true);
+
+  // Open Export modal from Fullscreen Preview -> verify .zip default + The Dark Knight-1..3.txt + ALL checked -> Cancel preserves Fullscreen!
+  await byId["btnExportTxt"].dispatch("click");
+  assert.strictEqual(byId["exportModal"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["inputExportArchiveName"].value, "The Dark Knight.zip");
+  const itemInputs = byId["exportItemsList"].querySelectorAll(".export-item-filename");
+  const itemNames = itemInputs.map((n) => n.value);
+  assert.ok(itemNames.includes("The Dark Knight-1.txt"));
+  assert.ok(itemNames.includes("The Dark Knight-2.txt"));
+  assert.ok(itemNames.includes("The Dark Knight-3.txt"));
+  await byId["btnCancelExport"].dispatch("click");
+  assert.strictEqual(byId["exportModal"].classList.contains("hidden"), true);
+  assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), true);
+
+  // Confirm Export OK -> hits live backend & triggers download with "The Dark Knight.zip"
+  await byId["btnExportTxt"].dispatch("click");
+  await byId["btnConfirmExport"].dispatch("click");
+  for (let i = 0; i < 40; i++) {
+    if (downloadedRecords.some((r) => r.download === "The Dark Knight.zip")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(downloadedRecords.some((r) => r.download === "The Dark Knight.zip"));
+  assert.strictEqual(byId["audioPlayer"].playbackRate, 1);
+  assert.strictEqual(byId["audioPlayer"].defaultPlaybackRate, 1);
+
   await byId["btnLyricsPreview"].dispatch("click");
   assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), false);
 
@@ -2444,8 +2540,8 @@ vm.runInNewContext(appJsCode, sandbox);
                     )
                     self.assertIn("ALL_NODE_DOM_CHECKS_PASSED", proc.stdout)
 
-                    # Verify 17 previous + 1 final cleared-notes verification AI call = 18
-                    self.assertEqual(len(_MockUiLlamaHandler.recorded_modes), 18)
+                    # Verify 18 previous + 2 fullscreen Preview right-click AI calls (10f) = 20
+                    self.assertEqual(len(_MockUiLlamaHandler.recorded_modes), 20)
                     self.assertIn("PRIOR LYRICS BEFORE CURSOR", _MockUiLlamaHandler.recorded_modes[0]["messages"][1]["content"])
                     self.assertIn("Cold coffee on the kitchen floor", _MockUiLlamaHandler.recorded_modes[1]["messages"][1]["content"])
                     self.assertIn("rhyme", _MockUiLlamaHandler.recorded_modes[2]["messages"][1]["content"].lower())
@@ -2531,6 +2627,11 @@ vm.runInNewContext(appJsCode, sandbox);
                     self.assertNotIn("Main beat pocket notes", prompt_cleared_audio)
                     self.assertNotIn("Copper key inside the marble lock", prompt_cleared_audio)
                     self.assertIn("Silver static on the midnight dial", prompt_cleared_audio)
+                    prompt_fullscreen_s1 = _MockUiLlamaHandler.recorded_modes[18]["messages"][1]["content"]
+                    self.assertIn("First line in fullscreen", prompt_fullscreen_s1)
+                    prompt_fullscreen_s2 = _MockUiLlamaHandler.recorded_modes[19]["messages"][1]["content"]
+                    self.assertIn("Second sheet fullscreen line", prompt_fullscreen_s2)
+                    self.assertIn('DEFAULT AI BUTTON ACTION: "Generate next line"', prompt_fullscreen_s2)
                 finally:
                     httpd.shutdown()
                     httpd.server_close()
@@ -2624,7 +2725,10 @@ vm.runInNewContext(appJsCode, sandbox);
             self.assertIn("renderCroppedImageBase64", tsx)
             self.assertNotIn("max-h-[175px]", tsx)
             self.assertLess(tsx.index("<span>Lock Line</span>"), tsx.index("ref={lyricColumnRef}"))
-            self.assertLess(tsx.index("Export .txt"), tsx.index("ref={lyricColumnRef}"))
+            self.assertIn("openExportModal", tsx)
+            self.assertIn(">\n                      Export\n                    </button>", tsx)
+            self.assertNotIn(">Export .txt<", tsx)
+            self.assertLess(tsx.index("onClick={openExportModal}"), tsx.index("ref={lyricColumnRef}"))
             self.assertIn("aria-label={`Resize Sheet ${sheet.sheetNumber} width`}", tsx)
             self.assertIn("dockWidthResizeRef", tsx)
             self.assertIn('aria-label="Minimize AI bar"', tsx)
@@ -2709,6 +2813,168 @@ vm.runInNewContext(appJsCode, sandbox);
         self.assertLess(html.index('id="inputManualBpm"'), html.index('id="refDetails"'))
         self.assertIn("makeDefaultSheetsList", app_js)
         self.assertIn("mainInstOpen: true, refOpen: true, imgOpen: true", app_js)
+        self.assertIn('id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export</button>', html)
+        self.assertNotIn("Export .txt", html)
+        self.assertIn('id="exportModal"', html)
+        self.assertIn("resolveSheetExportFilenameJS", app_js)
+        self.assertIn("applyBitTransparentAudioProps", app_js)
+        if tsx_path.is_file():
+            self.assertIn("buildStandardZip", tsx)
+            self.assertIn("applyBitTransparentAudio", tsx)
+            self.assertIn("commitPreviewSheetTitle", tsx)
+
+    def test_export_bundle_zip_naming_sheet_titles_and_binary_fidelity(self) -> None:
+        win_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = AppPaths.from_root(Path(tmp) / "SongwriterAI")
+            paths.ensure_managed_dirs()
+            shutil.copytree(win_root / "app" / "static", paths.static_dir, dirs_exist_ok=True)
+            llama = LlamaServerManager(paths, host="127.0.0.1", port=18099)
+            server, _ = create_server(paths=paths, host="127.0.0.1", port=0, llama_mgr=llama)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            port = server.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/api/projects",
+                    data=json.dumps({"title": "The Dark Knight"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    proj = json.loads(resp.read().decode("utf-8"))
+                pid = proj["id"]
+
+                # Upload bit-exact binary WAV instrumental, Audio Ref #1 with notes, and PNG artwork
+                raw_wav = b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x10\xb1\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00"
+                raw_ref_wav = b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00"
+                raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82"
+
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/instrumental",
+                        data=raw_wav,
+                        headers={"X-Filename": "Knight%20Beat.wav"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ).read()
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/instrumental",
+                        data=json.dumps({"lyricsText": "Instrumental bridge cue"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    ),
+                    timeout=5,
+                ).read()
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/references",
+                        data=raw_ref_wav,
+                        headers={"X-Filename": "Ref%20One.wav"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_resp:
+                    r_proj = json.loads(r_resp.read().decode("utf-8"))
+                ref_id = r_proj["audioReferences"][0]["id"]
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/references/{ref_id}",
+                        data=json.dumps({"lyricsText": "Ref one cadence notes"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    ),
+                    timeout=5,
+                ).read()
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/image",
+                        data=raw_png,
+                        headers={"X-Filename": "Gotham%20Cover.png"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ).read()
+
+                # 1) Full ZIP export with 3 sheets (blank title, reverted "Sheet 2", custom "Hook Draft")
+                export_payload = {
+                    "exportMode": "zip",
+                    "archiveName": "The Dark Knight.zip",
+                    "defaultTextFormat": "txt",
+                    "songTitle": "The Dark Knight",
+                    "mainInstNotes": "Instrumental bridge cue",
+                    "sheets": [
+                        {"id": "sheet-1", "sheetNumber": 1, "title": "", "lyricsText": "Verse one in shadows", "minimized": False},
+                        {"id": "sheet-2", "sheetNumber": 2, "title": "Sheet 2", "lyricsText": "Chorus rises loud", "minimized": False},
+                        {"id": "sheet-3", "sheetNumber": 3, "title": "Hook Draft", "lyricsText": "Outro echoes out", "minimized": False},
+                    ],
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/export-bundle",
+                        data=json.dumps(export_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as z_resp:
+                    self.assertEqual(z_resp.status, 200)
+                    self.assertIn("application/zip", z_resp.headers.get("Content-Type", ""))
+                    raw_zip = z_resp.read()
+
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    self.assertIsNone(zf.testzip())
+                    names = zf.namelist()
+                    self.assertIn("The Dark Knight-1.txt", names)
+                    self.assertIn("The Dark Knight-2.txt", names)
+                    self.assertIn("Hook Draft.txt", names)
+                    self.assertIn("Knight Beat.wav", names)
+                    self.assertIn("Ref One.wav", names)
+                    self.assertIn("Gotham Cover.png", names)
+                    self.assertEqual(zf.read("The Dark Knight-1.txt").decode("utf-8"), "Verse one in shadows")
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Knight Beat.wav")).hexdigest(),
+                        hashlib.sha256(raw_wav).hexdigest(),
+                    )
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Ref One.wav")).hexdigest(),
+                        hashlib.sha256(raw_ref_wav).hexdigest(),
+                    )
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Gotham Cover.png")).hexdigest(),
+                        hashlib.sha256(raw_png).hexdigest(),
+                    )
+
+                # 2) Separate single-file custom format (.md) export
+                sep_payload = {
+                    "exportMode": "separate",
+                    "defaultTextFormat": "md",
+                    "songTitle": "The Dark Knight",
+                    "sheets": [
+                        {"id": "sheet-1", "sheetNumber": 1, "title": None, "lyricsText": "Markdown verse line", "minimized": False},
+                    ],
+                    "items": [{"id": "sheet:sheet-1", "include": True, "filename": "The Dark Knight-1.md", "format": "md"}],
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/export-bundle",
+                        data=json.dumps(sep_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as m_resp:
+                    self.assertEqual(m_resp.status, 200)
+                    md_body = m_resp.read().decode("utf-8")
+                    self.assertIn("# The Dark Knight", md_body)
+                    self.assertIn("Markdown verse line", md_body)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 
 

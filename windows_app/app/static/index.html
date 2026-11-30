@@ -21,7 +21,6 @@
 
     <div class="topbar-right">
       <button id="btnCopyDiagTop" class="btn btn-ghost btn-compact" type="button">Copy Diagnostic Report</button>
-      <button id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export .txt</button>
     </div>
   </header>
 
@@ -202,6 +201,7 @@
                 <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Preview displayed lyrics sheets fullscreen">Preview</button>
                 <span id="saveStatus" class="meta-text">Saved locally</span>
                 <button id="btnSave" class="btn btn-done" type="button">Save</button>
+                <button id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export</button>
               </div>
             </div>
           </div>
@@ -211,8 +211,8 @@
         <div id="lyricColumn" class="lyric-column">
           <div id="sheetsStage" class="sheets-stage single-sheet">
             <div id="sheetCard-sheet-1" class="sheet-card active" data-sheet-id="sheet-1">
-              <div id="sheetBar-sheet-1" class="sheet-card-bar hidden" title="Drag left or right to swap sheet position">
-                <span class="sheet-card-title">Sheet 1</span>
+              <div id="sheetBar-sheet-1" class="sheet-card-bar" title="Click title to edit or delete (Enter or click outside to save)">
+                <button class="sheet-card-title" data-sheet-id="sheet-1" type="button" title="Click to edit or clear sheet title">Sheet 1</button>
                 <div class="sheet-card-actions">
                   <button class="sheet-card-btn sheet-min-btn" data-sheet-id="sheet-1" type="button" title="Minimize sheet" aria-label="Minimize Sheet 1">&minus;</button>
                   <button class="sheet-card-btn sheet-del-btn" data-sheet-id="sheet-1" type="button" title="Delete sheet" aria-label="Delete Sheet 1">&times;</button>
@@ -639,6 +639,59 @@
         <div id="newLyricsError" class="alert-box hidden"></div>
 
         <button id="btnNewLyricsConfirmOk" class="lyricist-submit-btn is-incomplete" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MULTI-FILE & FORMAT EXPORT MODAL -->
+  <div id="exportModal" class="lyricist-modal export-modal hidden" role="dialog" aria-modal="true" aria-label="Export Session Files">
+    <div class="lyricist-modal-card export-modal-card">
+      <button id="btnCloseExportModal" class="lyricist-modal-close" type="button" aria-label="Close Export modal">&times;</button>
+      <div class="lyricist-header export-modal-header">
+        <h2 class="lyricist-title">Export Session</h2>
+        <p class="lyricist-subtitle">Choose .zip archive (default) or separate files, rename any item, and click OK to export.</p>
+      </div>
+
+      <div class="export-mode-row" role="group" aria-label="Export bundle type">
+        <button id="btnExportModeZip" class="export-mode-btn active" data-mode="zip" type="button">.zip Archive (Default)</button>
+        <button id="btnExportModeSeparate" class="export-mode-btn" data-mode="separate" type="button">Separate Files (Any Format)</button>
+      </div>
+
+      <div class="export-settings-grid">
+        <div id="exportArchiveField" class="field">
+          <label for="inputExportArchiveName" class="lyricist-field-label">Archive File Name (.zip)</label>
+          <input id="inputExportArchiveName" class="control" type="text" placeholder="Song Title.zip" />
+        </div>
+        <div class="field">
+          <label for="selectExportTextFormat" class="lyricist-field-label">Lyrics / Text File Type</label>
+          <div class="export-custom-ext-wrap">
+            <select id="selectExportTextFormat" class="control" aria-label="Default lyrics file type">
+              <option value="txt">.txt (Plain Text — Default)</option>
+              <option value="md">.md (Markdown)</option>
+              <option value="lrc">.lrc (Timed Lyrics)</option>
+              <option value="json">.json (Structured Data)</option>
+              <option value="rtf">.rtf (Rich Text)</option>
+              <option value="custom">Custom Extension...</option>
+            </select>
+            <input id="inputExportCustomExt" class="control hidden" type="text" maxlength="20" placeholder="Custom ext (e.g. doc, srt, log)" aria-label="Custom file extension" />
+          </div>
+        </div>
+      </div>
+
+      <div class="export-files-head">
+        <label class="export-select-all-label">
+          <input id="exportSelectAll" type="checkbox" checked />
+          <span>Select All Files</span>
+        </label>
+        <span id="exportSelectedSummary" class="meta-text tabular-nums">0 files selected</span>
+      </div>
+
+      <div id="exportItemsList" class="export-items-list"></div>
+      <div id="exportModalError" class="alert-box hidden"></div>
+
+      <div class="export-modal-actions">
+        <button id="btnCancelExport" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="btnConfirmExport" class="btn btn-done" type="button">OK</button>
       </div>
     </div>
   </div>

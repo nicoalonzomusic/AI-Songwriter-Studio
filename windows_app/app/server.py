@@ -11,7 +11,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from .config import (
     AppPaths,
@@ -21,6 +21,7 @@ from .config import (
     apply_process_cache_env,
 )
 from .diagnostics import collect_diagnostics, format_text_report
+from .foobar_engine import FoobarError, FoobarPlaybackEngine
 from .llama_manager import LlamaError, LlamaServerManager, build_lyric_messages
 from .project_store import ProjectError, ProjectStore
 
@@ -76,12 +77,18 @@ def build_source_review_text(root: Path) -> str:
 
 
 class SongwriterAppContext:
-    def __init__(self, paths: AppPaths, llama_mgr: LlamaServerManager | None = None) -> None:
+    def __init__(
+        self,
+        paths: AppPaths,
+        llama_mgr: LlamaServerManager | None = None,
+        foobar_engine: FoobarPlaybackEngine | None = None,
+    ) -> None:
         self.paths = paths
         self.paths.ensure_managed_dirs()
         apply_process_cache_env(self.paths)
         self.store = ProjectStore(self.paths)
         self.llama = llama_mgr or LlamaServerManager(self.paths)
+        self.foobar = foobar_engine or FoobarPlaybackEngine(self.paths)
 
 
 def create_handler(ctx: SongwriterAppContext):
@@ -222,9 +229,13 @@ def create_handler(ctx: SongwriterAppContext):
                 return
 
             if path == "/api/diagnostics":
-                diag = collect_diagnostics(ctx.paths, ctx.llama)
+                diag = collect_diagnostics(ctx.paths, ctx.llama, ctx.foobar)
                 diag["text_report"] = format_text_report(diag)
                 self._send_json(200, diag)
+                return
+
+            if path == "/api/playback/status":
+                self._send_json(200, ctx.foobar.status())
                 return
 
             if path == "/api/models":
@@ -514,6 +525,26 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            m_export_bundle = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/export-bundle", path)
+            if m_export_bundle:
+                try:
+                    body = self._read_json_body()
+                    fname, ctype, raw = ctx.store.build_export_bundle(m_export_bundle.group(1), body)
+                    ascii_fallback = re.sub(r'[^A-Za-z0-9._ -]', '_', fname) or "export.zip"
+                    utf8_quoted = quote(fname)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header(
+                        "Content-Disposition",
+                        f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_quoted}",
+                    )
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             m_img_upload = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/image", path)
             if m_img_upload:
                 try:
@@ -707,6 +738,96 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(503, {"error": str(exc)})
                 return
 
+            if path == "/api/playback/play":
+                try:
+                    body = self._read_json_body()
+                    pid = str(body.get("projectId") or "").strip()
+                    src_type = str(body.get("sourceType") or "instrumental").strip().lower()
+                    if not pid:
+                        raise ProjectError("projectId is required.")
+                    if src_type == "instrumental":
+                        audio_path = ctx.store.resolve_instrumental_path(pid)
+                        source_key = "instrumental"
+                    elif src_type == "reference":
+                        ref_id = str(body.get("refId") or "").strip()
+                        if not ref_id:
+                            raise ProjectError("refId is required for reference playback.")
+                        audio_path = ctx.store.resolve_reference_path(pid, ref_id)
+                        source_key = f"ref:{ref_id}"
+                    else:
+                        raise ProjectError("Invalid sourceType; expected 'instrumental' or 'reference'.")
+                    offset = max(0.0, float(body.get("offset") or 0.0))
+                    vol_raw = body.get("volume")
+                    volume = max(0.0, min(1.0, float(vol_raw if vol_raw is not None else 1.0)))
+                    loop_on = bool(body.get("loop")) if src_type == "instrumental" else False
+                    status = ctx.foobar.play_file(
+                        pid,
+                        source_key,
+                        audio_path,
+                        offset=offset,
+                        volume=volume,
+                        loop=loop_on,
+                    )
+                    self._send_json(200, status)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/pause":
+                try:
+                    self._send_json(200, ctx.foobar.pause())
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/resume":
+                try:
+                    self._send_json(200, ctx.foobar.resume())
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/stop":
+                try:
+                    self._send_json(200, ctx.foobar.stop())
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/seek":
+                try:
+                    body = self._read_json_body()
+                    pos = max(0.0, float(body.get("position") or 0.0))
+                    self._send_json(200, ctx.foobar.seek(pos))
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/volume":
+                try:
+                    body = self._read_json_body()
+                    vol = max(0.0, min(1.0, float(body.get("volume") if body.get("volume") is not None else 1.0)))
+                    self._send_json(200, ctx.foobar.set_volume(vol))
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
+            if path == "/api/playback/loop":
+                try:
+                    body = self._read_json_body()
+                    self._send_json(200, ctx.foobar.set_loop(bool(body.get("loop"))))
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except FoobarError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                return
+
             if path == "/api/diagnostics/clean-temp":
                 cleaned = 0
                 for item in ctx.paths.temp_dir.iterdir():
@@ -809,6 +930,11 @@ def create_handler(ctx: SongwriterAppContext):
             m_audio = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/instrumental", parsed.path)
             if m_audio:
                 try:
+                    if ctx.foobar.status().get("activeSourceKey") == "instrumental":
+                        try:
+                            ctx.foobar.stop()
+                        except Exception:
+                            pass
                     updated = ctx.store.remove_instrumental(m_audio.group(1))
                     self._send_json(200, updated)
                 except ProjectError as exc:
@@ -817,6 +943,11 @@ def create_handler(ctx: SongwriterAppContext):
             m_ref_del = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references/([A-Za-z0-9_-]+)", parsed.path)
             if m_ref_del:
                 try:
+                    if ctx.foobar.status().get("activeSourceKey") == f"ref:{m_ref_del.group(2)}":
+                        try:
+                            ctx.foobar.stop()
+                        except Exception:
+                            pass
                     updated = ctx.store.remove_audio_reference(m_ref_del.group(1), m_ref_del.group(2))
                     self._send_json(200, updated)
                 except ProjectError as exc:
@@ -864,9 +995,10 @@ def create_server(
     host: str = SERVER_HOST,
     port: int = SERVER_PORT,
     llama_mgr: LlamaServerManager | None = None,
+    foobar_engine: FoobarPlaybackEngine | None = None,
 ) -> tuple[ThreadingHTTPServer, SongwriterAppContext]:
     resolved_paths = paths or AppPaths.from_root()
-    ctx = SongwriterAppContext(resolved_paths, llama_mgr=llama_mgr)
+    ctx = SongwriterAppContext(resolved_paths, llama_mgr=llama_mgr, foobar_engine=foobar_engine)
     httpd = ThreadingHTTPServer((host, port), create_handler(ctx))
     return httpd, ctx
 
@@ -878,6 +1010,7 @@ def main() -> int:
 
     def _shutdown(signum: int, _frame: Any) -> None:
         print("\nShutting down SongwriterAI cleanly...")
+        ctx.foobar.shutdown()
         ctx.llama.stop()
         sys.exit(0)
 
@@ -889,6 +1022,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        ctx.foobar.shutdown()
         ctx.llama.stop()
         httpd.server_close()
     return 0

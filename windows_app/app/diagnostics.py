@@ -27,6 +27,7 @@ from typing import Any
 
 from . import __version__
 from .config import AppPaths, DEFAULT_MODEL_FILENAME, apply_process_cache_env
+from .foobar_engine import FoobarPlaybackEngine
 from .llama_manager import LlamaServerManager
 from .storage_guard import check_root_storage
 
@@ -43,7 +44,11 @@ def _load_expected_model_sha256(paths: AppPaths) -> str | None:
         return None
 
 
-def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = None) -> dict[str, Any]:
+def collect_diagnostics(
+    paths: AppPaths,
+    llama_mgr: LlamaServerManager | None = None,
+    foobar_mgr: FoobarPlaybackEngine | None = None,
+) -> dict[str, Any]:
     storage = check_root_storage(paths, require_d_on_windows=(os.name == "nt"))
     python_exe = paths.find_python_exe()
     llama_exe = paths.find_llama_server()
@@ -97,6 +102,27 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
         model_state = "File present"
         model_detail = f"Size={round(model_path.stat().st_size / (1024 ** 3), 2)} GB | No checksum recorded yet"
 
+    resolved_foobar = foobar_mgr if foobar_mgr is not None else FoobarPlaybackEngine(paths, auto_launch=False)
+    foobar_status = resolved_foobar.status()
+    foobar_exe = paths.find_foobar_exe()
+    foobar_beefweb = paths.find_foobar_beefweb()
+    if foobar_status.get("beefwebConnected"):
+        foobar_diag_status = "Feature integration passed"
+        foobar_diag_detail = f"foobar2000.exe + foo_beefweb connected on 127.0.0.1 ({foobar_status.get('executable') or 'loopback'})"
+    elif foobar_exe is not None and foobar_beefweb is not None:
+        foobar_diag_status = "File present"
+        foobar_diag_detail = f"Portable foobar2000.exe + foo_beefweb ready at {foobar_exe.parent} (auto-starts on Play)"
+    elif foobar_exe is not None:
+        foobar_diag_status = "File present"
+        foobar_diag_detail = (
+            f"foobar2000.exe at {foobar_exe} (CLI mode). Add foo_beefweb from foobar2000.org for full seek/volume sync."
+        )
+    else:
+        foobar_diag_status = "Not configured"
+        foobar_diag_detail = (
+            f"Optional audio engine not installed under {paths.foobar_dir} (using bit-transparent browser playback fallback)."
+        )
+
     ffmpeg_present = any(
         (paths.ffmpeg_dir / sub).is_file()
         for sub in ("ffmpeg.exe", "bin/ffmpeg.exe", "ffmpeg")
@@ -122,6 +148,11 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
             "name": f"Lyric Model ({model_path.name})",
             "status": model_state,
             "detail": model_detail,
+        },
+        {
+            "name": "Foobar2000 Audio Engine (v2.x x64)",
+            "status": foobar_diag_status,
+            "detail": foobar_diag_detail,
         },
         {
             "name": "FFmpeg (Milestone 2+ Audio Analysis)",
@@ -168,6 +199,7 @@ def collect_diagnostics(paths: AppPaths, llama_mgr: LlamaServerManager | None = 
         },
         "storage": storage,
         "llama": llama_status,
+        "foobar": foobar_status,
         "models": models_info,
         "integrity_record": integrity_record,
         "components": components,

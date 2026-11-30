@@ -89,8 +89,8 @@ if /I not "%CONFIRM%"=="Y" (
 
 REM 3. Create D:\SongwriterAI folder structure
 echo.
-echo [1/4] Creating SongwriterAI folders on D:...
-for %%D in (app runtime runtime\python runtime\llama models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+echo [1/5] Creating SongwriterAI folders on D:...
+for %%D in (app runtime runtime\python runtime\llama runtime\foobar2000 models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
     if not exist "%ROOT%\%%D" (
         mkdir "%ROOT%\%%D"
         if errorlevel 1 (
@@ -112,7 +112,7 @@ set "PYTHONPYCACHEPREFIX=%ROOT%\cache\pycache"
 
 REM 5. Extract and validate Python 3.12 x86_64 Windows runtime (no arbitrary architectures)
 echo.
-echo [2/4] Checking Python 3.12 x86_64 Windows runtime...
+echo [2/5] Checking Python 3.12 x86_64 Windows runtime...
 set "PY_EXE=%ROOT%\runtime\python\python.exe"
 if not exist "%PY_EXE%" (
     set "PY_ARCHIVE="
@@ -154,7 +154,7 @@ if exist "%PY_EXE%" (
 
 REM 6. Extract and validate pinned llama.cpp Windows x64 CPU release (no arbitrary ZIPs)
 echo.
-echo [3/4] Checking pinned llama.cpp Windows x64 CPU release (%PINNED_LLAMA_ZIP%)...
+echo [3/5] Checking pinned llama.cpp Windows x64 CPU release (%PINNED_LLAMA_ZIP%)...
 set "LLAMA_EXE="
 for /r "%ROOT%\runtime\llama" %%F in (llama-server.exe) do set "LLAMA_EXE=%%~fF"
 if "!LLAMA_EXE!"=="" (
@@ -197,7 +197,7 @@ if "!LLAMA_EXE!"=="" (
 
 REM 7. Place GGUF model (default or updated .gguf) and record SHA-256 checksum
 echo.
-echo [4/4] Checking GGUF AI model (default Qwen3-4B-Q4_K_M.gguf or any .gguf update)...
+echo [4/5] Checking GGUF AI model (default Qwen3-4B-Q4_K_M.gguf or any .gguf update)...
 for %%M in ("%ROOT%\downloads\*.gguf") do (
     if not exist "%ROOT%\models\%%~nxM" (
         echo Moving %%~nxM from downloads\ to models\...
@@ -250,6 +250,60 @@ if defined MODEL_TARGET (
     echo [FAIL] No .gguf model found in "%ROOT%\models\" or "%ROOT%\downloads\".
     echo Default Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
     set "SETUP_FAILED=1"
+)
+
+REM 8. Install official Foobar2000 v2.x x64 in portable mode on D: + optional foo_beefweb REST bridge
+echo.
+echo [5/5] Checking Foobar2000 v2.x x64 portable audio engine on D:...
+set "FB_DIR=%ROOT%\runtime\foobar2000"
+set "FB_EXE=%FB_DIR%\foobar2000.exe"
+if not exist "%FB_EXE%" (
+    set "FB_INSTALLER="
+    for /f "delims=" %%F in ('dir /b /a-d /o-d "%ROOT%\downloads\foobar2000-x64_v2*.exe" "%ROOT%\downloads\foobar2000_v2*.exe" 2^>nul') do (
+        if "!FB_INSTALLER!"=="" set "FB_INSTALLER=%ROOT%\downloads\%%F"
+    )
+    if defined FB_INSTALLER (
+        echo Installing Foobar2000 silently to "%FB_DIR%" ^(portable D: mode^)...
+        "!FB_INSTALLER!" /S /D=%FB_DIR%
+        if not exist "%FB_EXE%" (
+            echo [WARN] Foobar2000 installer finished without finding "%FB_EXE%".
+        )
+    )
+)
+
+if exist "%FB_EXE%" (
+    if not exist "%FB_DIR%\portable_mode_enabled" type nul > "%FB_DIR%\portable_mode_enabled"
+    if exist "%PY_EXE%" (
+        "%PY_EXE%" -c "import struct; d=open(r'%FB_EXE%','rb').read(4096); pe=struct.unpack_from('<I',d,60)[0]; m=struct.unpack_from('<H',d,pe+4)[0]; assert d[:2]==b'MZ' and m==0x8664, f'Unexpected PE machine 0x{m:x}'"
+        if errorlevel 1 (
+            echo [WARN] foobar2000.exe is not Windows x64 ^(expected 64-bit build from foobar2000.org^).
+        ) else (
+            echo [OK] Verified Windows x64 portable foobar2000.exe at "%FB_EXE%".
+        )
+    ) else (
+        echo [OK] Found portable foobar2000.exe at "%FB_EXE%".
+    )
+    set "BEEF_PKG="
+    for /f "delims=" %%B in ('dir /b /a-d /o-d "%ROOT%\downloads\foo_beefweb*.fb2k-component" "%ROOT%\downloads\foo_beefweb*.zip" 2^>nul') do (
+        if "!BEEF_PKG!"=="" set "BEEF_PKG=%ROOT%\downloads\%%B"
+    )
+    if defined BEEF_PKG (
+        set "SW_BEEF_PKG=!BEEF_PKG!"
+        set "SW_BEEF_DEST=%FB_DIR%\profile\user-components-x64\foo_beefweb"
+        powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $dest=$env:SW_BEEF_DEST; New-Item -ItemType Directory -Force -Path $dest | Out-Null; $zip=[System.IO.Compression.ZipFile]::OpenRead($env:SW_BEEF_PKG); try { $x64=$zip.Entries | Where-Object { $_.FullName -match '^(x64/)?foo_beefweb\.dll$' -or $_.FullName -like 'x64/*' }; if ($x64) { foreach ($e in $x64) { if (-not $e.FullName.EndsWith('/')) { $name=Split-Path $e.FullName -Leaf; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dest $name), $true) } } } else { [System.IO.Compression.ZipFile]::ExtractToDirectory($env:SW_BEEF_PKG, $dest, $true) } } finally { $zip.Dispose() }"
+        if exist "%FB_DIR%\profile\user-components-x64\foo_beefweb\foo_beefweb.dll" (
+            echo [OK] Installed foo_beefweb x64 REST bridge for full Foobar2000 seek/volume/loop sync.
+        ) else (
+            echo [WARN] Extracted foo_beefweb archive, verify foo_beefweb.dll inside "%FB_DIR%\profile\user-components-x64\foo_beefweb".
+        )
+    ) else if exist "%FB_DIR%\profile\user-components-x64\foo_beefweb\foo_beefweb.dll" (
+        echo [OK] Verified foo_beefweb x64 component installed.
+    ) else (
+        echo [INFO] foo_beefweb not found yet ^(running Foobar2000 in CLI mode^). Download from https://www.foobar2000.org/components/view/foo_beefweb into downloads\ for full seek/volume sync.
+    )
+) else (
+    echo [INFO] Foobar2000 x64 not yet in "%FB_DIR%" ^(browser bit-transparent audio fallback remains active^).
+    echo       Place foobar2000-x64_v2*.exe ^(from https://www.foobar2000.org/windows^) and optional foo_beefweb*.fb2k-component in "%ROOT%\downloads\" and re-run SETUP.bat.
 )
 
 echo.

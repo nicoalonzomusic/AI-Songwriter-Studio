@@ -17,6 +17,8 @@ SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8765
 LLAMA_HOST = "127.0.0.1"
 LLAMA_PORT = 8766
+FOOBAR_BEEFWEB_HOST = "127.0.0.1"
+FOOBAR_BEEFWEB_PORT = 8880
 
 MAX_AUDIO_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB limit per instrumental
 ALLOWED_AUDIO_EXTENSIONS = {
@@ -38,6 +40,7 @@ class AppPaths:
     python_dir: Path
     llama_dir: Path
     ffmpeg_dir: Path
+    foobar_dir: Path
     models_dir: Path
     env_dir: Path
     cache_dir: Path
@@ -72,6 +75,7 @@ class AppPaths:
             python_dir=runtime_dir / "python",
             llama_dir=runtime_dir / "llama",
             ffmpeg_dir=runtime_dir / "ffmpeg",
+            foobar_dir=runtime_dir / "foobar2000",
             models_dir=resolved_root / "models",
             env_dir=resolved_root / "env",
             cache_dir=cache_dir,
@@ -127,6 +131,48 @@ class AppPaths:
             if candidate.is_file():
                 return candidate
         return None
+
+    def find_foobar_exe(self) -> Path | None:
+        """Locate official foobar2000.exe inside runtime/foobar2000."""
+        if not self.foobar_dir.exists():
+            return None
+        direct = self.foobar_dir / "foobar2000.exe"
+        if direct.is_file():
+            return direct
+        for match in self.foobar_dir.rglob("foobar2000.exe"):
+            if match.is_file():
+                return match
+        return None
+
+    def find_foobar_beefweb(self) -> Path | None:
+        """Locate foo_beefweb component DLL inside portable foobar2000 directories."""
+        exe = self.find_foobar_exe()
+        base = exe.parent if exe is not None else self.foobar_dir
+        if not base.exists():
+            return None
+        candidates = (
+            base / "profile" / "user-components-x64" / "foo_beefweb" / "foo_beefweb.dll",
+            base / "profile" / "user-components" / "foo_beefweb" / "foo_beefweb.dll",
+            base / "user-components-x64" / "foo_beefweb" / "foo_beefweb.dll",
+            base / "user-components" / "foo_beefweb" / "foo_beefweb.dll",
+        )
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        for match in base.rglob("*beefweb*.dll"):
+            if match.is_file():
+                return match
+        return None
+
+    def ensure_foobar_portable_marker(self) -> Path | None:
+        """Ensure portable_mode_enabled sits next to foobar2000.exe so zero config touches C:."""
+        exe = self.find_foobar_exe()
+        if exe is None:
+            return None
+        marker = exe.parent / "portable_mode_enabled"
+        if not marker.exists():
+            marker.write_text("", encoding="utf-8")
+        return marker
 
     def default_model_path(self) -> Path:
         return self.models_dir / DEFAULT_MODEL_FILENAME

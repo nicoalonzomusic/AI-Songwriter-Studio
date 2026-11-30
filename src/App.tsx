@@ -38,6 +38,7 @@ interface PreviewAudioRef {
   id: string;
   name: string;
   url: string;
+  file?: File;
   vibeSummary: string;
   userLockedVibe?: boolean;
   estimatedBpm?: number | null;
@@ -50,6 +51,7 @@ interface PreviewAudioRef {
 interface PreviewLyricSheet {
   id: string;
   sheetNumber: number;
+  title?: string | null;
   lyricsText: string;
   lockedLines: string[];
   width: number | null;
@@ -66,9 +68,283 @@ interface PreviewHistorySnapshot {
 function clonePreviewSheets(items: PreviewLyricSheet[]): PreviewLyricSheet[] {
   return items.map((s) => ({
     ...s,
+    title: s.title === undefined ? null : s.title,
     lockedLines: [...s.lockedLines],
     lastSelection: { ...s.lastSelection },
   }));
+}
+
+function sanitizeExportFilename(name: string, fallback = 'Untitled Song'): string {
+  let cleaned = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  cleaned = cleaned.replace(/[. ]+$/g, '').trim();
+  return cleaned || fallback;
+}
+
+function isDefaultOrBlankSheetTitle(titleVal: string | null | undefined, sheetNumber: number): boolean {
+  if (titleVal === null || titleVal === undefined) return true;
+  const trimmed = String(titleVal).trim();
+  if (!trimmed) return true;
+  return trimmed.toLowerCase() === `sheet ${sheetNumber}`;
+}
+
+function getSheetDisplayTitleText(sheet: PreviewLyricSheet): string {
+  if (sheet.title === null || sheet.title === undefined) {
+    return `Sheet ${sheet.sheetNumber}`;
+  }
+  if (String(sheet.title).trim() === '') return '';
+  return String(sheet.title);
+}
+
+function resolveSheetExportFilename(
+  songTitle: string,
+  sheetNumber: number,
+  titleVal: string | null | undefined,
+  ext = 'txt'
+): string {
+  const cleanExt = String(ext || 'txt').replace(/^\.+/, '').replace(/[^A-Za-z0-9_-]/g, '') || 'txt';
+  const cleanSong = sanitizeExportFilename(songTitle, '');
+  let stem: string;
+  if (isDefaultOrBlankSheetTitle(titleVal, sheetNumber)) {
+    stem = cleanSong ? `${cleanSong}-${sheetNumber}` : `Sheet ${sheetNumber}`;
+  } else {
+    stem = sanitizeExportFilename(String(titleVal), `Sheet ${sheetNumber}`);
+  }
+  return `${stem}.${cleanExt}`;
+}
+
+function replaceFileExtension(filename: string, newExt: string): string {
+  const cleanExt = String(newExt || 'txt').replace(/^\.+/, '').replace(/[^A-Za-z0-9_-]/g, '') || 'txt';
+  const raw = String(filename || 'file');
+  const dot = raw.lastIndexOf('.');
+  const base = dot > 0 ? raw.slice(0, dot) : raw;
+  return `${base}.${cleanExt}`;
+}
+
+function formatBytesLabel(bytes: number | undefined): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return 'Media';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function escapeRtfText(str: string): string {
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const code = str.charCodeAt(i);
+    if (ch === '\\' || ch === '{' || ch === '}') {
+      out += `\\${ch}`;
+    } else if (ch === '\r') {
+      continue;
+    } else if (ch === '\n') {
+      out += '\\par\n';
+    } else if (code > 127) {
+      out += `\\u${code}?`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function formatTextExportBytes(
+  textContent: string,
+  ext: string,
+  labelTitle: string,
+  songTitle: string
+): { bytes: Uint8Array; mimeType: string } {
+  const cleanExt = (String(ext || 'txt').replace(/^\.+/, '').toLowerCase()) || 'txt';
+  const body = String(textContent || '').replace(/\r\n/g, '\n');
+  const enc = new TextEncoder();
+  if (cleanExt === 'json') {
+    const jsonStr = JSON.stringify(
+      {
+        songTitle: songTitle || '',
+        sheetTitle: labelTitle || '',
+        lines: body ? body.split('\n') : [],
+        text: body,
+      },
+      null,
+      2
+    );
+    return { bytes: enc.encode(jsonStr), mimeType: 'application/json;charset=utf-8' };
+  }
+  if (cleanExt === 'md') {
+    const heading = labelTitle || songTitle || 'Lyrics';
+    return { bytes: enc.encode(`# ${heading}\n\n${body}\n`), mimeType: 'text/markdown;charset=utf-8' };
+  }
+  if (cleanExt === 'lrc') {
+    const lrcLines: string[] = [];
+    if (songTitle) lrcLines.push(`[ti:${songTitle}]`);
+    if (labelTitle) lrcLines.push(`[al:${labelTitle}]`);
+    let sec = 0;
+    for (const ln of body.split('\n')) {
+      const stripped = ln.trim();
+      if (!stripped) {
+        lrcLines.push('');
+        continue;
+      }
+      if (/^\[.+\]$/.test(stripped)) {
+        lrcLines.push(stripped);
+        continue;
+      }
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = String(sec % 60).padStart(2, '0');
+      lrcLines.push(`[${mm}:${ss}.00]${stripped}`);
+      sec += 4;
+    }
+    return { bytes: enc.encode(lrcLines.join('\n') + '\n'), mimeType: 'text/plain;charset=utf-8' };
+  }
+  if (cleanExt === 'rtf') {
+    const rtfHeader = labelTitle ? `{\\b ${escapeRtfText(labelTitle)}}\\par\\par\n` : '';
+    const rtfDoc = `{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\fs22\n${rtfHeader}${escapeRtfText(body)}\n}`;
+    return { bytes: enc.encode(rtfDoc), mimeType: 'application/rtf' };
+  }
+  return { bytes: enc.encode(body), mimeType: 'text/plain;charset=utf-8' };
+}
+
+const PKZIP_CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Bytes(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = PKZIP_CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildStandardZip(entries: { name: string; bytes: Uint8Array }[]): Uint8Array {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    (Math.floor(now.getSeconds() / 2) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+
+  const usedNames = new Set<string>();
+  const normalizedEntries = entries.map((entry, idx) => {
+    let cleanName = String(entry.name || `file_${idx + 1}`).replace(/^[\\/]+/, '').replace(/[\\]/g, '/');
+    if (usedNames.has(cleanName.toLowerCase())) {
+      const dot = cleanName.lastIndexOf('.');
+      const stem = dot > 0 ? cleanName.slice(0, dot) : cleanName;
+      const suffix = dot > 0 ? cleanName.slice(dot) : '';
+      let n = 2;
+      while (usedNames.has(`${stem} (${n})${suffix}`.toLowerCase())) n++;
+      cleanName = `${stem} (${n})${suffix}`;
+    }
+    usedNames.add(cleanName.toLowerCase());
+    return {
+      nameBytes: enc.encode(cleanName),
+      data: entry.bytes,
+      crc: crc32Bytes(entry.bytes),
+    };
+  });
+
+  let offset = 0;
+  const localChunks: Uint8Array[] = [];
+  const centralChunks: Uint8Array[] = [];
+
+  for (const item of normalizedEntries) {
+    const nLen = item.nameBytes.length;
+    const dLen = item.data.length;
+
+    const lfh = new Uint8Array(30 + nLen);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8 filename bit
+    lv.setUint16(8, 0, true); // STORE (0)
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, item.crc, true);
+    lv.setUint32(18, dLen, true);
+    lv.setUint32(22, dLen, true);
+    lv.setUint16(26, nLen, true);
+    lv.setUint16(28, 0, true);
+    lfh.set(item.nameBytes, 30);
+
+    const cdh = new Uint8Array(46 + nLen);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, item.crc, true);
+    cv.setUint32(20, dLen, true);
+    cv.setUint32(24, dLen, true);
+    cv.setUint16(28, nLen, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(item.nameBytes, 46);
+
+    localChunks.push(lfh, item.data);
+    centralChunks.push(cdh);
+    offset += lfh.length + dLen;
+  }
+
+  const centralSize = centralChunks.reduce((acc, c) => acc + c.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, normalizedEntries.length, true);
+  ev.setUint16(10, normalizedEntries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const totalLen = offset + centralSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const ch of localChunks) {
+    out.set(ch, pos);
+    pos += ch.length;
+  }
+  for (const ch of centralChunks) {
+    out.set(ch, pos);
+    pos += ch.length;
+  }
+  out.set(eocd, pos);
+  return out;
+}
+
+function applyBitTransparentAudio(el: HTMLAudioElement | null | undefined) {
+  if (!el) return;
+  try {
+    el.playbackRate = 1.0;
+    el.defaultPlaybackRate = 1.0;
+    const ext = el as HTMLAudioElement & {
+      preservesPitch?: boolean;
+      mozPreservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    if ('preservesPitch' in ext) ext.preservesPitch = false;
+    if ('mozPreservesPitch' in ext) ext.mozPreservesPitch = false;
+    if ('webkitPreservesPitch' in ext) ext.webkitPreservesPitch = false;
+  } catch {}
 }
 
 function parseBpmAndKeyFromVibeText(text: string): { bpm: number | null; key: string } {
@@ -95,6 +371,7 @@ function parseBpmAndKeyFromVibeText(text: string): { bpm: number | null; key: st
 interface PreviewImageRef {
   name: string;
   url: string;
+  file?: File;
   description: string;
   dimensionsText: string;
   width: number;
@@ -940,28 +1217,45 @@ export default function App() {
 
   // Studio preview state
   const [preview, setPreview] = useState<PreviewProject>(INITIAL_PREVIEW);
-  const [sheets, setSheets] = useState<PreviewLyricSheet[]>([
-    {
-      id: 'sheet-1',
-      sheetNumber: 1,
-      lyricsText: INITIAL_PREVIEW.lyricsText,
-      lockedLines: [...INITIAL_PREVIEW.lockedLines],
-      width: null,
-      minimized: false,
-      minimizedAt: null,
-      lastSelection: { selStart: 0, selEnd: 0 },
-    },
-    {
-      id: 'sheet-2',
-      sheetNumber: 2,
-      lyricsText: '',
-      lockedLines: [],
-      width: null,
-      minimized: false,
-      minimizedAt: null,
-      lastSelection: { selStart: 0, selEnd: 0 },
-    },
-  ]);
+  const [sheets, setSheets] = useState<PreviewLyricSheet[]>(() => {
+    let savedTitles: Record<string, string | null> = {};
+    try {
+      const raw = window.localStorage.getItem('songwriter_preview_sheet_titles');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') savedTitles = parsed;
+      }
+    } catch {}
+    const resolveSavedTitle = (id: string): string | null =>
+      Object.prototype.hasOwnProperty.call(savedTitles, id) ? savedTitles[id] : null;
+    return [
+      {
+        id: 'sheet-1',
+        sheetNumber: 1,
+        title: resolveSavedTitle('sheet-1'),
+        lyricsText: INITIAL_PREVIEW.lyricsText,
+        lockedLines: [...INITIAL_PREVIEW.lockedLines],
+        width: null,
+        minimized: false,
+        minimizedAt: null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      },
+      {
+        id: 'sheet-2',
+        sheetNumber: 2,
+        title: resolveSavedTitle('sheet-2'),
+        lyricsText: '',
+        lockedLines: [],
+        width: null,
+        minimized: false,
+        minimizedAt: null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      },
+    ];
+  });
+  const [editingSheetTitleId, setEditingSheetTitleId] = useState<string | null>(null);
+  const [sheetTitleDraft, setSheetTitleDraft] = useState<string>('');
+  const sheetTitleInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSheetId, setActiveSheetId] = useState<string>('sheet-1');
   const [undoStack, setUndoStack] = useState<PreviewHistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<PreviewHistorySnapshot[]>([]);
@@ -1158,11 +1452,34 @@ export default function App() {
     selStart: number;
     selEnd: number;
     insertPos: number;
+    priorContext?: string;
   } | null>(null);
   const [internalClipboard, setInternalClipboard] = useState<string>('');
 
+  interface ExportModalItem {
+    id: string;
+    label: string;
+    isText: boolean;
+    include: boolean;
+    format: string;
+    filename: string;
+    nameEdited: boolean;
+    sizeLabel: string;
+  }
+  const [exportModalOpen, setExportModalOpen] = useState<boolean>(false);
+  const exportModalOpenRef = useRef<boolean>(false);
+  exportModalOpenRef.current = exportModalOpen;
+  const [exportMode, setExportMode] = useState<'zip' | 'separate'>('zip');
+  const [exportArchiveName, setExportArchiveName] = useState<string>('Untitled Song.zip');
+  const [exportArchiveEdited, setExportArchiveEdited] = useState<boolean>(false);
+  const [exportTextFormat, setExportTextFormat] = useState<string>('txt');
+  const [exportCustomExt, setExportCustomExt] = useState<string>('');
+  const [exportItems, setExportItems] = useState<ExportModalItem[]>([]);
+  const [exportError, setExportError] = useState<string | null>(null);
+
   // Audio player state
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [mainAudioFile, setMainAudioFile] = useState<File | null>(null);
   const [audioName, setAudioName] = useState<string>('No instrumental loaded');
   const [audioError, setAudioError] = useState<string | null>(null);
   const [detectedBpm, setDetectedBpm] = useState<number | null>(null);
@@ -1177,6 +1494,27 @@ export default function App() {
   const [duration, setDuration] = useState<number>(0);
   const [volume, setVolume] = useState<number>(1);
   const [loopActive, setLoopActive] = useState<boolean>(false);
+  const gaplessLoopRef = useRef<{
+    ctx: AudioContext | null;
+    buffer: AudioBuffer | null;
+    loadedUrl: string | null;
+    source: AudioBufferSourceNode | null;
+    gainNode: GainNode | null;
+    playing: boolean;
+    startOffset: number;
+    startedAtCtxTime: number;
+    rafId: number | null;
+  }>({
+    ctx: null,
+    buffer: null,
+    loadedUrl: null,
+    source: null,
+    gainNode: null,
+    playing: false,
+    startOffset: 0,
+    startedAtCtxTime: 0,
+    rafId: null,
+  });
   const [audioRefs, setAudioRefs] = useState<PreviewAudioRef[]>([]);
   const [playingRefId, setPlayingRefId] = useState<string | null>(null);
   const [refPaused, setRefPaused] = useState<boolean>(true);
@@ -1388,6 +1726,16 @@ export default function App() {
 
 
   useEffect(() => {
+    try {
+      const titlesMap: Record<string, string | null> = {};
+      for (const s of sheets) {
+        titlesMap[s.id] = s.title === undefined ? null : s.title;
+      }
+      window.localStorage.setItem('songwriter_preview_sheet_titles', JSON.stringify(titlesMap));
+    } catch {}
+  }, [sheets]);
+
+  useEffect(() => {
     if (!setupOpen) return;
     const raf = requestAnimationFrame(() => {
       if (setupAsideRef.current && setupScrollTopRef.current > 0) {
@@ -1437,6 +1785,10 @@ export default function App() {
     const closeMenu = () => setContextMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (exportModalOpenRef.current) {
+          setExportModalOpen(false);
+          return;
+        }
         if (artworkModalEditingRef.current) {
           setArtworkModalEditingField(null);
           return;
@@ -2011,9 +2363,20 @@ export default function App() {
     if (lyricsPreviewFullscreenRef.current && Number.isFinite(fsMainWidth) && (fsMainWidth as number) > 0) {
       setFullscreenSheetWidths((prev) => ({ ...prev, [newId]: fsMainWidth as number }));
     }
+    let savedRestoredTitle: string | null = null;
+    try {
+      const rawT = window.localStorage.getItem('songwriter_preview_sheet_titles');
+      if (rawT) {
+        const parsedT = JSON.parse(rawT);
+        if (parsedT && typeof parsedT === 'object' && Object.prototype.hasOwnProperty.call(parsedT, newId)) {
+          savedRestoredTitle = parsedT[newId];
+        }
+      }
+    } catch {}
     const newSheet: PreviewLyricSheet = {
       id: newId,
       sheetNumber: nextNum,
+      title: savedRestoredTitle,
       lyricsText: '',
       lockedLines: [],
       width: measuredWidth,
@@ -2025,6 +2388,27 @@ export default function App() {
     setSheets((prev) => [...prev, newSheet]);
     setActiveSheetId(newId);
     requestAnimationFrame(() => sheetTextareaRefs.current[newId]?.focus());
+  };
+
+  const commitPreviewSheetTitle = (sheetId: string, rawVal: string) => {
+    const target = sheetsRef.current.find((s) => s.id === sheetId);
+    if (!target) {
+      setEditingSheetTitleId(null);
+      return;
+    }
+    const trimmed = String(rawVal || '').trim().slice(0, 80);
+    let nextTitle: string | null;
+    if (!trimmed) {
+      nextTitle = '';
+    } else if (trimmed.toLowerCase() === `sheet ${target.sheetNumber}`) {
+      nextTitle = null;
+    } else {
+      nextTitle = trimmed;
+    }
+    setEditingSheetTitleId(null);
+    if ((target.title ?? null) !== nextTitle) {
+      setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, title: nextTitle } : s)));
+    }
   };
 
   const handleMinimizeSheet = (sheetId: string) => {
@@ -2570,7 +2954,12 @@ export default function App() {
 
   const runPreviewAiGeneration = async (
     modeInput: string,
-    opts?: { customButton?: PreviewCustomButton; label?: string; sheetId?: string }
+    opts?: {
+      customButton?: PreviewCustomButton;
+      label?: string;
+      sheetId?: string;
+      anchorOverride?: { selStart: number; selEnd: number; insertPos: number; priorContext?: string };
+    }
   ) => {
     const isCustom = Boolean(opts?.customButton);
     const isPromptMode = modeInput === 'prompt';
@@ -2613,11 +3002,27 @@ export default function App() {
     setPreviewAiError(null);
     setPreviewAiLoading(true);
     const targetSheetId = resolveTargetSheetId(opts?.sheetId);
-    const anchor = computePreviewAnchor(targetSheetId);
+    const baseAnchor = computePreviewAnchor(targetSheetId);
     const targetSheet =
       sheetsRef.current.find((s) => s.id === targetSheetId) ||
       sheetsRef.current.find((s) => !s.minimized) ||
       sheetsRef.current[0];
+    const sheetTextForAnchor = targetSheet?.lyricsText || '';
+    const anchor = opts?.anchorOverride
+      ? {
+          ...baseAnchor,
+          selStart: opts.anchorOverride.selStart,
+          selEnd: opts.anchorOverride.selEnd,
+          insertPos: opts.anchorOverride.insertPos,
+          priorContext:
+            opts.anchorOverride.priorContext !== undefined
+              ? opts.anchorOverride.priorContext
+              : sheetTextForAnchor.slice(0, opts.anchorOverride.insertPos).trim(),
+          selectedText: sheetTextForAnchor
+            .slice(opts.anchorOverride.selStart, opts.anchorOverride.selEnd)
+            .trim(),
+        }
+      : baseAnchor;
     const currentVisibleSheets = sheetsRef.current.filter((s) => !s.minimized);
     const lockedTitle = preview.title.trim();
     const effBpm = preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '');
@@ -2910,6 +3315,7 @@ export default function App() {
         id: `ref_${baseTs}_${i}`,
         name: file.name,
         url,
+        file,
         vibeSummary: analysis.vibeSummary,
         estimatedBpm: analysis.estimatedBpm,
         estimatedKey: analysis.estimatedKey,
@@ -2926,6 +3332,105 @@ export default function App() {
     }
   };
 
+  const stopGaplessMainLoop = () => {
+    const g = gaplessLoopRef.current;
+    if (g.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(g.rafId);
+      g.rafId = null;
+    }
+    if (g.source) {
+      try {
+        g.source.stop();
+      } catch {}
+      try {
+        g.source.disconnect();
+      } catch {}
+      g.source = null;
+    }
+    g.playing = false;
+  };
+
+  const startGaplessMainLoop = async (offsetSec = 0): Promise<boolean> => {
+    const g = gaplessLoopRef.current;
+    const srcUrl = audioUrl;
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!AudioCtx || !srcUrl || !loopActive) return false;
+    try {
+      if (!g.buffer || g.loadedUrl !== srcUrl) {
+        const arr = mainAudioFile ? await mainAudioFile.arrayBuffer() : await (await fetch(srcUrl)).arrayBuffer();
+        if (!g.ctx) g.ctx = new AudioCtx();
+        g.buffer = await g.ctx.decodeAudioData(arr);
+        g.loadedUrl = srcUrl;
+      }
+      const decoded = g.buffer;
+      if (!decoded || !g.ctx) return false;
+      stopGaplessMainLoop();
+      if (g.ctx.state === 'suspended' && typeof g.ctx.resume === 'function') {
+        await g.ctx.resume().catch(() => {});
+      }
+      if (!g.gainNode) {
+        g.gainNode = g.ctx.createGain();
+        g.gainNode.connect(g.ctx.destination);
+      }
+      g.gainNode.gain.value = Number.isFinite(volume) ? volume : 1;
+      const srcNode = g.ctx.createBufferSource();
+      srcNode.buffer = decoded;
+      srcNode.loop = true;
+      srcNode.loopStart = 0;
+      srcNode.loopEnd = decoded.duration;
+      srcNode.connect(g.gainNode);
+      const dur = Math.max(0.001, decoded.duration);
+      const startAt = ((Number(offsetSec) || 0) % dur + dur) % dur;
+      g.startOffset = startAt;
+      g.startedAtCtxTime = g.ctx.currentTime;
+      g.playing = true;
+      g.source = srcNode;
+      srcNode.start(0, startAt);
+      setIsPlaying(true);
+
+      const tick = () => {
+        if (!g.playing || !g.ctx || !g.buffer) return;
+        const elapsed = g.ctx.currentTime - g.startedAtCtxTime;
+        const pos = (g.startOffset + Math.max(0, elapsed)) % Math.max(0.001, g.buffer.duration);
+        setCurrentTime(pos);
+        g.rafId = requestAnimationFrame(tick);
+      };
+      g.rafId = requestAnimationFrame(tick);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const toggleMainAudioPlay = async () => {
+    const g = gaplessLoopRef.current;
+    if (g.playing) {
+      const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
+      const pos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
+      if (audioRef.current) audioRef.current.currentTime = pos;
+      stopGaplessMainLoop();
+      setIsPlaying(false);
+      return;
+    }
+    if (!audioRef.current) return;
+    if (audioRef.current.paused) {
+      pauseAllPreviewRefs();
+      setPlayingRefId(null);
+      setRefPaused(true);
+      if (loopActive) {
+        const ok = await startGaplessMainLoop(audioRef.current.currentTime || 0);
+        if (ok) return;
+      }
+      applyBitTransparentAudio(audioRef.current);
+      audioRef.current.play().catch(() => {});
+    } else {
+      audioRef.current.pause();
+    }
+  };
+
   const handleToggleRefPlay = (item: PreviewAudioRef) => {
     const rAudio = refAudioMapRef.current[item.id];
     if (!rAudio) return;
@@ -2934,12 +3439,15 @@ export default function App() {
       return;
     }
     pauseAllPreviewRefs(item.id);
+    if (gaplessLoopRef.current.playing) {
+      stopGaplessMainLoop();
+      setIsPlaying(false);
+    }
     if (audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
     }
     rAudio.volume = volume;
-    rAudio.playbackRate = 1.0;
-    rAudio.defaultPlaybackRate = 1.0;
+    applyBitTransparentAudio(rAudio);
     rAudio.loop = false;
     setPlayingRefId(item.id);
     rAudio.play().catch(() => setPlayingRefId(null));
@@ -2977,6 +3485,7 @@ export default function App() {
     setImageRef({
       name: file.name,
       url,
+      file,
       description: localDetails.description,
       dimensionsText: localDetails.dimensionsText,
       width: localDetails.width,
@@ -3054,6 +3563,10 @@ export default function App() {
       return;
     }
     if (audioUrl) URL.revokeObjectURL(audioUrl);
+    stopGaplessMainLoop();
+    gaplessLoopRef.current.buffer = null;
+    gaplessLoopRef.current.loadedUrl = null;
+    setMainAudioFile(file);
     setAudioUrl(URL.createObjectURL(file));
     setAudioName(file.name);
     setIsPlaying(false);
@@ -3067,8 +3580,12 @@ export default function App() {
   };
 
   const handleRemoveAudio = () => {
+    stopGaplessMainLoop();
+    gaplessLoopRef.current.buffer = null;
+    gaplessLoopRef.current.loadedUrl = null;
     if (audioRef.current) audioRef.current.pause();
     if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setMainAudioFile(null);
     setAudioUrl(null);
     setAudioName('No instrumental loaded');
     setAudioError(null);
@@ -3118,28 +3635,296 @@ export default function App() {
     setEditingRefVibeId(null);
   };
 
-  const handleExportPreviewTxt = () => {
-    const vis = visibleSheets.length ? visibleSheets : sheets;
-    const bodyText =
-      vis.length <= 1
-        ? (vis[0]?.lyricsText || '').trim()
-        : vis
-            .map((s, idx) => `--- Sheet ${idx + 1} ---\n${(s.lyricsText || '').trim()}`)
-            .join('\n\n');
-    const content = [
-      preview.title || 'Untitled Song',
-      '='.repeat((preview.title || 'Untitled Song').length),
-      '',
-      bodyText,
-      '',
-    ].join('\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const getActiveExportTextExt = (fmt = exportTextFormat, custom = exportCustomExt): string => {
+    if (fmt === 'custom') {
+      const cleaned = String(custom || '').trim().replace(/^\.+/, '').replace(/[^A-Za-z0-9_-]/g, '');
+      return cleaned || 'txt';
+    }
+    return String(fmt || 'txt').replace(/^\.+/, '').replace(/[^A-Za-z0-9_-]/g, '') || 'txt';
+  };
+
+  const openExportModal = () => {
+    setContextMenu(null);
+    if (editingSheetTitleId) {
+      commitPreviewSheetTitle(editingSheetTitleId, sheetTitleDraft);
+    }
+    const liveTitle = (preview.title || titleDraft || '').trim();
+    const songStem = sanitizeExportFilename(liveTitle, 'Untitled Song');
+    const vis = visibleSheets.length ? visibleSheets : sheetsRef.current;
+    const defaultExt = 'txt';
+    const nextItems: ExportModalItem[] = [];
+
+    for (const sh of vis) {
+      const ta = sheetTextareaRefs.current[sh.id];
+      const txt = ta ? ta.value || '' : sh.lyricsText || '';
+      const disp = getSheetDisplayTitleText(sh);
+      nextItems.push({
+        id: `sheet:${sh.id}`,
+        label: disp ? `Lyrics — ${disp}` : `Lyrics — Sheet ${sh.sheetNumber} (Blank Title)`,
+        isText: true,
+        include: true,
+        format: defaultExt,
+        filename: resolveSheetExportFilename(liveTitle, sh.sheetNumber, sh.title, defaultExt),
+        nameEdited: false,
+        sizeLabel: `${txt.length} chars`,
+      });
+    }
+
+    if (audioUrl) {
+      const instFilename = sanitizeExportFilename(audioName || 'Instrumental.wav', 'Instrumental.wav');
+      nextItems.push({
+        id: 'instrumental:audio',
+        label: `Main Instrumental — ${instFilename}`,
+        isText: false,
+        include: true,
+        format: '',
+        filename: instFilename,
+        nameEdited: false,
+        sizeLabel: formatBytesLabel(mainAudioFile?.size),
+      });
+    }
+
+    if (mainInstNotes.trim()) {
+      const rawInstName = String(audioName || 'Main Instrumental');
+      const dotIdx = rawInstName.lastIndexOf('.');
+      const instStem = dotIdx > 0 ? rawInstName.slice(0, dotIdx) : rawInstName;
+      nextItems.push({
+        id: 'instrumental:notes',
+        label: `Main Instrumental Notes (${instStem})`,
+        isText: true,
+        include: true,
+        format: defaultExt,
+        filename: `${sanitizeExportFilename(instStem, 'Main Instrumental')} - Notes.${defaultExt}`,
+        nameEdited: false,
+        sizeLabel: `${mainInstNotes.trim().length} chars`,
+      });
+    }
+
+    audioRefs.forEach((ref, idx) => {
+      const refFilename = sanitizeExportFilename(ref.name || `Reference_${idx + 1}.wav`, `Reference_${idx + 1}.wav`);
+      nextItems.push({
+        id: `ref:${ref.id}`,
+        label: `Audio Reference #${idx + 1} — ${refFilename}`,
+        isText: false,
+        include: true,
+        format: '',
+        filename: refFilename,
+        nameEdited: false,
+        sizeLabel: formatBytesLabel(ref.file?.size),
+      });
+      if (ref.lyricsText?.trim()) {
+        const dotIdx = refFilename.lastIndexOf('.');
+        const refStem = dotIdx > 0 ? refFilename.slice(0, dotIdx) : refFilename;
+        nextItems.push({
+          id: `refnotes:${ref.id}`,
+          label: `Reference #${idx + 1} Lyrics/Notes`,
+          isText: true,
+          include: true,
+          format: defaultExt,
+          filename: `${sanitizeExportFilename(refStem, `Reference ${idx + 1}`)} - Notes.${defaultExt}`,
+          nameEdited: false,
+          sizeLabel: `${ref.lyricsText.trim().length} chars`,
+        });
+      }
+    });
+
+    if (imageRef) {
+      const imgFilename = sanitizeExportFilename(imageRef.name || 'Artwork.png', 'Artwork.png');
+      nextItems.push({
+        id: 'image:artwork',
+        label: `Album Artwork — ${imgFilename}`,
+        isText: false,
+        include: true,
+        format: '',
+        filename: imgFilename,
+        nameEdited: false,
+        sizeLabel: formatBytesLabel(imageRef.file?.size),
+      });
+    }
+
+    setExportMode('zip');
+    setExportArchiveName(`${songStem}.zip`);
+    setExportArchiveEdited(false);
+    setExportTextFormat('txt');
+    setExportCustomExt('');
+    setExportItems(nextItems);
+    setExportError(null);
+    setExportModalOpen(true);
+  };
+
+  const saveBlobToDevice = async (
+    blob: Blob,
+    suggestedName: string,
+    mimeType = 'application/octet-stream',
+    allowPicker = true
+  ) => {
+    const winWithPicker = window as unknown as {
+      showSaveFilePicker?: (opts: Record<string, unknown>) => Promise<{
+        createWritable: () => Promise<{ write: (b: Blob) => Promise<void>; close: () => Promise<void> }>;
+      }>;
+    };
+    if (allowPicker && typeof winWithPicker.showSaveFilePicker === 'function') {
+      try {
+        const extMatch = String(suggestedName || '').match(/(\.[A-Za-z0-9_-]{1,16})$/);
+        const extSuffix = extMatch ? extMatch[1] : '';
+        const pickerOpts: Record<string, unknown> = { suggestedName };
+        if (extSuffix) {
+          pickerOpts.types = [
+            {
+              description: extSuffix === '.zip' ? 'ZIP Archive' : 'Exported File',
+              accept: { [mimeType.split(';')[0] || 'application/octet-stream']: [extSuffix] },
+            },
+          ];
+        }
+        const handle = await winWithPicker.showSaveFilePicker(pickerOpts);
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return;
+      } catch (err) {
+        if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'AbortError') {
+          throw err;
+        }
+      }
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(preview.title || 'lyrics').replace(/[^a-z0-9_-]+/gi, '_')}.txt`;
+    a.download = suggestedName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 1500);
+  };
+
+  const readPreviewAssetBytes = async (file?: File, url?: string | null): Promise<Uint8Array> => {
+    if (file) {
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    if (url) {
+      const resp = await fetch(url);
+      if (resp.ok) return new Uint8Array(await resp.arrayBuffer());
+    }
+    return new Uint8Array(0);
+  };
+
+  const handleConfirmExportSession = async () => {
+    const chosen = exportItems.filter((it) => it.include);
+    if (chosen.length === 0) {
+      setExportError('Please select at least one file to export.');
+      return;
+    }
+    setExportError(null);
+    const liveTitle = (preview.title || titleDraft || '').trim();
+    const activeExt = getActiveExportTextExt();
+
+    try {
+      const builtFiles: { name: string; bytes: Uint8Array; mimeType: string }[] = [];
+      for (const item of chosen) {
+        if (item.id.startsWith('sheet:')) {
+          const sid = item.id.slice('sheet:'.length);
+          const sh = sheetsRef.current.find((s) => s.id === sid);
+          if (!sh) continue;
+          const ta = sheetTextareaRefs.current[sid];
+          const txt = ta ? ta.value || '' : sh.lyricsText || '';
+          const sheetExt = (item.filename.includes('.') ? item.filename.split('.').pop() : '') || item.format || activeExt;
+          const labelTitle = isDefaultOrBlankSheetTitle(sh.title, sh.sheetNumber)
+            ? liveTitle || `Sheet ${sh.sheetNumber}`
+            : String(sh.title || '');
+          const formatted = formatTextExportBytes(txt, sheetExt, labelTitle, liveTitle);
+          builtFiles.push({
+            name: sanitizeExportFilename(item.filename, `Sheet ${sh.sheetNumber}.${sheetExt}`),
+            bytes: formatted.bytes,
+            mimeType: formatted.mimeType,
+          });
+        } else if (item.id === 'instrumental:audio' && audioUrl) {
+          const bytes = await readPreviewAssetBytes(mainAudioFile || undefined, audioUrl);
+          builtFiles.push({
+            name: sanitizeExportFilename(item.filename || audioName, 'Instrumental.wav'),
+            bytes,
+            mimeType: mainAudioFile?.type || 'application/octet-stream',
+          });
+        } else if (item.id === 'instrumental:notes' && mainInstNotes.trim()) {
+          const nExt = (item.filename.includes('.') ? item.filename.split('.').pop() : '') || item.format || activeExt;
+          const formatted = formatTextExportBytes(mainInstNotes, nExt, 'Main Instrumental Notes', liveTitle);
+          builtFiles.push({
+            name: sanitizeExportFilename(item.filename, `Main Instrumental - Notes.${nExt}`),
+            bytes: formatted.bytes,
+            mimeType: formatted.mimeType,
+          });
+        } else if (item.id.startsWith('ref:')) {
+          const rid = item.id.slice('ref:'.length);
+          const r = audioRefs.find((ref) => ref.id === rid);
+          if (r) {
+            const bytes = await readPreviewAssetBytes(r.file, r.url);
+            builtFiles.push({
+              name: sanitizeExportFilename(item.filename || r.name, 'Reference.wav'),
+              bytes,
+              mimeType: r.file?.type || 'application/octet-stream',
+            });
+          }
+        } else if (item.id.startsWith('refnotes:')) {
+          const rid = item.id.slice('refnotes:'.length);
+          const r = audioRefs.find((ref) => ref.id === rid);
+          if (r?.lyricsText?.trim()) {
+            const nExt = (item.filename.includes('.') ? item.filename.split('.').pop() : '') || item.format || activeExt;
+            const formatted = formatTextExportBytes(r.lyricsText, nExt, `${r.name} Notes`, liveTitle);
+            builtFiles.push({
+              name: sanitizeExportFilename(item.filename, `Reference Notes.${nExt}`),
+              bytes: formatted.bytes,
+              mimeType: formatted.mimeType,
+            });
+          }
+        } else if (item.id === 'image:artwork' && imageRef) {
+          const bytes = await readPreviewAssetBytes(imageRef.file, imageRef.url);
+          builtFiles.push({
+            name: sanitizeExportFilename(item.filename || imageRef.name, 'Artwork.png'),
+            bytes,
+            mimeType: imageRef.mimeType || imageRef.file?.type || 'application/octet-stream',
+          });
+        }
+      }
+
+      if (builtFiles.length === 0) {
+        setExportError('No exportable data found for the selected items.');
+        return;
+      }
+
+      if (exportMode === 'separate') {
+        if (builtFiles.length === 1) {
+          const f = builtFiles[0];
+          const ab = f.bytes.slice().buffer;
+          await saveBlobToDevice(new Blob([ab], { type: f.mimeType }), f.name, f.mimeType, true);
+        } else {
+          for (const f of builtFiles) {
+            const ab = f.bytes.slice().buffer;
+            await saveBlobToDevice(new Blob([ab], { type: f.mimeType }), f.name, f.mimeType, false);
+          }
+        }
+        setExportModalOpen(false);
+        return;
+      }
+
+      const cleanArchiveBase = sanitizeExportFilename(
+        exportArchiveName.trim() || `${liveTitle || 'Untitled Song'}.zip`,
+        'Untitled Song.zip'
+      );
+      const finalZipName = cleanArchiveBase.toLowerCase().endsWith('.zip')
+        ? cleanArchiveBase
+        : `${cleanArchiveBase}.zip`;
+      const zipBytes = buildStandardZip(builtFiles.map((f) => ({ name: f.name, bytes: f.bytes })));
+      const zipBlob = new Blob([zipBytes.slice().buffer], { type: 'application/zip' });
+      await saveBlobToDevice(zipBlob, finalZipName, 'application/zip', true);
+      setExportModalOpen(false);
+    } catch (err) {
+      if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'AbortError') {
+        return;
+      }
+      setExportError(err instanceof Error ? err.message : 'Export failed.');
+    }
   };
 
   const cloudDiagnosticReport = useMemo(() => {
@@ -3366,17 +4151,7 @@ export default function App() {
                           <button
                             type="button"
                             aria-label={isPlaying ? `Pause ${audioName}` : `Play ${audioName}`}
-                            onClick={() => {
-                              if (!audioRef.current) return;
-                              if (audioRef.current.paused) {
-                                pauseAllPreviewRefs();
-                                setPlayingRefId(null);
-                                setRefPaused(true);
-                                audioRef.current.play();
-                              } else {
-                                audioRef.current.pause();
-                              }
-                            }}
+                            onClick={toggleMainAudioPlay}
                             className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center cursor-pointer ${
                               isPlaying
                                 ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
@@ -3436,6 +4211,9 @@ export default function App() {
                               const t = Number(e.target.value);
                               if (audioRef.current) audioRef.current.currentTime = t;
                               setCurrentTime(t);
+                              if (gaplessLoopRef.current.playing) {
+                                startGaplessMainLoop(t).catch(() => {});
+                              }
                             }}
                             className="flex-1 min-w-0 h-2.5 accent-zinc-200 cursor-pointer"
                           />
@@ -3613,7 +4391,10 @@ export default function App() {
                               <audio
                                 ref={(node) => {
                                   refAudioMapRef.current[ref.id] = node;
-                                  if (node) node.volume = volume;
+                                  if (node) {
+                                    node.volume = volume;
+                                    applyBitTransparentAudio(node);
+                                  }
                                 }}
                                 src={ref.url}
                                 preload="metadata"
@@ -4054,10 +4835,10 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={handleExportPreviewTxt}
+                      onClick={openExportModal}
                       className="px-4 py-1 text-xs font-bold rounded-full bg-white text-zinc-950 hover:bg-zinc-200 cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Export .txt
+                      Export
                     </button>
                   </div>
                 </div>
@@ -4200,55 +4981,110 @@ export default function App() {
                             : 'bg-transparent border border-transparent'
                         } ${draggingSwapSheetId === sheet.id ? 'opacity-85 ring-1 ring-zinc-500' : ''}`}
                       >
-                        {showTopWindowControls && (
-                          <div
-                            onMouseDown={(e) => {
-                              const target = e.target as HTMLElement | null;
-                              if (target && target.closest('button')) return;
-                              e.preventDefault();
-                              setActiveSheetId(sheet.id);
-                              sheetSwapDragRef.current = {
-                                dragging: true,
-                                sheetId: sheet.id,
-                                startX: e.clientX,
-                              };
-                              setDraggingSwapSheetId(sheet.id);
-                            }}
-                            title="Drag left or right to swap sheet position"
-                            className="h-7 px-2.5 border-b border-zinc-800/80 flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing select-none"
-                          >
-                            <span className="text-[11px] font-semibold text-zinc-400">
-                              Sheet {sheet.sheetNumber}
-                              {visIdx === 0 && visibleSheets.length > 1 ? '' : ''}
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                aria-label={`Minimize Sheet ${sheet.sheetNumber}`}
-                                title="Minimize lyrics sheet"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleMinimizeSheet(sheet.id);
-                                }}
-                                className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
-                              >
-                                <Minus className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Delete Sheet ${sheet.sheetNumber}`}
-                                title="Delete lyrics sheet"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteSheet(sheet.id);
-                                }}
-                                className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
+                        {(() => {
+                          const dispTitle = getSheetDisplayTitleText(sheet);
+                          const isEditingTitle = editingSheetTitleId === sheet.id;
+                          return (
+                            <div
+                              onMouseDown={(e) => {
+                                const target = e.target as HTMLElement | null;
+                                if (target && target.closest('button, input')) return;
+                                if (showTopWindowControls) {
+                                  e.preventDefault();
+                                  setActiveSheetId(sheet.id);
+                                  sheetSwapDragRef.current = {
+                                    dragging: true,
+                                    sheetId: sheet.id,
+                                    startX: e.clientX,
+                                  };
+                                  setDraggingSwapSheetId(sheet.id);
+                                }
+                              }}
+                              title={showTopWindowControls ? 'Click title to edit, or drag bar left/right to swap sheet' : undefined}
+                              className={`h-7 px-2.5 flex items-center justify-between gap-2 shrink-0 select-none ${
+                                showTopWindowControls
+                                  ? 'border-b border-zinc-800/80 cursor-grab active:cursor-grabbing'
+                                  : 'border-b border-zinc-800/50'
+                              }`}
+                            >
+                              {isEditingTitle ? (
+                                <input
+                                  ref={sheetTitleInputRef}
+                                  type="text"
+                                  autoFocus
+                                  maxLength={80}
+                                  aria-label={`Edit Sheet ${sheet.sheetNumber} title`}
+                                  placeholder={`Sheet ${sheet.sheetNumber} (blank)`}
+                                  value={sheetTitleDraft}
+                                  onChange={(e) => setSheetTitleDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      commitPreviewSheetTitle(sheet.id, e.currentTarget.value);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setEditingSheetTitleId(null);
+                                    }
+                                  }}
+                                  onBlur={(e) => commitPreviewSheetTitle(sheet.id, e.currentTarget.value)}
+                                  className="h-5 min-w-[70px] max-w-[180px] bg-[#0e0e10] border border-zinc-600 rounded px-1.5 text-[11px] font-semibold text-zinc-100 placeholder-zinc-500 focus:outline-none mr-auto"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  data-sheet-id={sheet.id}
+                                  aria-label={dispTitle ? `Sheet title: ${dispTitle}. Click to edit` : `Blank title for Sheet ${sheet.sheetNumber}. Click to edit`}
+                                  title="Click to rename sheet (or delete all text to leave blank)"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveSheetId(sheet.id);
+                                    setEditingSheetTitleId(sheet.id);
+                                    setSheetTitleDraft(dispTitle);
+                                    requestAnimationFrame(() => {
+                                      sheetTitleInputRef.current?.focus();
+                                      sheetTitleInputRef.current?.select();
+                                    });
+                                  }}
+                                  className={`h-5 px-1 rounded text-[11px] font-semibold text-left truncate cursor-pointer hover:bg-white/5 mr-auto ${
+                                    dispTitle ? 'text-zinc-400 hover:text-zinc-100' : 'min-w-[64px] text-transparent'
+                                  }`}
+                                >
+                                  {dispTitle}
+                                </button>
+                              )}
+                              {showTopWindowControls && (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label={`Minimize Sheet ${sheet.sheetNumber}`}
+                                    title="Minimize lyrics sheet"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleMinimizeSheet(sheet.id);
+                                    }}
+                                    className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete Sheet ${sheet.sheetNumber}`}
+                                    title="Delete lyrics sheet"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteSheet(sheet.id);
+                                    }}
+                                    className="w-5 h-5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              )}
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         <div className="relative flex-1 min-h-0 flex">
                           <textarea
@@ -4281,27 +5117,35 @@ export default function App() {
                             onBlur={() => trackSheetSelection(sheet.id)}
                             onContextMenu={(e) => {
                               e.preventDefault();
+                              e.stopPropagation();
                               setActiveSheetId(sheet.id);
                               const ta = sheetTextareaRefs.current[sheet.id];
-                              const clientX = e.clientX;
-                              const clientY = e.clientY;
-                              const currText = sheet.lyricsText || '';
-                              setTimeout(() => {
-                                const selStart = ta?.selectionStart ?? currText.length;
-                                const selEnd = ta?.selectionEnd ?? selStart;
-                                const nextNl = currText.indexOf('\n', selEnd);
-                                const insertPos = nextNl === -1 ? currText.length : nextNl;
-                                const hasSelection = selEnd > selStart;
-                                setContextMenu({
-                                  x: Math.max(8, Math.min(clientX, window.innerWidth - 225)),
-                                  y: Math.max(8, Math.min(clientY, window.innerHeight - 405)),
-                                  sheetId: sheet.id,
-                                  hasSelection,
-                                  selStart,
-                                  selEnd,
-                                  insertPos,
-                                });
-                              }, 0);
+                              const currText = ta ? ta.value || '' : sheet.lyricsText || '';
+                              const selStart =
+                                ta && Number.isFinite(ta.selectionStart) ? ta.selectionStart : currText.length;
+                              const selEnd =
+                                ta && Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : selStart;
+                              const safeStart = Math.max(0, Math.min(currText.length, selStart));
+                              const safeEnd = Math.max(safeStart, Math.min(currText.length, selEnd));
+                              const nextNl = currText.indexOf('\n', safeEnd);
+                              const insertPos = nextNl === -1 ? currText.length : nextNl;
+                              const priorContext = currText.slice(0, insertPos).trim();
+                              const hasSelection = safeEnd > safeStart;
+                              setSheets((prev) =>
+                                prev.map((s) =>
+                                  s.id === sheet.id ? { ...s, lastSelection: { selStart: safeStart, selEnd: safeEnd } } : s
+                                )
+                              );
+                              setContextMenu({
+                                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 225)),
+                                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 405)),
+                                sheetId: sheet.id,
+                                hasSelection,
+                                selStart: safeStart,
+                                selEnd: safeEnd,
+                                insertPos,
+                                priorContext,
+                              });
                             }}
                             placeholder={
                               '[Verse]\nWrite your text here one line at a time\nEvery word that you add, AI will rhyme\nTag each part in brackets like you see\nA verse and a bridge, a chorus to repeat\n\n[Chorus]\nRules and moods influence style\nLyricist, guide the AI with a text file\nAdd personality to each, make it rhyme\nUpload or write lyrics it will use all the time\n\n[Outro]\nPaste your own words or start from scratch\nWork with AI and go from where you\'re at'
@@ -4867,8 +5711,10 @@ export default function App() {
           {contextMenu && (
             <div
               onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
               style={{ left: contextMenu.x, top: contextMenu.y }}
-              className="fixed z-[70] min-w-[210px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
+              className="fixed z-[90] min-w-[210px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
             >
               <button
                 type="button"
@@ -4984,9 +5830,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  const { sheetId } = contextMenu;
+                  const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
-                  runPreviewAiGeneration('next_line', { label: 'Generate next line', sheetId });
+                  runPreviewAiGeneration('next_line', {
+                    label: 'Generate next line',
+                    sheetId,
+                    anchorOverride: { selStart, selEnd, insertPos, priorContext },
+                  });
                 }}
                 className="text-left px-2.5 py-1.5 rounded text-xs font-bold text-white hover:bg-zinc-800 cursor-pointer"
               >
@@ -4997,9 +5847,13 @@ export default function App() {
                 type="button"
                 disabled={!contextMenu.hasSelection}
                 onClick={() => {
-                  const { sheetId } = contextMenu;
+                  const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
-                  runPreviewAiGeneration('rewrite', { label: 'Rewrite selection', sheetId });
+                  runPreviewAiGeneration('rewrite', {
+                    label: 'Rewrite selection',
+                    sheetId,
+                    anchorOverride: { selStart, selEnd, insertPos, priorContext },
+                  });
                 }}
                 className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
@@ -5008,9 +5862,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  const { sheetId } = contextMenu;
+                  const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
-                  runPreviewAiGeneration('rhymes', { label: 'Suggest rhymes', sheetId });
+                  runPreviewAiGeneration('rhymes', {
+                    label: 'Suggest rhymes',
+                    sheetId,
+                    anchorOverride: { selStart, selEnd, insertPos, priorContext },
+                  });
                 }}
                 className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
@@ -5055,19 +5913,21 @@ export default function App() {
               onLoadedMetadata={() => {
                 if (audioRef.current) {
                   audioRef.current.volume = volume;
-                  audioRef.current.playbackRate = 1.0;
-                  audioRef.current.defaultPlaybackRate = 1.0;
+                  applyBitTransparentAudio(audioRef.current);
                   audioRef.current.loop = loopActive;
                   setDuration(audioRef.current.duration || 0);
                 }
               }}
               onTimeUpdate={() => {
+                if (gaplessLoopRef.current.playing) return;
                 const a = audioRef.current;
                 if (!a) return;
                 setCurrentTime(a.currentTime);
               }}
               onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
+              onPause={() => {
+                if (!gaplessLoopRef.current.playing) setIsPlaying(false);
+              }}
               onEnded={() => {
                 const a = audioRef.current;
                 if (a && loopActive) {
@@ -5083,17 +5943,7 @@ export default function App() {
               <button
                 type="button"
                 disabled={!audioUrl}
-                onClick={() => {
-                  if (!audioRef.current) return;
-                  if (audioRef.current.paused) {
-                    pauseAllPreviewRefs();
-                    setPlayingRefId(null);
-                    setRefPaused(true);
-                    audioRef.current.play();
-                  } else {
-                    audioRef.current.pause();
-                  }
-                }}
+                onClick={toggleMainAudioPlay}
                 className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 text-xs font-semibold rounded bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer disabled:cursor-not-allowed shrink-0"
               >
                 {isPlaying ? <Pause className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" /> : <Play className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" />}
@@ -5115,6 +5965,9 @@ export default function App() {
                   const t = Number(e.target.value);
                   if (audioRef.current) audioRef.current.currentTime = t;
                   setCurrentTime(t);
+                  if (gaplessLoopRef.current.playing) {
+                    startGaplessMainLoop(t).catch(() => {});
+                  }
                 }}
                 className="flex-1 min-w-0 accent-zinc-200"
               />
@@ -5134,6 +5987,9 @@ export default function App() {
                     const v = Number(e.target.value);
                     setVolume(v);
                     if (audioRef.current) audioRef.current.volume = v;
+                    if (gaplessLoopRef.current.gainNode) {
+                      gaplessLoopRef.current.gainNode.gain.value = Number.isFinite(v) ? v : 1;
+                    }
                     for (const node of Object.values(refAudioMapRef.current)) {
                       if (node) node.volume = v;
                     }
@@ -5146,14 +6002,28 @@ export default function App() {
                 type="button"
                 disabled={!audioUrl}
                 aria-pressed={loopActive}
-                onClick={() => {
-                  setLoopActive((prev) => {
-                    const next = !prev;
+                onClick={async () => {
+                  const next = !loopActive;
+                  setLoopActive(next);
+                  if (audioRef.current) {
+                    applyBitTransparentAudio(audioRef.current);
+                    audioRef.current.loop = next;
+                  }
+                  const g = gaplessLoopRef.current;
+                  if (next && audioRef.current && !audioRef.current.paused) {
+                    const curPos = audioRef.current.currentTime || 0;
+                    const ok = await startGaplessMainLoop(curPos);
+                    if (ok) audioRef.current.pause();
+                  } else if (!next && g.playing) {
+                    const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
+                    const curPos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
+                    stopGaplessMainLoop();
                     if (audioRef.current) {
-                      audioRef.current.loop = next;
+                      audioRef.current.currentTime = curPos;
+                      applyBitTransparentAudio(audioRef.current);
+                      audioRef.current.play().catch(() => {});
                     }
-                    return next;
-                  });
+                  }
                 }}
                 className={`px-2 sm:px-2.5 py-1 text-[11px] font-semibold rounded border disabled:opacity-40 cursor-pointer whitespace-nowrap ${
                   loopActive
@@ -6152,6 +7022,234 @@ export default function App() {
                     })()}
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* MULTI-FILE & FORMAT EXPORT MODAL */}
+          {exportModalOpen && (
+            <div
+              onClick={() => setExportModalOpen(false)}
+              className="fixed inset-0 z-[110] bg-black/75 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Export Session Files"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative w-full max-w-[540px] max-h-[88vh] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl p-6 shadow-2xl flex flex-col gap-3.5"
+              >
+                <button
+                  type="button"
+                  aria-label="Close Export modal"
+                  onClick={() => setExportModalOpen(false)}
+                  className="absolute top-4 right-4 w-8 h-8 rounded-full border border-zinc-700 text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+
+                <div className="pr-8">
+                  <h2 className="text-[17px] font-bold text-zinc-50">Export Session</h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Choose .zip archive (default) or separate files, rename any item, and click OK to export.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2" role="group" aria-label="Export bundle type">
+                  <button
+                    type="button"
+                    onClick={() => setExportMode('zip')}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      exportMode === 'zip'
+                        ? 'border-zinc-200 bg-zinc-800 text-zinc-50'
+                        : 'border-zinc-800 bg-[#111114] text-zinc-400 hover:border-zinc-600'
+                    }`}
+                  >
+                    .zip Archive (Default)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExportMode('separate')}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      exportMode === 'separate'
+                        ? 'border-zinc-200 bg-zinc-800 text-zinc-50'
+                        : 'border-zinc-800 bg-[#111114] text-zinc-400 hover:border-zinc-600'
+                    }`}
+                  >
+                    Separate Files (Any Format)
+                  </button>
+                </div>
+
+                <div className={`grid gap-2.5 ${exportMode === 'zip' ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+                  {exportMode === 'zip' && (
+                    <div className="flex flex-col gap-1">
+                      <label htmlFor="previewExportArchiveName" className="text-[11px] font-semibold text-zinc-300">
+                        Archive File Name (.zip)
+                      </label>
+                      <input
+                        id="previewExportArchiveName"
+                        type="text"
+                        value={exportArchiveName}
+                        onChange={(e) => {
+                          setExportArchiveName(e.target.value);
+                          setExportArchiveEdited(true);
+                        }}
+                        placeholder="Song Title.zip"
+                        className="w-full bg-[#232328] border border-zinc-700 rounded-lg px-3 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+                      />
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="previewExportTextFormat" className="text-[11px] font-semibold text-zinc-300">
+                      Lyrics / Text File Type
+                    </label>
+                    <div className="flex flex-col gap-1.5">
+                      <select
+                        id="previewExportTextFormat"
+                        value={exportTextFormat}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setExportTextFormat(val);
+                          const nextExt = getActiveExportTextExt(val, exportCustomExt);
+                          setExportItems((prev) =>
+                            prev.map((it) =>
+                              it.isText
+                                ? { ...it, format: nextExt, filename: replaceFileExtension(it.filename, nextExt) }
+                                : it
+                            )
+                          );
+                        }}
+                        className="w-full bg-[#232328] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+                      >
+                        <option value="txt">.txt (Plain Text — Default)</option>
+                        <option value="md">.md (Markdown)</option>
+                        <option value="lrc">.lrc (Timed Lyrics)</option>
+                        <option value="json">.json (Structured Data)</option>
+                        <option value="rtf">.rtf (Rich Text)</option>
+                        <option value="custom">Custom Extension...</option>
+                      </select>
+                      {exportTextFormat === 'custom' && (
+                        <input
+                          type="text"
+                          maxLength={20}
+                          value={exportCustomExt}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setExportCustomExt(raw);
+                            const nextExt = getActiveExportTextExt('custom', raw);
+                            setExportItems((prev) =>
+                              prev.map((it) =>
+                                it.isText
+                                  ? { ...it, format: nextExt, filename: replaceFileExtension(it.filename, nextExt) }
+                                  : it
+                              )
+                            );
+                          }}
+                          placeholder="Custom ext (e.g. doc, srt, log)"
+                          aria-label="Custom file extension"
+                          className="w-full bg-[#232328] border border-zinc-700 rounded-lg px-3 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {(() => {
+                  const selectedCount = exportItems.filter((it) => it.include).length;
+                  const allSelected = exportItems.length > 0 && selectedCount === exportItems.length;
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-800">
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allSelected}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setExportItems((prev) => prev.map((it) => ({ ...it, include: checked })));
+                            }}
+                            className="accent-zinc-100 cursor-pointer"
+                          />
+                          <span>Select All Files</span>
+                        </label>
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+                          {selectedCount} / {exportItems.length} selected
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col gap-2 max-h-[250px] overflow-y-auto pr-0.5">
+                        {exportItems.map((it, idx) => (
+                          <div
+                            key={it.id}
+                            className="rounded-xl border border-zinc-800 bg-[#111114] px-3 py-2 flex flex-col gap-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100 min-w-0 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={it.include}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setExportItems((prev) =>
+                                      prev.map((row, rIdx) => (rIdx === idx ? { ...row, include: checked } : row))
+                                    );
+                                  }}
+                                  className="accent-zinc-100 shrink-0 cursor-pointer"
+                                />
+                                <span className="truncate">{it.label}</span>
+                              </label>
+                              <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+                                {it.sizeLabel}
+                              </span>
+                            </div>
+                            <input
+                              type="text"
+                              value={it.filename}
+                              aria-label={`Export filename for ${it.label}`}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setExportItems((prev) =>
+                                  prev.map((row, rIdx) =>
+                                    rIdx === idx ? { ...row, filename: val, nameEdited: true } : row
+                                  )
+                                );
+                              }}
+                              className="w-full bg-[#1a1a1f] border border-zinc-800 focus:border-zinc-600 rounded-lg px-2.5 py-1 text-xs text-zinc-200 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+
+                      {exportError && (
+                        <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
+                          {exportError}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-zinc-800">
+                        <button
+                          type="button"
+                          onClick={() => setExportModalOpen(false)}
+                          className="px-4 py-2 rounded-full border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedCount === 0}
+                          onClick={handleConfirmExportSession}
+                          className={`px-6 py-2 rounded-full text-xs font-bold ${
+                            selectedCount > 0
+                              ? 'bg-[#f4f3ef] text-zinc-950 hover:bg-white cursor-pointer'
+                              : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
+                          }`}
+                        >
+                          OK
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}

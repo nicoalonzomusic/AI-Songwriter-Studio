@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import wave
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,106 @@ def sanitize_filename(name: str) -> str:
     base = Path(name).name.strip()
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
     return cleaned or "instrumental.wav"
+
+
+def sanitize_export_filename(name: str, fallback: str = "Untitled Song") -> str:
+    """Preserve readable spaces and punctuation like hyphens while stripping OS-illegal filename characters."""
+    raw = Path(str(name or "").replace("\\", "/")).name.strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" .")
+    return cleaned or fallback
+
+
+def is_default_or_blank_sheet_title(sheet: dict[str, Any], sheet_num: int | None = None) -> bool:
+    num = int(sheet_num if sheet_num is not None else (sheet.get("sheetNumber") or 1))
+    raw = sheet.get("title")
+    if raw is None:
+        return True
+    trimmed = str(raw).strip()
+    if not trimmed:
+        return True
+    return trimmed.lower() == f"sheet {num}"
+
+
+def resolve_sheet_export_filename(song_title: str, sheet: dict[str, Any], ext: str = ".txt") -> str:
+    num = int(sheet.get("sheetNumber") or 1)
+    clean_ext = str(ext or ".txt").strip()
+    if not clean_ext.startswith("."):
+        clean_ext = f".{clean_ext}"
+    clean_ext = re.sub(r'[<>:"/\\|?*\s\x00-\x1f]+', "", clean_ext) or ".txt"
+    clean_song = sanitize_export_filename(song_title, fallback="") if str(song_title or "").strip() else ""
+    if is_default_or_blank_sheet_title(sheet, num):
+        base = f"{clean_song}-{num}" if clean_song else f"Sheet {num}"
+    else:
+        base = sanitize_export_filename(str(sheet.get("title") or ""), fallback=f"Sheet {num}")
+    return f"{base}{clean_ext}"
+
+
+def format_text_export_bytes(
+    text: str,
+    ext: str = ".txt",
+    *,
+    song_title: str = "",
+    sheet_title: str = "",
+) -> tuple[bytes, str]:
+    clean_ext = str(ext or ".txt").strip().lower()
+    if not clean_ext.startswith("."):
+        clean_ext = f".{clean_ext}"
+    body = str(text or "").replace("\r\n", "\n")
+
+    if clean_ext == ".md":
+        raw_sheet = str(sheet_title or "").strip()
+        use_song = bool(
+            str(song_title or "").strip()
+            and (not raw_sheet or re.fullmatch(r"sheet\s+\d+", raw_sheet, flags=re.IGNORECASE))
+        )
+        heading = sanitize_export_filename(
+            (song_title if use_song else raw_sheet) or song_title or "Lyrics",
+            fallback="Lyrics",
+        )
+        out = f"# {heading}\n\n{body.strip()}\n" if body.strip() else f"# {heading}\n"
+        return out.encode("utf-8"), "text/markdown; charset=utf-8"
+
+    if clean_ext == ".lrc":
+        lines_out = []
+        if str(song_title or "").strip():
+            lines_out.append(f"[ti:{str(song_title).strip()}]")
+        if str(sheet_title or "").strip():
+            lines_out.append(f"[al:{str(sheet_title).strip()}]")
+        lines_out.append("[re:SongwriterAI Studio]")
+        lines_out.append("")
+        lines_out.append(body.rstrip())
+        return ("\n".join(lines_out).strip() + "\n").encode("utf-8"), "text/plain; charset=utf-8"
+
+    if clean_ext == ".json":
+        payload = {
+            "songTitle": str(song_title or "").strip(),
+            "sheetTitle": str(sheet_title or "").strip(),
+            "lyrics": body,
+        }
+        return (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), "application/json; charset=utf-8"
+
+    if clean_ext == ".rtf":
+        rtf_parts = ["{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs22 "]
+        for ch in body:
+            code = ord(ch)
+            if ch == "\n":
+                rtf_parts.append("\\line\n")
+            elif ch == "\\":
+                rtf_parts.append("\\\\")
+            elif ch == "{":
+                rtf_parts.append("\\{")
+            elif ch == "}":
+                rtf_parts.append("\\}")
+            elif 32 <= code <= 126:
+                rtf_parts.append(ch)
+            elif code <= 32767:
+                rtf_parts.append(f"\\u{code}?")
+            else:
+                rtf_parts.append("?")
+        rtf_parts.append("}")
+        return "".join(rtf_parts).encode("ascii", errors="replace"), "application/rtf"
+
+    return body.encode("utf-8"), "text/plain; charset=utf-8"
 
 
 NON_AUDIO_EXTENSIONS = {
@@ -1249,6 +1350,25 @@ class ProjectStore:
                 candidate_ids.append(s)
         data["activeLyricistIds"] = candidate_ids
         data["activeLyricistId"] = candidate_ids[0] if candidate_ids else None
+        if isinstance(data.get("sheets"), list):
+            norm_sheets: list[dict[str, Any]] = []
+            for idx, s in enumerate(data["sheets"][:3]):
+                if not isinstance(s, dict):
+                    continue
+                snum = int(s.get("sheetNumber") or (idx + 1))
+                entry: dict[str, Any] = {
+                    "id": str(s.get("id") or f"sheet-{snum}"),
+                    "sheetNumber": snum,
+                    "lyricsText": str(s.get("lyricsText") or ""),
+                    "lockedLines": [str(x).strip() for x in (s.get("lockedLines") or []) if str(x).strip()],
+                    "width": s.get("width"),
+                    "minimized": bool(s.get("minimized")),
+                    "minimizedAt": s.get("minimizedAt"),
+                }
+                if "title" in s and s["title"] is not None:
+                    entry["title"] = str(s["title"])[:120]
+                norm_sheets.append(entry)
+            data["sheets"] = norm_sheets
         return data
 
     def save_project(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1303,6 +1423,27 @@ class ProjectStore:
             txt, locked = sections_to_lyrics_text(sections)
             merged["lyricsText"] = txt
             merged["lockedLines"] = locked
+
+        if isinstance(payload.get("sheets"), list):
+            saved_sheets: list[dict[str, Any]] = []
+            for idx, s in enumerate(payload["sheets"][:3]):
+                if not isinstance(s, dict):
+                    continue
+                snum = int(s.get("sheetNumber") or (idx + 1))
+                sh_obj: dict[str, Any] = {
+                    "id": str(s.get("id") or f"sheet-{snum}"),
+                    "sheetNumber": snum,
+                    "lyricsText": str(s.get("lyricsText") or "")[:60000],
+                    "lockedLines": [str(x).strip() for x in (s.get("lockedLines") or []) if str(x).strip()],
+                    "width": s.get("width"),
+                    "minimized": bool(s.get("minimized")),
+                    "minimizedAt": s.get("minimizedAt"),
+                }
+                if "title" in s and s["title"] is not None:
+                    sh_obj["title"] = str(s["title"])[:120]
+                saved_sheets.append(sh_obj)
+            if saved_sheets:
+                merged["sheets"] = saved_sheets
 
         if isinstance(payload.get("instrumental"), dict):
             inst = dict(existing.get("instrumental") or {})
@@ -2016,6 +2157,323 @@ class ProjectStore:
                 lines_out.append("")
 
         return "\n".join(lines_out).strip() + "\n"
+
+    def _collect_export_entries(
+        self,
+        project_id: str,
+        *,
+        song_title: str | None = None,
+        main_notes: str | None = None,
+        sheets_override: list[dict[str, Any]] | None = None,
+        default_text_format: str = "txt",
+    ) -> list[dict[str, Any]]:
+        project = self.load_project(project_id)
+        brief = project.get("brief") or {}
+        effective_song_title = str(
+            song_title if song_title is not None else (brief.get("title") or "")
+        )
+        fmt = re.sub(r"[^A-Za-z0-9_-]", "", str(default_text_format or "txt").lstrip(".")) or "txt"
+        entries: list[dict[str, Any]] = []
+
+        raw_sheets = sheets_override if isinstance(sheets_override, list) else project.get("sheets")
+        normalized_sheets: list[dict[str, Any]] = []
+        if isinstance(raw_sheets, list) and raw_sheets:
+            for idx, item in enumerate(raw_sheets):
+                if not isinstance(item, dict) or item.get("minimized"):
+                    continue
+                snum = int(item.get("sheetNumber") or (idx + 1))
+                sid = str(item.get("id") or f"sheet-{snum}")
+                raw_title = item.get("title")
+                title_val = None if raw_title is None else str(raw_title)
+                lyrics_val = str(item.get("lyricsText") or "")
+                normalized_sheets.append(
+                    {
+                        "id": sid,
+                        "sheetNumber": snum,
+                        "title": title_val,
+                        "lyricsText": lyrics_val,
+                    }
+                )
+        if not normalized_sheets:
+            fallback_lyrics = str(project.get("lyricsText") or "")
+            if not fallback_lyrics and project.get("sections"):
+                parts: list[str] = []
+                for sec in project.get("sections", []):
+                    parts.append(f"[{sec.get('name', 'Section')}]")
+                    for ln in sec.get("lines", []):
+                        txt = str(ln.get("text") or "").rstrip()
+                        if txt:
+                            parts.append(txt)
+                    parts.append("")
+                fallback_lyrics = "\n".join(parts).strip()
+            normalized_sheets.append(
+                {
+                    "id": "sheet-1",
+                    "sheetNumber": 1,
+                    "title": None,
+                    "lyricsText": fallback_lyrics,
+                }
+            )
+
+        for idx, sh in enumerate(normalized_sheets):
+            snum = int(sh.get("sheetNumber") or (idx + 1))
+            default_fname = resolve_sheet_export_filename(
+                effective_song_title, sh, fmt
+            )
+            display_title = (
+                f"Sheet {snum}"
+                if sh.get("title") is None
+                else ("(Blank Title)" if str(sh.get("title") or "").strip() == "" else str(sh.get("title")))
+            )
+            sheet_bytes, _ = format_text_export_bytes(
+                sh["lyricsText"],
+                fmt,
+                song_title=effective_song_title or display_title,
+                sheet_title=sh.get("title") or f"Sheet {snum}",
+            )
+            entries.append(
+                {
+                    "id": f"sheet:{sh['id']}",
+                    "kind": "sheet",
+                    "label": f"Lyrics — {display_title}",
+                    "defaultFilename": default_fname,
+                    "format": fmt,
+                    "text": sh["lyricsText"],
+                    "songTitle": effective_song_title,
+                    "sheetTitle": sh.get("title") or f"Sheet {snum}",
+                    "sizeBytes": len(sheet_bytes),
+                }
+            )
+
+        inst = project.get("instrumental")
+        if isinstance(inst, dict) and inst.get("status") == "ready" and inst.get("relativePath"):
+            try:
+                inst_path = self.resolve_instrumental_path(project_id)
+                inst_name = sanitize_export_filename(
+                    str(inst.get("displayName") or inst.get("filename") or inst_path.name), fallback=inst_path.name
+                )
+                inst_bytes = inst_path.read_bytes()
+                entries.append(
+                    {
+                        "id": "instrumental:audio",
+                        "kind": "audio",
+                        "label": f"Main Instrumental — {inst_name}",
+                        "defaultFilename": inst_name,
+                        "contentType": str(inst.get("contentType") or mimetypes.guess_type(inst_name)[0] or "application/octet-stream"),
+                        "rawBytes": inst_bytes,
+                        "sizeBytes": len(inst_bytes),
+                    }
+                )
+            except ProjectError:
+                pass
+
+        effective_main_notes = str(
+            main_notes
+            if main_notes is not None
+            else (((inst or {}).get("lyricsText") or (inst or {}).get("notes")) if isinstance(inst, dict) else "") or ""
+        ).strip()
+        if effective_main_notes:
+            inst_stem = Path(str((inst or {}).get("displayName") or (inst or {}).get("filename") or "Main Instrumental")).stem or "Main Instrumental"
+            notes_fname = f"{sanitize_export_filename(inst_stem, fallback='Main Instrumental')} - Notes.{fmt}"
+            main_notes_bytes, _ = format_text_export_bytes(
+                effective_main_notes,
+                fmt,
+                song_title=effective_song_title or f"{inst_stem} Notes",
+                sheet_title="Main Instrumental Notes",
+            )
+            entries.append(
+                {
+                    "id": "instrumental:notes",
+                    "kind": "notes",
+                    "label": f"Main Instrumental Notes ({inst_stem})",
+                    "defaultFilename": notes_fname,
+                    "format": fmt,
+                    "text": effective_main_notes,
+                    "songTitle": effective_song_title,
+                    "sheetTitle": "Main Instrumental Notes",
+                    "sizeBytes": len(main_notes_bytes),
+                }
+            )
+
+        refs = project.get("audioReferences") or []
+        for idx, ref in enumerate(refs):
+            if not isinstance(ref, dict):
+                continue
+            ref_id = str(ref.get("id") or f"ref-{idx + 1}")
+            if ref.get("status") == "ready" and ref.get("relativePath"):
+                try:
+                    ref_path = self.resolve_reference_path(project_id, ref_id)
+                    ref_name = sanitize_export_filename(
+                        str(ref.get("displayName") or ref.get("filename") or ref_path.name), fallback=ref_path.name
+                    )
+                    ref_bytes = ref_path.read_bytes()
+                    entries.append(
+                        {
+                            "id": f"ref:{ref_id}",
+                            "kind": "audio",
+                            "label": f"Audio Reference #{idx + 1} — {ref_name}",
+                            "defaultFilename": ref_name,
+                            "contentType": str(ref.get("contentType") or mimetypes.guess_type(ref_name)[0] or "application/octet-stream"),
+                            "rawBytes": ref_bytes,
+                            "sizeBytes": len(ref_bytes),
+                        }
+                    )
+                except ProjectError:
+                    pass
+            ref_notes = str(ref.get("lyricsText") or ref.get("notes") or "").strip()
+            if ref_notes:
+                ref_stem = Path(str(ref.get("displayName") or ref.get("filename") or f"Reference {idx + 1}")).stem or f"Reference {idx + 1}"
+                ref_notes_fname = f"{sanitize_export_filename(ref_stem, fallback=f'Reference {idx + 1}')} - Notes.{fmt}"
+                ref_notes_bytes, _ = format_text_export_bytes(
+                    ref_notes,
+                    fmt,
+                    song_title=effective_song_title or f"{ref_stem} Notes",
+                    sheet_title=f"Audio Reference #{idx + 1} Notes",
+                )
+                entries.append(
+                    {
+                        "id": f"refnotes:{ref_id}",
+                        "kind": "notes",
+                        "label": f"Reference #{idx + 1} Lyrics/Notes",
+                        "defaultFilename": ref_notes_fname,
+                        "format": fmt,
+                        "text": ref_notes,
+                        "songTitle": effective_song_title,
+                        "sheetTitle": f"Audio Reference #{idx + 1} Notes",
+                        "sizeBytes": len(ref_notes_bytes),
+                    }
+                )
+
+        img = project.get("imageReference")
+        if isinstance(img, dict) and img.get("status") == "ready" and img.get("relativePath"):
+            try:
+                img_path, img_ctype = self.resolve_image_reference_path(project_id)
+                img_name = sanitize_export_filename(
+                    str(img.get("displayName") or img.get("filename") or img_path.name), fallback=img_path.name
+                )
+                img_bytes = img_path.read_bytes()
+                entries.append(
+                    {
+                        "id": "image:artwork",
+                        "kind": "image",
+                        "label": f"Album Artwork — {img_name}",
+                        "defaultFilename": img_name,
+                        "contentType": str(img_ctype or mimetypes.guess_type(img_name)[0] or "application/octet-stream"),
+                        "rawBytes": img_bytes,
+                        "sizeBytes": len(img_bytes),
+                    }
+                )
+            except ProjectError:
+                pass
+
+        return entries
+
+    def build_export_bundle(self, project_id: str, options: dict[str, Any] | None = None) -> tuple[str, str, bytes]:
+        opts = options if isinstance(options, dict) else {}
+        export_mode = str(opts.get("exportMode") or "zip").strip().lower()
+        default_text_fmt = re.sub(
+            r"[^A-Za-z0-9_-]", "", str(opts.get("defaultTextFormat") or "txt").lstrip(".")
+        ) or "txt"
+        project = self.load_project(project_id)
+        song_title = (
+            str(opts["songTitle"])
+            if opts.get("songTitle") is not None
+            else str((project.get("brief") or {}).get("title") or "")
+        )
+        main_notes = str(opts["mainInstNotes"]) if opts.get("mainInstNotes") is not None else None
+        sheets_override = opts.get("sheets") if isinstance(opts.get("sheets"), list) else None
+
+        entries = self._collect_export_entries(
+            project_id,
+            song_title=song_title,
+            main_notes=main_notes,
+            sheets_override=sheets_override,
+            default_text_format=default_text_fmt,
+        )
+        by_id = {entry["id"]: entry for entry in entries}
+
+        item_overrides = opts.get("items")
+        selected_pairs: list[tuple[dict[str, Any], str, str]] = []
+        if isinstance(item_overrides, list) and len(item_overrides) > 0:
+            for item_cfg in item_overrides:
+                if not isinstance(item_cfg, dict) or not item_cfg.get("include", True):
+                    continue
+                item_id = str(item_cfg.get("id") or "")
+                entry = by_id.get(item_id)
+                if not entry:
+                    continue
+                chosen_fmt = str(item_cfg.get("format") or entry.get("format") or default_text_fmt).lstrip(".")
+                chosen_name = sanitize_export_filename(
+                    str(item_cfg.get("filename") or entry["defaultFilename"]),
+                    fallback=entry["defaultFilename"],
+                )
+                selected_pairs.append((entry, chosen_name, chosen_fmt))
+        else:
+            for entry in entries:
+                selected_pairs.append(
+                    (entry, entry["defaultFilename"], str(entry.get("format") or default_text_fmt))
+                )
+
+        if not selected_pairs:
+            raise ProjectError("No files selected for export.")
+
+        # Deduplicate filenames cleanly while preserving extensions.
+        resolved_files: list[tuple[str, str, bytes]] = []
+        used_lower: set[str] = set()
+        for entry, chosen_name, chosen_fmt in selected_pairs:
+            if entry["kind"] in ("sheet", "notes"):
+                fmt_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(chosen_fmt or default_text_fmt).lstrip(".")) or "txt"
+                p = Path(chosen_name)
+                if not p.suffix:
+                    chosen_name = f"{chosen_name}.{fmt_clean}"
+                else:
+                    fmt_clean = re.sub(r"[^A-Za-z0-9_-]", "", p.suffix.lstrip(".")) or fmt_clean
+                payload, formatted_ctype = format_text_export_bytes(
+                    str(entry.get("text") or ""),
+                    fmt_clean,
+                    song_title=str(entry.get("songTitle") or p.stem),
+                    sheet_title=str(entry.get("sheetTitle") or p.stem),
+                )
+                mime_map = {
+                    "txt": "text/plain; charset=utf-8",
+                    "md": "text/markdown; charset=utf-8",
+                    "lrc": "text/plain; charset=utf-8",
+                    "json": "application/json; charset=utf-8",
+                    "rtf": "application/rtf; charset=utf-8",
+                }
+                ctype = mime_map.get(fmt_clean.lower(), formatted_ctype)
+            else:
+                payload = bytes(entry.get("rawBytes") or b"")
+                ctype = str(entry.get("contentType") or "application/octet-stream")
+
+            candidate = chosen_name
+            if candidate.lower() in used_lower:
+                stem = Path(candidate).stem
+                suffix = Path(candidate).suffix
+                counter = 2
+                while f"{stem}-{counter}{suffix}".lower() in used_lower:
+                    counter += 1
+                candidate = f"{stem}-{counter}{suffix}"
+            used_lower.add(candidate.lower())
+            resolved_files.append((candidate, ctype, payload))
+
+        if export_mode == "separate" and len(resolved_files) == 1:
+            fname, ctype, payload = resolved_files[0]
+            return fname, ctype, payload
+
+        raw_archive_name = str(opts.get("archiveName") or "").strip()
+        if not raw_archive_name:
+            base_title = sanitize_export_filename(song_title, fallback="Untitled Song")
+            raw_archive_name = f"{base_title}.zip"
+        archive_filename = sanitize_export_filename(raw_archive_name, fallback="Untitled Song.zip")
+        if not archive_filename.lower().endswith(".zip"):
+            archive_filename = f"{archive_filename}.zip"
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            for arc_name, _ctype, data in resolved_files:
+                zf.writestr(arc_name, data)
+        return archive_filename, "application/zip", buf.getvalue()
 
     def _read_lyricists_raw(self) -> list[dict[str, Any]]:
         lfile = self.paths.lyricists_file()

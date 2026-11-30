@@ -35,6 +35,31 @@
       "purpose": "Runs llama-server.exe as a separate CPU-first inference process bound to 127.0.0.1."
     },
     {
+      "id": "foobar2000",
+      "name": "foobar2000 v2.26.3+ Windows x64 (Official Playback Engine)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\foobar2000",
+      "expected_executable": "D:\\SongwriterAI\\runtime\\foobar2000\\foobar2000.exe",
+      "official_source": "https://www.foobar2000.org/windows",
+      "expected_archive_pattern": "foobar2000-x64_v2*.exe",
+      "license": "foobar2000 License (Freeware)",
+      "approx_download_mb": 7,
+      "approx_installed_mb": 25,
+      "required_for_milestone_1": false,
+      "purpose": "Official portable 64-bit Foobar2000 v2.x playback engine on D: for bit-transparent WASAPI/ASIO stereo output and gapless looping."
+    },
+    {
+      "id": "foo_beefweb",
+      "name": "Beefweb Remote Control for foobar2000 (foo_beefweb x64)",
+      "target_dir": "D:\\SongwriterAI\\runtime\\foobar2000\\profile\\user-components-x64\\foo_beefweb",
+      "official_source": "https://www.foobar2000.org/components/view/foo_beefweb",
+      "expected_archive_pattern": "foo_beefweb-*.fb2k-component",
+      "license": "MIT",
+      "approx_download_mb": 1,
+      "approx_installed_mb": 2,
+      "required_for_milestone_1": false,
+      "purpose": "Loopback REST API on 127.0.0.1:8880 enabling SongwriterAI's seekbar, volume slider, loop toggle, and timer to drive foobar2000.exe invisibly."
+    },
+    {
       "id": "ffmpeg",
       "name": "FFmpeg Essentials (Optional in Milestone 1, Required in Milestone 2)",
       "target_dir": "D:\\SongwriterAI\\runtime\\ffmpeg",

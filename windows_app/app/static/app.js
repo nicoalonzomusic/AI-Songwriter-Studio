@@ -37,6 +37,7 @@
       {
         id: "sheet-1",
         sheetNumber: 1,
+        title: null,
         lyricsText: "",
         lockedLines: [],
         width: null,
@@ -47,6 +48,7 @@
       {
         id: "sheet-2",
         sheetNumber: 2,
+        title: null,
         lyricsText: "",
         lockedLines: [],
         width: null,
@@ -56,13 +58,36 @@
       },
     ],
     activeSheetId: "sheet-1",
+    editingSheetTitleId: null,
     sharedSheetHeight: null,
     lyricsPreviewFullscreen: false,
     fullscreenSheetWidths: {},
     fullscreenSheetHeight: null,
     contextTargetSheetId: null,
     syncResponsiveSheetLayout: null,
+    syncAllSheetTitleUis: null,
     sheetDomMap: {},
+    exportModal: {
+      open: false,
+      mode: "zip",
+      archiveName: "",
+      archiveEdited: false,
+      defaultTextFormat: "txt",
+      customExt: "",
+      items: [],
+      prevFullscreen: false,
+    },
+    gaplessMainLoop: {
+      ctx: null,
+      gainNode: null,
+      source: null,
+      buffer: null,
+      loadedSrc: "",
+      playing: false,
+      startOffset: 0,
+      startedAtCtxTime: 0,
+      rafId: null,
+    },
     editingMainVibe: false,
     editingRefVibeId: null,
     artworkCrop: { zoom: 1, panX: 0, panY: 0 },
@@ -75,7 +100,122 @@
     suppressArtworkClick: false,
     suppressArtworkMetaClick: false,
     setupViewState: { width: 260, mainInstOpen: true, refOpen: true, imgOpen: true, scrollTop: 0 },
+    foobarPlayback: {
+      engine: "browser-fallback",
+      installed: false,
+      beefwebInstalled: false,
+      beefwebConnected: false,
+      playbackState: "stopped",
+      activeProjectId: null,
+      activeSourceKey: null,
+      position: 0,
+      duration: 0,
+      volume: 1,
+      loop: false,
+      pollTimer: null,
+      seekTimer: null,
+      volTimer: null,
+    },
+    refUiMap: {},
   };
+
+  function isFoobarEngineActive() {
+    const eng = state.foobarPlayback?.engine;
+    return eng === "foobar2000-beefweb" || eng === "foobar2000-cli";
+  }
+
+  function applyFoobarStatusSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    const fb = state.foobarPlayback;
+    fb.engine = snap.engine || "browser-fallback";
+    fb.installed = Boolean(snap.installed);
+    fb.beefwebInstalled = Boolean(snap.beefwebInstalled);
+    fb.beefwebConnected = Boolean(snap.beefwebConnected);
+    fb.playbackState = snap.playbackState || "stopped";
+    fb.activeProjectId = snap.activeProjectId || null;
+    fb.activeSourceKey = snap.activeSourceKey || null;
+    fb.position = Number.isFinite(Number(snap.position)) ? Number(snap.position) : 0;
+    fb.duration = Number.isFinite(Number(snap.duration)) ? Number(snap.duration) : 0;
+
+    if (isFoobarEngineActive()) {
+      const sk = fb.activeSourceKey || "";
+      if (sk.startsWith("ref:")) {
+        const rid = sk.slice(4);
+        state.playingRefId = fb.playbackState === "playing" ? rid : null;
+        const ui = state.refUiMap?.[rid];
+        if (ui) {
+          if (fb.duration > 0 && ui.seekSlider) {
+            ui.seekSlider.max = String(fb.duration);
+          }
+          if (ui.seekSlider) ui.seekSlider.value = String(fb.position);
+          if (ui.timeCur) ui.timeCur.textContent = fmtTime(fb.position);
+          if (fb.duration > 0 && ui.timeDur) ui.timeDur.textContent = fmtTime(fb.duration);
+        }
+      } else {
+        state.playingRefId = null;
+      }
+      if (sk === "instrumental" && fb.beefwebConnected) {
+        const sb = el("seekBar");
+        const tc = el("timeCurrent");
+        const td = el("timeDuration");
+        if (fb.duration > 0 && sb) sb.max = String(fb.duration);
+        if (sb) sb.value = String(fb.position);
+        if (tc) tc.textContent = fmtTime(fb.position);
+        if (fb.duration > 0 && td) td.textContent = fmtTime(fb.duration);
+      }
+      syncMainInstrumentalPlaybackUi();
+      syncRefPlayButtons();
+    }
+
+    if (fb.playbackState === "playing" && fb.beefwebConnected) {
+      startFoobarPoll();
+    } else if (fb.playbackState !== "playing") {
+      stopFoobarPoll();
+    }
+  }
+
+  function stopFoobarPoll() {
+    const fb = state.foobarPlayback;
+    if (fb?.pollTimer) {
+      clearInterval(fb.pollTimer);
+      fb.pollTimer = null;
+    }
+  }
+
+  function startFoobarPoll() {
+    const fb = state.foobarPlayback;
+    if (!fb || fb.pollTimer || !fb.beefwebConnected) return;
+    fb.pollTimer = setInterval(async () => {
+      if (fb.playbackState !== "playing") {
+        stopFoobarPoll();
+        return;
+      }
+      try {
+        const snap = await apiJson("/api/playback/status");
+        applyFoobarStatusSnapshot(snap);
+      } catch {
+        stopFoobarPoll();
+      }
+    }, 250);
+  }
+
+  async function refreshFoobarEngineStatus() {
+    try {
+      const snap = await apiJson("/api/playback/status");
+      applyFoobarStatusSnapshot(snap);
+    } catch {}
+  }
+
+  async function foobarApiPost(path, payload = null) {
+    const opts = { method: "POST" };
+    if (payload !== null) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(payload);
+    }
+    const snap = await apiJson(path, opts);
+    applyFoobarStatusSnapshot(snap);
+    return snap;
+  }
 
   const el = (id) => document.getElementById(id);
 
@@ -86,10 +226,72 @@
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
-  function makeDefaultSheet(lyricsText = "", lockedLines = [], sheetNumber = 1) {
+  function applyBitTransparentAudioProps(audioEl) {
+    if (!audioEl) return;
+    audioEl.playbackRate = 1.0;
+    audioEl.defaultPlaybackRate = 1.0;
+    try {
+      audioEl.preservesPitch = false;
+      audioEl.mozPreservesPitch = false;
+      audioEl.webkitPreservesPitch = false;
+    } catch {}
+  }
+
+  function sanitizeExportFilenameJS(name, fallback = "Untitled Song") {
+    let cleaned = String(name || "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+    cleaned = cleaned.replace(/[. ]+$/g, "").trim();
+    return cleaned || fallback;
+  }
+
+  function isDefaultOrBlankSheetTitleJS(titleVal, sheetNumber) {
+    if (titleVal === null || titleVal === undefined) return true;
+    const trimmed = String(titleVal).trim();
+    if (!trimmed) return true;
+    return trimmed.toLowerCase() === `sheet ${sheetNumber}`;
+  }
+
+  function getSheetDisplayTitle(sheet) {
+    if (!sheet) return "";
+    if (sheet.title === null || sheet.title === undefined) {
+      return `Sheet ${sheet.sheetNumber}`;
+    }
+    if (String(sheet.title).trim() === "") return "";
+    return String(sheet.title);
+  }
+
+  function resolveSheetExportFilenameJS(songTitle, sheetNumber, titleVal, ext = "txt") {
+    const cleanExt = String(ext || "txt").replace(/^\.+/, "").replace(/[^A-Za-z0-9_-]/g, "") || "txt";
+    const cleanSong = sanitizeExportFilenameJS(songTitle, "");
+    let stem;
+    if (isDefaultOrBlankSheetTitleJS(titleVal, sheetNumber)) {
+      stem = cleanSong ? `${cleanSong}-${sheetNumber}` : `Sheet ${sheetNumber}`;
+    } else {
+      stem = sanitizeExportFilenameJS(titleVal, `Sheet ${sheetNumber}`);
+    }
+    return `${stem}.${cleanExt}`;
+  }
+
+  function replaceFileExtensionJS(filename, newExt) {
+    const cleanExt = String(newExt || "txt").replace(/^\.+/, "").replace(/[^A-Za-z0-9_-]/g, "") || "txt";
+    const raw = String(filename || "file");
+    const lastDot = raw.lastIndexOf(".");
+    const base = lastDot > 0 ? raw.slice(0, lastDot) : raw;
+    return `${base}.${cleanExt}`;
+  }
+
+  function formatBytesLabelJS(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "Text";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function makeDefaultSheet(lyricsText = "", lockedLines = [], sheetNumber = 1, title = null) {
     return {
       id: `sheet-${sheetNumber}`,
       sheetNumber,
+      title: title === undefined ? null : title,
       lyricsText: String(lyricsText || ""),
       lockedLines: [...(lockedLines || [])],
       width: null,
@@ -101,8 +303,8 @@
 
   function makeDefaultSheetsList(lyricsText = "", lockedLines = []) {
     return [
-      makeDefaultSheet(lyricsText, lockedLines, 1),
-      makeDefaultSheet("", [], 2),
+      makeDefaultSheet(lyricsText, lockedLines, 1, null),
+      makeDefaultSheet("", [], 2, null),
     ];
   }
 
@@ -148,6 +350,7 @@
           sheets: (state.sheets || []).map((s) => ({
             id: s.id,
             sheetNumber: s.sheetNumber,
+            title: s.title === undefined ? null : s.title,
             lyricsText: s.lyricsText || "",
             lockedLines: [...(s.lockedLines || [])],
             width: s.width ?? null,
@@ -219,6 +422,7 @@
 
   function initSheetsForLoadedProject(p) {
     loadFullscreenSheetsFromLocalStorage(p);
+    state.editingSheetTitleId = null;
     const key = sheetsStorageKey(p);
     let restored = null;
     if (key && typeof localStorage !== "undefined") {
@@ -227,20 +431,28 @@
         if (raw) restored = JSON.parse(raw);
       } catch {}
     }
+    const serverSheets = Array.isArray(p?.sheets) ? p.sheets : [];
+    const serverById = new Map(serverSheets.map((item) => [String(item?.id || ""), item]));
     if (restored && Array.isArray(restored.sheets) && restored.sheets.length > 0) {
-      state.sheets = restored.sheets.slice(0, 3).map((s, idx) => ({
-        id: String(s.id || `sheet-${idx + 1}`),
-        sheetNumber: Number(s.sheetNumber) || idx + 1,
-        lyricsText: s.id === "sheet-1" && p.lyricsText && !s.lyricsText ? p.lyricsText : String(s.lyricsText || ""),
-        lockedLines:
-          s.id === "sheet-1" && Array.isArray(p.lockedLines) && p.lockedLines.length > 0 && !(s.lockedLines || []).length
-            ? [...p.lockedLines]
-            : [...(s.lockedLines || [])],
-        width: Number.isFinite(Number(s.width)) ? Number(s.width) : null,
-        minimized: Boolean(s.minimized),
-        minimizedAt: s.minimizedAt ?? null,
-        lastSelection: { selStart: 0, selEnd: 0 },
-      }));
+      state.sheets = restored.sheets.slice(0, 3).map((s, idx) => {
+        const sid = String(s.id || `sheet-${idx + 1}`);
+        const srv = serverById.get(sid);
+        const rawTitle = s.title !== undefined ? s.title : srv ? srv.title : null;
+        return {
+          id: sid,
+          sheetNumber: Number(s.sheetNumber) || idx + 1,
+          title: rawTitle === undefined ? null : rawTitle,
+          lyricsText: s.id === "sheet-1" && p.lyricsText && !s.lyricsText ? p.lyricsText : String(s.lyricsText || ""),
+          lockedLines:
+            s.id === "sheet-1" && Array.isArray(p.lockedLines) && p.lockedLines.length > 0 && !(s.lockedLines || []).length
+              ? [...p.lockedLines]
+              : [...(s.lockedLines || [])],
+          width: Number.isFinite(Number(s.width)) ? Number(s.width) : null,
+          minimized: Boolean(s.minimized),
+          minimizedAt: s.minimizedAt ?? null,
+          lastSelection: { selStart: 0, selEnd: 0 },
+        };
+      });
       if (!state.sheets.some((s) => !s.minimized) && state.sheets[0]) {
         state.sheets[0].minimized = false;
         state.sheets[0].minimizedAt = null;
@@ -252,6 +464,24 @@
       state.activeSheetId = nextAct;
       const shH = Number(restored.sharedSheetHeight);
       state.sharedSheetHeight = Number.isFinite(shH) && shH > 0 ? shH : null;
+    } else if (serverSheets.length > 0) {
+      state.sheets = serverSheets.slice(0, 3).map((s, idx) => ({
+        id: String(s.id || `sheet-${idx + 1}`),
+        sheetNumber: Number(s.sheetNumber) || idx + 1,
+        title: s.title === undefined ? null : s.title,
+        lyricsText: s.id === "sheet-1" && p.lyricsText && !s.lyricsText ? p.lyricsText : String(s.lyricsText || ""),
+        lockedLines: [...(s.lockedLines || [])],
+        width: Number.isFinite(Number(s.width)) ? Number(s.width) : null,
+        minimized: Boolean(s.minimized),
+        minimizedAt: s.minimizedAt ?? null,
+        lastSelection: { selStart: 0, selEnd: 0 },
+      }));
+      if (!state.sheets.some((s) => !s.minimized) && state.sheets[0]) {
+        state.sheets[0].minimized = false;
+        state.sheets[0].minimizedAt = null;
+      }
+      state.activeSheetId = (state.sheets.find((s) => !s.minimized) || state.sheets[0]).id;
+      state.sharedSheetHeight = null;
     } else {
       state.sheets = makeDefaultSheetsList(p.lyricsText || "", p.lockedLines || []);
       state.activeSheetId = "sheet-1";
@@ -268,6 +498,7 @@
       sheets: (state.sheets || []).map((s) => ({
         id: s.id,
         sheetNumber: s.sheetNumber,
+        title: s.title === undefined ? null : s.title,
         lyricsText: s.lyricsText || "",
         lockedLines: [...(s.lockedLines || [])],
         width: s.width ?? null,
@@ -287,6 +518,7 @@
       state.sheets = snap.sheets.map((s) => ({
         id: s.id,
         sheetNumber: s.sheetNumber,
+        title: s.title === undefined ? null : s.title,
         lyricsText: s.lyricsText || "",
         lockedLines: [...(s.lockedLines || [])],
         width: state.lyricsPreviewFullscreen && currentWidths.has(s.id) ? currentWidths.get(s.id) : s.width ?? null,
@@ -380,6 +612,16 @@
         brief: state.project.brief,
         lyricsText: state.project.lyricsText,
         lockedLines: state.project.lockedLines,
+        sheets: (state.sheets || []).map((s) => ({
+          id: s.id,
+          sheetNumber: s.sheetNumber,
+          title: s.title === undefined ? null : s.title,
+          lyricsText: s.lyricsText || "",
+          lockedLines: [...(s.lockedLines || [])],
+          width: s.width ?? null,
+          minimized: Boolean(s.minimized),
+          minimizedAt: s.minimizedAt ?? null,
+        })),
         activeLyricistId: state.project.activeLyricistId || null,
         activeLyricistIds: getActiveLyricistIds(),
         instrumental: {
@@ -568,7 +810,11 @@
 
   function syncMainInstrumentalPlaybackUi() {
     const audio = el("audioPlayer");
-    const playing = Boolean(audio && !audio.paused);
+    const fb = state.foobarPlayback;
+    const fbInstPlaying = Boolean(
+      isFoobarEngineActive() && fb?.activeSourceKey === "instrumental" && fb?.playbackState === "playing"
+    );
+    const playing = fbInstPlaying || Boolean(audio && !audio.paused) || Boolean(state.gaplessMainLoop?.playing);
     const playBtn = el("btnPlayPause");
     const playIcon = el("btnPlayPauseIcon");
     const playLabel = el("btnPlayPauseLabel");
@@ -598,16 +844,20 @@
     const cardSeek = el("mainCardSeekSlider");
     const cardCur = el("mainCardTimeCurrent");
     const cardDur = el("mainCardTimeDuration");
-    if (cardSeek && audio) {
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(inst?.durationSeconds) || 100;
+    const fbActiveInst = Boolean(isFoobarEngineActive() && fb?.activeSourceKey === "instrumental" && fb?.beefwebConnected);
+    const curTime = fbActiveInst ? fb.position : (audio?.currentTime || 0);
+    const durVal = fbActiveInst && fb.duration > 0
+      ? fb.duration
+      : (Number.isFinite(audio?.duration) && audio.duration > 0 ? audio.duration : inst?.durationSeconds);
+    if (cardSeek) {
+      const dur = Number.isFinite(durVal) && durVal > 0 ? durVal : 100;
       cardSeek.max = String(dur);
-      cardSeek.value = String(audio.currentTime || 0);
+      cardSeek.value = String(curTime);
     }
-    if (cardCur && audio) {
-      cardCur.textContent = fmtTime(audio.currentTime);
+    if (cardCur) {
+      cardCur.textContent = fmtTime(curTime);
     }
     if (cardDur) {
-      const durVal = Number.isFinite(audio?.duration) && audio.duration > 0 ? audio.duration : inst?.durationSeconds;
       cardDur.textContent = Number.isFinite(durVal) && durVal > 0 ? fmtTime(durVal) : "00:00";
     }
   }
@@ -692,19 +942,26 @@
     const audio = el("audioPlayer");
     const volVal = Number(el("volumeBar").value);
     audio.volume = Number.isFinite(volVal) ? volVal : 1;
-    audio.playbackRate = 1.0;
-    audio.defaultPlaybackRate = 1.0;
+    applyBitTransparentAudioProps(audio);
     audio.loop = state.loopEnabled;
     if (inst.status === "ready") {
       el("playerTrackName").textContent = inst.displayName || "Instrumental";
       const targetSrc = `/api/projects/${p.id}/instrumental?t=${encodeURIComponent(inst.sha256 || "1")}`;
       if (!audio.src.endsWith(targetSrc)) {
+        if (state.gaplessMainLoop) {
+          state.gaplessMainLoop.buffer = null;
+          state.gaplessMainLoop.loadedSrc = "";
+        }
         audio.src = targetSrc;
       }
       el("btnPlayPause").disabled = false;
       el("seekBar").disabled = false;
       el("btnToggleLoop").disabled = false;
     } else {
+      if (state.gaplessMainLoop) {
+        state.gaplessMainLoop.buffer = null;
+        state.gaplessMainLoop.loadedSrc = "";
+      }
       audio.removeAttribute("src");
       audio.load();
       el("playerTrackName").textContent = "No instrumental";
@@ -811,10 +1068,13 @@
   }
 
   function syncRefPlayButtons() {
+    const fb = state.foobarPlayback;
+    const fbEng = isFoobarEngineActive();
     document.querySelectorAll(".ref-play-btn[data-ref-id]").forEach((btn) => {
       const rid = btn.getAttribute("data-ref-id");
       const rAudio = state.refAudioMap[rid];
-      const playing = Boolean(rAudio && !rAudio.paused && state.playingRefId === rid);
+      const fbPlaying = Boolean(fbEng && fb?.activeSourceKey === `ref:${rid}` && fb?.playbackState === "playing");
+      const playing = fbPlaying || Boolean(rAudio && !rAudio.paused && state.playingRefId === rid);
       btn.classList.toggle("playing", playing);
       btn.innerHTML = createPlaySvg(playing);
       const disp = btn.getAttribute("data-ref-name") || "reference";
@@ -858,8 +1118,10 @@
         a.pause();
         a.removeAttribute("src");
         delete state.refAudioMap[rid];
+        delete state.refUiMap[rid];
       }
     }
+    state.refUiMap = {};
     if (state.playingRefId && !activeIds.has(state.playingRefId)) {
       state.playingRefId = null;
     }
@@ -954,13 +1216,13 @@
       const rAudio = new Audio();
       rAudio.preload = "metadata";
       rAudio.volume = currentVol;
-      rAudio.playbackRate = 1.0;
-      rAudio.defaultPlaybackRate = 1.0;
+      applyBitTransparentAudioProps(rAudio);
       rAudio.loop = false;
       if (ref.status === "ready") {
         rAudio.src = `/api/projects/${p.id}/references/${ref.id}?t=${encodeURIComponent(ref.sha256 || "1")}`;
       }
       state.refAudioMap[ref.id] = rAudio;
+      state.refUiMap[ref.id] = { seekSlider, timeCur, timeDur };
 
       rAudio.addEventListener("loadedmetadata", () => {
         if (Number.isFinite(rAudio.duration) && rAudio.duration > 0) {
@@ -969,6 +1231,7 @@
         }
       });
       rAudio.addEventListener("timeupdate", () => {
+        if (isFoobarEngineActive()) return;
         seekSlider.value = String(rAudio.currentTime || 0);
         timeCur.textContent = fmtTime(rAudio.currentTime);
       });
@@ -988,9 +1251,17 @@
       });
 
       seekSlider.addEventListener("input", () => {
+        const nextPos = Number(seekSlider.value);
+        timeCur.textContent = fmtTime(nextPos);
+        if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === `ref:${ref.id}` && state.foobarPlayback?.beefwebConnected) {
+          if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
+          state.foobarPlayback.seekTimer = setTimeout(() => {
+            foobarApiPost("/api/playback/seek", { position: nextPos }).catch(() => {});
+          }, 50);
+          return;
+        }
         if (Number.isFinite(rAudio.duration) && rAudio.duration > 0) {
-          rAudio.currentTime = Number(seekSlider.value);
-          timeCur.textContent = fmtTime(rAudio.currentTime);
+          rAudio.currentTime = nextPos;
         }
       });
 
@@ -1091,7 +1362,7 @@
     syncRefPlayButtons();
   }
 
-  function toggleReferencePlay(ref) {
+  async function toggleReferencePlay(ref) {
     if (!state.project || ref.status !== "ready") return;
     const rAudio = state.refAudioMap[ref.id];
     const mainAudio = el("audioPlayer");
@@ -1099,6 +1370,36 @@
 
     const volVal = Number(el("volumeBar").value);
     const vol = Number.isFinite(volVal) ? volVal : 1;
+
+    if (isFoobarEngineActive()) {
+      pauseAllReferenceAudio();
+      if (mainAudio && !mainAudio.paused) mainAudio.pause();
+      const fb = state.foobarPlayback;
+      const targetKey = `ref:${ref.id}`;
+      try {
+        if (fb.activeSourceKey === targetKey && fb.playbackState === "playing") {
+          await foobarApiPost("/api/playback/pause");
+        } else if (fb.activeSourceKey === targetKey && fb.playbackState === "paused") {
+          await foobarApiPost("/api/playback/resume");
+        } else {
+          const ui = state.refUiMap?.[ref.id];
+          const offset = Number(ui?.seekSlider?.value || 0);
+          await foobarApiPost("/api/playback/play", {
+            projectId: state.project.id,
+            sourceType: "reference",
+            refId: ref.id,
+            offset,
+            volume: vol,
+            loop: false,
+          });
+        }
+      } catch (err) {
+        el("refStatus").textContent = `Playback error: ${err.message}`;
+      }
+      syncRefPlayButtons();
+      syncMainInstrumentalPlaybackUi();
+      return;
+    }
 
     if (!rAudio.paused) {
       rAudio.pause();
@@ -1112,8 +1413,7 @@
     }
 
     rAudio.volume = vol;
-    rAudio.playbackRate = 1.0;
-    rAudio.defaultPlaybackRate = 1.0;
+    applyBitTransparentAudioProps(rAudio);
     rAudio.loop = false;
     state.playingRefId = ref.id;
     rAudio.play().catch((err) => {
@@ -2008,6 +2308,7 @@
   function updateLoopButton() {
     const audio = el("audioPlayer");
     if (audio) {
+      applyBitTransparentAudioProps(audio);
       audio.loop = state.loopEnabled;
     }
     const btn = el("btnToggleLoop");
@@ -3267,6 +3568,7 @@
       return {
         id: sh.id,
         sheetNumber: sh.sheetNumber,
+        title: sh.title === undefined ? null : sh.title,
         lyricsText: txt,
         lockedLines: [...(sh.lockedLines || [])],
         selectedText: s1 > s0 ? txt.slice(s0, s1) : "",
@@ -3356,13 +3658,13 @@
     scheduleAutosave();
   }
 
-  function lockSelectedLines(targetSheetId = null) {
+  function lockSelectedLines(targetSheetId = null, anchorOverride = null) {
     if (!state.project) return;
     const sheet = getSheetById(targetSheetId || state.activeSheetId) || getActiveSheet();
     const editor = (sheet && getEditorForSheet(sheet.id)) || getActiveEditor();
     if (!editor || !sheet) return;
-    const start = editor.selectionStart ?? 0;
-    const end = editor.selectionEnd ?? 0;
+    const start = anchorOverride?.selStart ?? editor.selectionStart ?? sheet.lastSelection?.selStart ?? 0;
+    const end = anchorOverride?.selEnd ?? editor.selectionEnd ?? sheet.lastSelection?.selEnd ?? 0;
     const text = editor.value || "";
     if (!text.trim()) return;
 
@@ -3388,19 +3690,20 @@
     scheduleAutosave();
   }
 
-  function computeLineInsertAnchor(editor) {
+  function computeLineInsertAnchor(editor, sheet = null) {
     const val = editor?.value || "";
     let selStart = Number.isFinite(editor?.selectionStart) ? editor.selectionStart : null;
     let selEnd = Number.isFinite(editor?.selectionEnd) ? editor.selectionEnd : null;
     const isFocused = typeof document !== "undefined" && document.activeElement === editor;
+    const savedSel = sheet?.lastSelection || state.lastEditorSelection;
     if (
       !isFocused &&
       (selStart === null || (selStart === 0 && (selEnd === null || selEnd === 0))) &&
-      state.lastEditorSelection &&
-      state.lastEditorSelection.selEnd > 0
+      savedSel &&
+      savedSel.selEnd > 0
     ) {
-      selStart = Math.min(val.length, Math.max(0, state.lastEditorSelection.selStart));
-      selEnd = Math.min(val.length, Math.max(selStart, state.lastEditorSelection.selEnd ?? selStart));
+      selStart = Math.min(val.length, Math.max(0, savedSel.selStart));
+      selEnd = Math.min(val.length, Math.max(selStart, savedSel.selEnd ?? selStart));
     }
     if (selStart === null) selStart = val.length;
     if (selEnd === null) selEnd = selStart;
@@ -3819,6 +4122,32 @@
       }
     };
 
+    const syncSheetTitleUi = (sh, dom) => {
+      if (!sh || !dom) return;
+      const isEditing = state.editingSheetTitleId === sh.id && Boolean(dom.titleInput);
+      const disp = getSheetDisplayTitle(sh);
+      if (dom.title) {
+        dom.title.classList?.toggle("hidden", isEditing);
+        dom.title.classList?.toggle("is-blank", disp === "");
+        dom.title.textContent = disp;
+        dom.title.setAttribute(
+          "aria-label",
+          disp ? `Edit title ${disp}` : `Add or edit title for Sheet ${sh.sheetNumber}`
+        );
+      }
+      if (dom.titleInput) {
+        dom.titleInput.classList?.toggle("hidden", !isEditing);
+      }
+    };
+
+    const syncAllSheetTitleUis = () => {
+      for (const sh of state.sheets || []) {
+        const dom = state.sheetDomMap?.[sh.id];
+        if (dom) syncSheetTitleUi(sh, dom);
+      }
+    };
+    state.syncAllSheetTitleUis = syncAllSheetTitleUis;
+
     const openContextMenuForSheet = (sheetId, e) => {
       if (e && typeof e.preventDefault === "function") e.preventDefault();
       state.activeSheetId = sheetId;
@@ -3829,15 +4158,20 @@
       if (sheet && typeof ed.value === "string" && ed.value !== (sheet.lyricsText || "")) {
         sheet.lyricsText = ed.value;
       }
-      setTimeout(() => {
-        const anchor = computeLineInsertAnchor(ed);
-        state.contextCursorPos = anchor;
-        const hasSel = anchor.selEnd > anchor.selStart;
-        el("ctxCut").disabled = !hasSel;
-        el("ctxCopy").disabled = !hasSel;
-        el("ctxRewriteSelection").disabled = !hasSel;
+      // Snapshot cursor & selection SYNCHRONOUSLY before focus shifts to menu buttons
+      const anchor = computeLineInsertAnchor(ed, sheet);
+      if (sheet) {
+        sheet.lastSelection = { selStart: anchor.selStart, selEnd: anchor.selEnd };
+        state.lastEditorSelection = sheet.lastSelection;
+      }
+      state.contextCursorPos = anchor;
+      const hasSel = anchor.selEnd > anchor.selStart;
+      el("ctxCut").disabled = !hasSel;
+      el("ctxCopy").disabled = !hasSel;
+      el("ctxRewriteSelection").disabled = !hasSel;
 
-        const menu = el("lyricContextMenu");
+      const menu = el("lyricContextMenu");
+      if (menu) {
         menu.classList.remove("hidden");
         const menuW = menu.offsetWidth || 215;
         const menuH = menu.offsetHeight || 380;
@@ -3845,8 +4179,8 @@
         const maxY = Math.max(8, (Number(window.innerHeight) || 800) - menuH - 8);
         menu.style.left = `${Math.max(8, Math.min(Number(e?.clientX || 0), maxX))}px`;
         menu.style.top = `${Math.max(8, Math.min(Number(e?.clientY || 0), maxY))}px`;
-        if (sheet) syncActiveCardHighlight();
-      }, 0);
+      }
+      if (sheet) syncActiveCardHighlight();
     };
 
     const bindSheetEvents = (sheetId, dom) => {
@@ -3904,6 +4238,62 @@
       });
       ed.addEventListener("contextmenu", (e) => openContextMenuForSheet(sheetId, e));
 
+      if (dom.title) {
+        dom.title.addEventListener("click", (ev) => {
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const sh = getSheetById(sheetId);
+          if (!sh || !dom.titleInput) return;
+          state.activeSheetId = sheetId;
+          state.editingSheetTitleId = sheetId;
+          dom.titleInput.value = getSheetDisplayTitle(sh);
+          syncSheetTitleUi(sh, dom);
+          syncActiveCardHighlight();
+          if (typeof dom.titleInput.focus === "function") dom.titleInput.focus();
+          if (typeof dom.titleInput.select === "function") dom.titleInput.select();
+        });
+      }
+
+      if (dom.titleInput) {
+        const commitTitleEdit = (cancel = false) => {
+          if (state.editingSheetTitleId !== sheetId) return;
+          const sh = getSheetById(sheetId);
+          state.editingSheetTitleId = null;
+          if (!sh) return;
+          if (!cancel) {
+            const raw = String(dom.titleInput.value || "").trim().slice(0, 80);
+            const nextTitle =
+              raw === ""
+                ? ""
+                : raw.toLowerCase() === `sheet ${sh.sheetNumber}`
+                ? null
+                : raw;
+            const prevNorm = sh.title === undefined ? null : sh.title;
+            if (nextTitle !== prevNorm) {
+              pushUndo();
+              sh.title = nextTitle;
+              syncPrimaryProjectFromSheets();
+              scheduleAutosave();
+            }
+          }
+          syncSheetTitleUi(sh, dom);
+        };
+        dom.titleInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+            commitTitleEdit(false);
+            if (typeof dom.titleInput.blur === "function") dom.titleInput.blur();
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+            commitTitleEdit(true);
+          }
+        });
+        dom.titleInput.addEventListener("blur", () => {
+          commitTitleEdit(false);
+        });
+      }
+
       if (dom.resizeBtn) {
         const onStartResize = (ev) => {
           if (ev.cancelable) ev.preventDefault();
@@ -3946,7 +4336,13 @@
         const onStartSwap = (ev) => {
           if (getVisibleSheets().length < 2) return;
           const target = ev.target;
-          if (target && dom.actions && (target === dom.minBtn || target === dom.delBtn || dom.actions.contains?.(target))) {
+          if (
+            target &&
+            ((dom.actions && (target === dom.minBtn || target === dom.delBtn || dom.actions.contains?.(target))) ||
+              target === dom.title ||
+              target === dom.titleInput ||
+              dom.title?.contains?.(target))
+          ) {
             return;
           }
           if (ev.cancelable) ev.preventDefault();
@@ -3985,10 +4381,27 @@
         const minBtn = card ? card.querySelector?.(".sheet-min-btn") || document.querySelectorAll?.(`.sheet-min-btn[data-sheet-id="sheet-1"]`)?.[0] : null;
         const delBtn = card ? card.querySelector?.(".sheet-del-btn") || document.querySelectorAll?.(`.sheet-del-btn[data-sheet-id="sheet-1"]`)?.[0] : null;
         const actions = card ? card.querySelector?.(".sheet-card-actions") : null;
+        const titleBtn = bar?.querySelector?.(".sheet-card-title") || bar?.children?.[0] || null;
+        let titleInput = bar?.querySelector?.(".sheet-card-title-input") || null;
+        if (!titleInput && bar && typeof document.createElement === "function") {
+          titleInput = document.createElement("input");
+          titleInput.id = "sheetTitleInput-sheet-1";
+          titleInput.type = "text";
+          titleInput.maxLength = 80;
+          titleInput.className = "sheet-card-title-input hidden";
+          titleInput.placeholder = "Sheet 1 (leave empty for blank)";
+          titleInput.setAttribute("aria-label", "Edit Sheet 1 title");
+          if (typeof bar.insertBefore === "function" && actions) {
+            bar.insertBefore(titleInput, actions);
+          } else {
+            bar.appendChild(titleInput);
+          }
+        }
         const dom = {
           card,
           bar,
-          title: bar?.children?.[0] || null,
+          title: titleBtn,
+          titleInput,
           actions,
           minBtn,
           delBtn,
@@ -4009,11 +4422,22 @@
       const bar = document.createElement("div");
       bar.id = `sheetBar-${sheet.id}`;
       bar.className = "sheet-card-bar";
-      bar.title = "Drag left or right to swap sheet position";
+      bar.title = "Click title to edit/delete, or drag bar to swap sheet position";
 
-      const titleSpan = document.createElement("span");
-      titleSpan.className = "sheet-card-title";
-      titleSpan.textContent = `Sheet ${sheet.sheetNumber}`;
+      const titleBtn = document.createElement("button");
+      titleBtn.type = "button";
+      titleBtn.className = "sheet-card-title";
+      titleBtn.setAttribute("data-sheet-id", sheet.id);
+      titleBtn.title = "Click to edit or clear sheet title";
+      titleBtn.textContent = getSheetDisplayTitle(sheet);
+
+      const titleInput = document.createElement("input");
+      titleInput.id = `sheetTitleInput-${sheet.id}`;
+      titleInput.type = "text";
+      titleInput.maxLength = 80;
+      titleInput.className = "sheet-card-title-input hidden";
+      titleInput.placeholder = `Sheet ${sheet.sheetNumber} (leave empty for blank)`;
+      titleInput.setAttribute("aria-label", `Edit Sheet ${sheet.sheetNumber} title`);
 
       const actions = document.createElement("div");
       actions.className = "sheet-card-actions";
@@ -4037,7 +4461,7 @@
       delBtn.textContent = "×";
 
       actions.append(minBtn, delBtn);
-      bar.append(titleSpan, actions);
+      bar.append(titleBtn, titleInput, actions);
 
       const wrap = document.createElement("div");
       wrap.className = "editor-wrap";
@@ -4066,7 +4490,8 @@
       const dom = {
         card,
         bar,
-        title: titleSpan,
+        title: titleBtn,
+        titleInput,
         actions,
         minBtn,
         delBtn,
@@ -4118,9 +4543,7 @@
         if (dom.textarea && dom.textarea.value !== (sh.lyricsText || "")) {
           dom.textarea.value = sh.lyricsText || "";
         }
-        if (dom.title) {
-          dom.title.textContent = `Sheet ${sh.sheetNumber}`;
-        }
+        syncSheetTitleUi(sh, dom);
         if (dom.card) {
           dom.card.classList.toggle("hidden", Boolean(sh.minimized));
           dom.card.classList.toggle("active", sh.id === state.activeSheetId && !sh.minimized);
@@ -4135,7 +4558,7 @@
           if (stage) stage.appendChild(dom.card);
         }
         if (dom.bar) {
-          dom.bar.classList.toggle("hidden", visible.length < 2);
+          dom.bar.classList.toggle("hidden", Boolean(sh.minimized));
         }
       }
 
@@ -4226,6 +4649,7 @@
       const newSheet = {
         id: nextId,
         sheetNumber: nextNum,
+        title: null,
         lyricsText: "",
         lockedLines: [],
         width: inheritedNormalWidth,
@@ -4371,8 +4795,17 @@
       }
     });
 
+    el("lyricContextMenu")?.addEventListener("contextmenu", (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+    });
+
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (state.exportModal && state.exportModal.open) {
+          closeExportModal();
+          e.stopPropagation();
+          return;
+        }
         if (state.artworkModalEditingField) {
           state.artworkModalEditingField = null;
           renderArtworkModalMeta();
@@ -4438,7 +4871,7 @@
       if (!state.project) return;
       const { sheet, editor: targetEd } = getCtxTarget();
       if (!sheet || !targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       if (anchor.selEnd <= anchor.selStart) return;
       const current = targetEd.value;
       const selected = current.slice(anchor.selStart, anchor.selEnd);
@@ -4446,6 +4879,7 @@
       await writeClipboardText(selected, targetEd);
       const updated = current.slice(0, anchor.selStart) + current.slice(anchor.selEnd);
       sheet.lyricsText = updated;
+      sheet.lastSelection = { selStart: anchor.selStart, selEnd: anchor.selStart };
       targetEd.value = updated;
       syncPrimaryProjectFromSheets();
       targetEd.focus();
@@ -4455,9 +4889,9 @@
 
     el("ctxCopy").addEventListener("click", async () => {
       hideContextMenu();
-      const { editor: targetEd } = getCtxTarget();
+      const { sheet, editor: targetEd } = getCtxTarget();
       if (!targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       if (anchor.selEnd <= anchor.selStart) return;
       const selected = targetEd.value.slice(anchor.selStart, anchor.selEnd);
       targetEd.focus();
@@ -4470,7 +4904,7 @@
       if (!state.project) return;
       const { sheet, editor: targetEd } = getCtxTarget();
       if (!sheet || !targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       let pasteText = "";
       let readFromBrowser = false;
       try {
@@ -4498,6 +4932,7 @@
       const updated = current.slice(0, anchor.selStart) + pasteText + current.slice(anchor.selEnd);
       const nextCaret = anchor.selStart + pasteText.length;
       sheet.lyricsText = updated;
+      sheet.lastSelection = { selStart: nextCaret, selEnd: nextCaret };
       targetEd.value = updated;
       syncPrimaryProjectFromSheets();
       targetEd.focus();
@@ -4507,8 +4942,11 @@
 
     el("ctxSelectAll").addEventListener("click", () => {
       hideContextMenu();
-      const { editor: targetEd } = getCtxTarget();
+      const { sheet, editor: targetEd } = getCtxTarget();
       if (!targetEd) return;
+      if (sheet) {
+        sheet.lastSelection = { selStart: 0, selEnd: targetEd.value.length };
+      }
       targetEd.focus();
       targetEd.setSelectionRange(0, targetEd.value.length);
     });
@@ -4516,7 +4954,7 @@
     el("ctxGenerateNext").addEventListener("click", () => {
       hideContextMenu();
       const { sheet, editor: targetEd } = getCtxTarget();
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       requestAi("next_line", {
         ...anchor,
         sheetId: sheet?.id || state.activeSheetId,
@@ -4528,7 +4966,7 @@
       hideContextMenu();
       const { sheet, editor: targetEd } = getCtxTarget();
       if (!targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       targetEd.focus();
       targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
       requestAi("rewrite", {
@@ -4542,7 +4980,7 @@
       hideContextMenu();
       const { sheet, editor: targetEd } = getCtxTarget();
       if (!targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       targetEd.focus();
       targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
       requestAi("rhymes", {
@@ -4556,18 +4994,19 @@
       hideContextMenu();
       const { sheet, editor: targetEd } = getCtxTarget();
       if (!targetEd) return;
-      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd);
+      const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
       targetEd.focus();
       targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
-      lockSelectedLines(sheet?.id || state.activeSheetId);
+      lockSelectedLines(sheet?.id || state.activeSheetId, anchor);
     });
     document.querySelectorAll(".ctx-insert-tag").forEach((btn) => {
       btn.addEventListener("click", () => {
         hideContextMenu();
-        const { sheet } = getCtxTarget();
+        const { sheet, editor: targetEd } = getCtxTarget();
+        const anchor = state.contextCursorPos || computeLineInsertAnchor(targetEd, sheet);
         insertSectionTag(
           btn.dataset.tag,
-          state.contextCursorPos?.insertPos ?? null,
+          anchor?.insertPos ?? null,
           sheet?.id || state.activeSheetId
         );
       });
@@ -4589,6 +5028,407 @@
       if (typeof state.syncResponsiveSheetLayout === "function") state.syncResponsiveSheetLayout();
     }
 
+    function getActiveExportTextExt() {
+      const em = state.exportModal;
+      if (!em) return "txt";
+      if (em.defaultTextFormat === "custom") {
+        const cleaned = String(em.customExt || "").replace(/^\.+/, "").replace(/[^A-Za-z0-9_-]/g, "");
+        return cleaned || "txt";
+      }
+      return String(em.defaultTextFormat || "txt").replace(/^\.+/, "") || "txt";
+    }
+
+    function renderExportModal() {
+      const em = state.exportModal;
+      const modal = el("exportModal");
+      if (!modal || !em) return;
+      modal.classList.toggle("hidden", !em.open);
+      if (!em.open) return;
+
+      el("btnExportModeZip")?.classList.toggle("active", em.mode === "zip");
+      el("btnExportModeSeparate")?.classList.toggle("active", em.mode === "separate");
+      el("exportArchiveField")?.classList.toggle("hidden", em.mode !== "zip");
+
+      const archiveInput = el("inputExportArchiveName");
+      if (archiveInput && archiveInput.value !== em.archiveName) {
+        archiveInput.value = em.archiveName || "";
+      }
+      const fmtSel = el("selectExportTextFormat");
+      if (fmtSel) fmtSel.value = em.defaultTextFormat || "txt";
+      const customExtInput = el("inputExportCustomExt");
+      if (customExtInput) {
+        customExtInput.classList.toggle("hidden", em.defaultTextFormat !== "custom");
+        if (customExtInput.value !== (em.customExt || "")) {
+          customExtInput.value = em.customExt || "";
+        }
+      }
+
+      const items = em.items || [];
+      const selectedCount = items.filter((it) => Boolean(it.include)).length;
+      const allBox = el("exportSelectAll");
+      if (allBox) {
+        allBox.checked = items.length > 0 && selectedCount === items.length;
+        allBox.indeterminate = selectedCount > 0 && selectedCount < items.length;
+      }
+      const sumEl = el("exportSelectedSummary");
+      if (sumEl) {
+        sumEl.textContent = `${selectedCount} of ${items.length} file${items.length === 1 ? "" : "s"} selected`;
+      }
+
+      const listEl = el("exportItemsList");
+      if (listEl) {
+        listEl.innerHTML = "";
+        for (const item of items) {
+          const row = document.createElement("div");
+          row.className = "export-item-row";
+
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(item.include);
+          cb.setAttribute("aria-label", `Include ${item.label}`);
+          cb.addEventListener("change", () => {
+            item.include = Boolean(cb.checked);
+            renderExportModal();
+          });
+
+          const main = document.createElement("div");
+          main.className = "export-item-main";
+
+          const top = document.createElement("div");
+          top.className = "export-item-top";
+
+          const kindEl = document.createElement("span");
+          kindEl.className = "export-item-kind";
+          kindEl.textContent = item.label || item.filename;
+
+          const sizeEl = document.createElement("span");
+          sizeEl.className = "export-item-size";
+          sizeEl.textContent = item.sizeLabel || (item.isText ? "Text" : "Media");
+
+          top.append(kindEl, sizeEl);
+
+          const inputs = document.createElement("div");
+          inputs.className = "export-item-inputs";
+
+          const fnameInput = document.createElement("input");
+          fnameInput.type = "text";
+          fnameInput.className = "control export-item-filename";
+          fnameInput.value = item.filename || "";
+          fnameInput.setAttribute("aria-label", `Export filename for ${item.label}`);
+          fnameInput.addEventListener("input", () => {
+            item.filename = String(fnameInput.value || "");
+            item.nameEdited = true;
+          });
+          inputs.appendChild(fnameInput);
+
+          if (item.isText) {
+            const extInput = document.createElement("input");
+            extInput.type = "text";
+            extInput.className = "control export-item-format";
+            extInput.value = `.${item.format || "txt"}`;
+            extInput.setAttribute("aria-label", `File extension for ${item.label}`);
+            extInput.addEventListener("change", () => {
+              const cleaned = String(extInput.value || "").replace(/^\.+/, "").replace(/[^A-Za-z0-9_-]/g, "") || "txt";
+              item.format = cleaned;
+              item.filename = replaceFileExtensionJS(item.filename, cleaned);
+              fnameInput.value = item.filename;
+              extInput.value = `.${cleaned}`;
+            });
+            inputs.appendChild(extInput);
+          }
+
+          main.append(top, inputs);
+          row.append(cb, main);
+          listEl.appendChild(row);
+        }
+      }
+
+      const okBtn = el("btnConfirmExport");
+      if (okBtn) {
+        okBtn.disabled = selectedCount === 0;
+      }
+    }
+
+    function openExportModal() {
+      if (!state.project) return;
+      hideContextMenu();
+      if (state.editingSheetTitleId) {
+        const curDom = state.sheetDomMap?.[state.editingSheetTitleId];
+        if (curDom?.titleInput && typeof curDom.titleInput.blur === "function") {
+          curDom.titleInput.blur();
+        }
+      }
+      const p = state.project;
+      const liveTitle = String(el("briefTitle")?.value ?? p.brief?.title ?? "").trim();
+      const songStem = sanitizeExportFilenameJS(liveTitle, "Untitled Song");
+      const ext = "txt";
+      const items = [];
+
+      for (const sh of getVisibleSheets()) {
+        const ed = getEditorForSheet(sh.id);
+        const txt = ed ? ed.value || "" : sh.lyricsText || "";
+        const disp = getSheetDisplayTitle(sh);
+        items.push({
+          id: `sheet:${sh.id}`,
+          label: disp ? `Lyrics — ${disp}` : `Lyrics — Sheet ${sh.sheetNumber} (Blank Title)`,
+          isText: true,
+          include: true,
+          format: ext,
+          filename: resolveSheetExportFilenameJS(liveTitle, sh.sheetNumber, sh.title, ext),
+          nameEdited: false,
+          sizeLabel: `${txt.length} chars`,
+        });
+      }
+
+      const inst = p.instrumental || {};
+      if (inst.status === "ready") {
+        const instName = sanitizeExportFilenameJS(inst.displayName || inst.filename || "Instrumental.wav", "Instrumental.wav");
+        items.push({
+          id: "instrumental:audio",
+          label: `Main Instrumental — ${instName}`,
+          isText: false,
+          include: true,
+          format: "",
+          filename: instName,
+          nameEdited: false,
+          sizeLabel: formatBytesLabelJS(inst.sizeBytes),
+        });
+      }
+      const instNotes = String(inst.lyricsText || "").trim();
+      if (instNotes) {
+        const rawInstName = String(inst.displayName || inst.filename || "Main Instrumental");
+        const dotIdx = rawInstName.lastIndexOf(".");
+        const instStem = dotIdx > 0 ? rawInstName.slice(0, dotIdx) : rawInstName;
+        items.push({
+          id: "instrumental:notes",
+          label: `Main Instrumental Notes (${instStem})`,
+          isText: true,
+          include: true,
+          format: ext,
+          filename: `${sanitizeExportFilenameJS(instStem, "Main Instrumental")} - Notes.${ext}`,
+          nameEdited: false,
+          sizeLabel: `${instNotes.length} chars`,
+        });
+      }
+
+      (p.audioReferences || []).forEach((ref, idx) => {
+        if (!ref) return;
+        if (ref.status === "ready") {
+          const refName = sanitizeExportFilenameJS(ref.displayName || ref.filename || `Reference_${idx + 1}.wav`, `Reference_${idx + 1}.wav`);
+          items.push({
+            id: `ref:${ref.id}`,
+            label: `Audio Reference #${idx + 1} — ${refName}`,
+            isText: false,
+            include: true,
+            format: "",
+            filename: refName,
+            nameEdited: false,
+            sizeLabel: formatBytesLabelJS(ref.sizeBytes),
+          });
+        }
+        const refNotes = String(ref.lyricsText || "").trim();
+        if (refNotes) {
+          const rawRefName = String(ref.displayName || ref.filename || `Reference ${idx + 1}`);
+          const dotIdx = rawRefName.lastIndexOf(".");
+          const refStem = dotIdx > 0 ? rawRefName.slice(0, dotIdx) : rawRefName;
+          items.push({
+            id: `refnotes:${ref.id}`,
+            label: `Reference #${idx + 1} Lyrics/Notes`,
+            isText: true,
+            include: true,
+            format: ext,
+            filename: `${sanitizeExportFilenameJS(refStem, `Reference ${idx + 1}`)} - Notes.${ext}`,
+            nameEdited: false,
+            sizeLabel: `${refNotes.length} chars`,
+          });
+        }
+      });
+
+      const img = p.imageReference;
+      if (img && img.status === "ready") {
+        const imgName = sanitizeExportFilenameJS(img.displayName || img.filename || "Artwork.png", "Artwork.png");
+        items.push({
+          id: "image:artwork",
+          label: `Album Artwork — ${imgName}`,
+          isText: false,
+          include: true,
+          format: "",
+          filename: imgName,
+          nameEdited: false,
+          sizeLabel: formatBytesLabelJS(img.sizeBytes),
+        });
+      }
+
+      state.exportModal = {
+        open: true,
+        mode: "zip",
+        archiveName: `${songStem}.zip`,
+        archiveEdited: false,
+        defaultTextFormat: "txt",
+        customExt: "",
+        items,
+        prevFullscreen: Boolean(state.lyricsPreviewFullscreen),
+      };
+      const errEl = el("exportModalError");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      renderExportModal();
+    }
+
+    function closeExportModal() {
+      if (!state.exportModal) return;
+      state.exportModal.open = false;
+      el("exportModal")?.classList.add("hidden");
+    }
+
+    async function saveBlobToDevice(blob, suggestedName, mimeType = "application/octet-stream", allowPicker = true) {
+      if (allowPicker && typeof window.showSaveFilePicker === "function") {
+        try {
+          const extMatch = String(suggestedName || "").match(/(\.[A-Za-z0-9_-]{1,16})$/);
+          const extSuffix = extMatch ? extMatch[1] : "";
+          const pickerOpts = { suggestedName };
+          if (extSuffix) {
+            pickerOpts.types = [
+              {
+                description: extSuffix === ".zip" ? "ZIP Archive" : "Exported File",
+                accept: { [mimeType.split(";")[0] || "application/octet-stream"]: [extSuffix] },
+              },
+            ];
+          }
+          const handle = await window.showSaveFilePicker(pickerOpts);
+          const writable = await handle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") throw err;
+        }
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = suggestedName;
+      a.style.display = "none";
+      document.body?.appendChild?.(a);
+      a.click();
+      setTimeout(() => {
+        a.remove?.();
+        URL.revokeObjectURL(url);
+      }, 1500);
+    }
+
+    async function confirmExportSession() {
+      if (!state.project || !state.exportModal) return;
+      const em = state.exportModal;
+      const errEl = el("exportModalError");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      const chosen = (em.items || []).filter((it) => Boolean(it.include));
+      if (chosen.length === 0) {
+        if (errEl) {
+          errEl.textContent = "Please select at least one file to export.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+
+      const liveTitle = String(el("briefTitle")?.value ?? state.project.brief?.title ?? "").trim();
+      const activeExt = getActiveExportTextExt();
+      const sheetsPayload = (state.sheets || []).map((s) => {
+        const ed = getEditorForSheet(s.id);
+        return {
+          id: s.id,
+          sheetNumber: s.sheetNumber,
+          title: s.title === undefined ? null : s.title,
+          lyricsText: ed ? ed.value || "" : s.lyricsText || "",
+          minimized: Boolean(s.minimized),
+        };
+      });
+      const mainNotes = String(state.project.instrumental?.lyricsText || "");
+
+      try {
+        if (em.mode === "separate" && chosen.length > 1) {
+          for (const item of chosen) {
+            const resp = await fetch(`/api/projects/${state.project.id}/export-bundle`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                exportMode: "separate",
+                defaultTextFormat: activeExt,
+                songTitle: liveTitle,
+                mainInstNotes: mainNotes,
+                sheets: sheetsPayload,
+                items: [
+                  {
+                    id: item.id,
+                    include: true,
+                    filename: item.filename,
+                    format: item.format || activeExt,
+                  },
+                ],
+              }),
+            });
+            if (!resp.ok) {
+              const errData = await resp.json().catch(() => ({}));
+              throw new Error(errData.error || `Export failed (${resp.status})`);
+            }
+            const blob = await resp.blob();
+            await saveBlobToDevice(blob, item.filename, blob.type || "application/octet-stream", false);
+          }
+          closeExportModal();
+          setSaveStatus(`Exported ${chosen.length} files`);
+          return;
+        }
+
+        const archiveName =
+          String(em.archiveName || "").trim() || `${sanitizeExportFilenameJS(liveTitle, "Untitled Song")}.zip`;
+        const resp = await fetch(`/api/projects/${state.project.id}/export-bundle`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            exportMode: em.mode,
+            archiveName,
+            defaultTextFormat: activeExt,
+            songTitle: liveTitle,
+            mainInstNotes: mainNotes,
+            sheets: sheetsPayload,
+            items: chosen.map((it) => ({
+              id: it.id,
+              include: true,
+              filename: it.filename,
+              format: it.format || activeExt,
+            })),
+          }),
+        });
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.error || `Export failed (${resp.status})`);
+        }
+        const blob = await resp.blob();
+        const targetFilename =
+          em.mode === "separate" && chosen.length === 1
+            ? chosen[0].filename
+            : archiveName.toLowerCase().endsWith(".zip")
+            ? archiveName
+            : `${archiveName}.zip`;
+        await saveBlobToDevice(blob, targetFilename, blob.type || "application/zip", true);
+        closeExportModal();
+        setSaveStatus(`Exported ${targetFilename}`);
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        if (errEl) {
+          errEl.textContent = err.message || "Export failed.";
+          errEl.classList.remove("hidden");
+        }
+      }
+    }
+
     el("btnUndo").addEventListener("click", performUndo);
     el("btnRedo").addEventListener("click", performRedo);
     el("btnSave").addEventListener("click", () => saveCurrentProject(false));
@@ -4596,9 +5436,56 @@
     el("btnLyricsPreview")?.addEventListener("click", () => {
       setLyricsPreviewFullscreen(!state.lyricsPreviewFullscreen);
     });
-    el("btnExportTxt").addEventListener("click", () => {
-      if (!state.project) return;
-      window.location.href = `/api/projects/${state.project.id}/export`;
+    el("btnExportTxt").addEventListener("click", openExportModal);
+    el("btnCloseExportModal")?.addEventListener("click", closeExportModal);
+    el("btnCancelExport")?.addEventListener("click", closeExportModal);
+    el("btnConfirmExport")?.addEventListener("click", confirmExportSession);
+    el("exportModal")?.addEventListener("click", (e) => {
+      if (e.target === el("exportModal")) closeExportModal();
+    });
+    el("btnExportModeZip")?.addEventListener("click", () => {
+      if (!state.exportModal) return;
+      state.exportModal.mode = "zip";
+      renderExportModal();
+    });
+    el("btnExportModeSeparate")?.addEventListener("click", () => {
+      if (!state.exportModal) return;
+      state.exportModal.mode = "separate";
+      renderExportModal();
+    });
+    el("inputExportArchiveName")?.addEventListener("input", (e) => {
+      if (!state.exportModal) return;
+      state.exportModal.archiveName = String(e.target.value || "");
+      state.exportModal.archiveEdited = true;
+    });
+    const syncExportFormatToItems = () => {
+      if (!state.exportModal) return;
+      const ext = getActiveExportTextExt();
+      for (const it of state.exportModal.items || []) {
+        if (it.isText) {
+          it.format = ext;
+          it.filename = replaceFileExtensionJS(it.filename, ext);
+        }
+      }
+      renderExportModal();
+    };
+    el("selectExportTextFormat")?.addEventListener("change", (e) => {
+      if (!state.exportModal) return;
+      state.exportModal.defaultTextFormat = String(e.target.value || "txt");
+      syncExportFormatToItems();
+    });
+    el("inputExportCustomExt")?.addEventListener("input", (e) => {
+      if (!state.exportModal) return;
+      state.exportModal.customExt = String(e.target.value || "");
+      syncExportFormatToItems();
+    });
+    el("exportSelectAll")?.addEventListener("change", (e) => {
+      if (!state.exportModal) return;
+      const checked = Boolean(e.target.checked);
+      for (const it of state.exportModal.items || []) {
+        it.include = checked;
+      }
+      renderExportModal();
     });
 
     document.querySelectorAll(".sec-insert-btn").forEach((btn) => {
@@ -6093,19 +6980,163 @@
     document.addEventListener("mouseup", onMetaReorderEnd);
     document.addEventListener("touchend", onMetaReorderEnd);
 
-    // Audio player (direct native stereo output at max volume by default)
+    // Audio player (Foobar2000 bit-transparent native stereo output + sample-accurate gapless Loop)
     const audio = el("audioPlayer");
     el("volumeBar").value = "1";
     audio.volume = 1;
-    audio.playbackRate = 1.0;
-    audio.defaultPlaybackRate = 1.0;
+    applyBitTransparentAudioProps(audio);
     audio.loop = state.loopEnabled;
 
-    const toggleMainInstrumentalPlay = () => {
+    const stopGaplessEngine = () => {
+      const g = state.gaplessMainLoop;
+      if (!g) return;
+      if (g.rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(g.rafId);
+        g.rafId = null;
+      }
+      if (g.source) {
+        try { g.source.stop(); } catch {}
+        try { g.source.disconnect(); } catch {}
+        g.source = null;
+      }
+      g.playing = false;
+    };
+
+    const ensureGaplessBufferForSrc = async (srcUrl) => {
+      const g = state.gaplessMainLoop;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx || !srcUrl) return null;
+      if (g.buffer && g.loadedSrc === srcUrl) return g.buffer;
+      try {
+        const resp = await fetch(srcUrl);
+        if (!resp.ok) return null;
+        const arr = await resp.arrayBuffer();
+        if (!g.ctx) g.ctx = new AudioCtx();
+        const decoded = await g.ctx.decodeAudioData(arr);
+        g.buffer = decoded;
+        g.loadedSrc = srcUrl;
+        return decoded;
+      } catch {
+        return null;
+      }
+    };
+
+    const startGaplessPlay = async (offsetSec = 0) => {
+      const g = state.gaplessMainLoop;
+      const srcUrl = audio?.src || "";
+      const decoded = await ensureGaplessBufferForSrc(srcUrl);
+      if (!decoded || !g.ctx || !state.loopEnabled) return false;
+      stopGaplessEngine();
+      if (g.ctx.state === "suspended" && typeof g.ctx.resume === "function") {
+        await g.ctx.resume().catch(() => {});
+      }
+      if (!g.gainNode) {
+        g.gainNode = g.ctx.createGain();
+        g.gainNode.connect(g.ctx.destination);
+      }
+      const vol = Number(el("volumeBar")?.value ?? 1);
+      g.gainNode.gain.value = Number.isFinite(vol) ? vol : 1;
+      const srcNode = g.ctx.createBufferSource();
+      srcNode.buffer = decoded;
+      srcNode.loop = true;
+      srcNode.loopStart = 0;
+      srcNode.loopEnd = decoded.duration;
+      srcNode.connect(g.gainNode);
+      const dur = Math.max(0.001, decoded.duration);
+      const startAt = ((Number(offsetSec) || 0) % dur + dur) % dur;
+      g.startOffset = startAt;
+      g.startedAtCtxTime = g.ctx.currentTime;
+      g.playing = true;
+      g.source = srcNode;
+      srcNode.start(0, startAt);
+
+      const tickGapless = () => {
+        if (!g.playing || !g.ctx || !g.buffer) return;
+        const elapsed = g.ctx.currentTime - g.startedAtCtxTime;
+        const pos = (g.startOffset + Math.max(0, elapsed)) % Math.max(0.001, g.buffer.duration);
+        el("seekBar").value = String(pos);
+        el("timeCurrent").textContent = fmtTime(pos);
+        const cardSeek = el("mainCardSeekSlider");
+        const cardCur = el("mainCardTimeCurrent");
+        if (cardSeek) cardSeek.value = String(pos);
+        if (cardCur) cardCur.textContent = fmtTime(pos);
+        if (typeof requestAnimationFrame === "function") {
+          g.rafId = requestAnimationFrame(tickGapless);
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        g.rafId = requestAnimationFrame(tickGapless);
+      }
+      return true;
+    };
+
+    const syncGaplessPlayLabel = (isPlaying) => {
+      const playIcon = el("btnPlayPauseIcon");
+      const playLabel = el("btnPlayPauseLabel");
+      if (playIcon) {
+        playIcon.innerHTML = isPlaying
+          ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="#101012" stroke="#101012" stroke-width="1.5" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
+          : '<svg width="10" height="10" viewBox="0 0 24 24" fill="#101012" stroke="#101012" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
+      }
+      if (playLabel) playLabel.textContent = isPlaying ? "Pause" : "Play";
+      const cardPlayBtn = el("btnMainCardPlayPause");
+      if (cardPlayBtn) {
+        cardPlayBtn.classList.toggle("playing", isPlaying);
+        cardPlayBtn.innerHTML = createPlaySvg(isPlaying);
+      }
+    };
+
+    const toggleMainInstrumentalPlay = async () => {
       if (state.project?.instrumental?.status !== "ready") return;
+      const g = state.gaplessMainLoop;
+      if (isFoobarEngineActive()) {
+        stopGaplessEngine();
+        pauseAllReferenceAudio();
+        if (!audio.paused) audio.pause();
+        const fb = state.foobarPlayback;
+        const volVal = Number(el("volumeBar")?.value ?? 1);
+        const vol = Number.isFinite(volVal) ? volVal : 1;
+        try {
+          if (fb.activeSourceKey === "instrumental" && fb.playbackState === "playing") {
+            await foobarApiPost("/api/playback/pause");
+          } else if (fb.activeSourceKey === "instrumental" && fb.playbackState === "paused") {
+            await foobarApiPost("/api/playback/resume");
+          } else {
+            const offset = Number(el("seekBar")?.value || 0);
+            await foobarApiPost("/api/playback/play", {
+              projectId: state.project.id,
+              sourceType: "instrumental",
+              offset,
+              volume: vol,
+              loop: state.loopEnabled,
+            });
+          }
+        } catch (err) {
+          el("audioStatus").textContent = `Playback error: ${err.message}`;
+        }
+        syncMainInstrumentalPlaybackUi();
+        syncRefPlayButtons();
+        return;
+      }
+      if (g?.playing) {
+        const dur = Math.max(0.001, g.buffer?.duration || audio.duration || 1);
+        const pos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : audio.currentTime;
+        audio.currentTime = pos;
+        stopGaplessEngine();
+        syncMainInstrumentalPlaybackUi();
+        return;
+      }
       if (audio.paused) {
         pauseAllReferenceAudio();
         syncRefPlayButtons();
+        if (state.loopEnabled && (window.AudioContext || window.webkitAudioContext)) {
+          const startedGapless = await startGaplessPlay(audio.currentTime || 0);
+          if (startedGapless) {
+            syncGaplessPlayLabel(true);
+            return;
+          }
+        }
+        applyBitTransparentAudioProps(audio);
         audio.play();
       } else {
         audio.pause();
@@ -6119,7 +7150,9 @@
       syncMainInstrumentalPlaybackUi();
     });
     audio.addEventListener("pause", () => {
-      syncMainInstrumentalPlaybackUi();
+      if (!state.gaplessMainLoop?.playing) {
+        syncMainInstrumentalPlaybackUi();
+      }
     });
     audio.addEventListener("ended", () => {
       if (state.loopEnabled) {
@@ -6135,34 +7168,92 @@
       syncMainInstrumentalPlaybackUi();
     });
     audio.addEventListener("timeupdate", () => {
+      if (state.gaplessMainLoop?.playing || isFoobarEngineActive()) return;
       el("seekBar").value = String(audio.currentTime || 0);
       el("timeCurrent").textContent = fmtTime(audio.currentTime);
       syncMainInstrumentalPlaybackUi();
     });
     el("seekBar").addEventListener("input", () => {
-      audio.currentTime = Number(el("seekBar").value);
-      el("timeCurrent").textContent = fmtTime(audio.currentTime);
-      syncMainInstrumentalPlaybackUi();
+      const nextTime = Number(el("seekBar").value);
+      audio.currentTime = nextTime;
+      el("timeCurrent").textContent = fmtTime(nextTime);
+      if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === "instrumental" && state.foobarPlayback?.beefwebConnected) {
+        state.foobarPlayback.position = nextTime;
+        if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
+        state.foobarPlayback.seekTimer = setTimeout(() => {
+          foobarApiPost("/api/playback/seek", { position: nextTime }).catch(() => {});
+        }, 50);
+        syncMainInstrumentalPlaybackUi();
+        return;
+      }
+      if (state.gaplessMainLoop?.playing) {
+        startGaplessPlay(nextTime).catch(() => {});
+      } else {
+        syncMainInstrumentalPlaybackUi();
+      }
     });
     el("mainCardSeekSlider")?.addEventListener("input", () => {
       const nextTime = Number(el("mainCardSeekSlider").value);
       audio.currentTime = nextTime;
       el("seekBar").value = String(nextTime);
       el("timeCurrent").textContent = fmtTime(nextTime);
-      syncMainInstrumentalPlaybackUi();
+      if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey === "instrumental" && state.foobarPlayback?.beefwebConnected) {
+        state.foobarPlayback.position = nextTime;
+        if (state.foobarPlayback.seekTimer) clearTimeout(state.foobarPlayback.seekTimer);
+        state.foobarPlayback.seekTimer = setTimeout(() => {
+          foobarApiPost("/api/playback/seek", { position: nextTime }).catch(() => {});
+        }, 50);
+        syncMainInstrumentalPlaybackUi();
+        return;
+      }
+      if (state.gaplessMainLoop?.playing) {
+        startGaplessPlay(nextTime).catch(() => {});
+      } else {
+        syncMainInstrumentalPlaybackUi();
+      }
     });
     el("volumeBar").addEventListener("input", () => {
       const vol = Number(el("volumeBar").value);
       audio.volume = vol;
+      if (state.gaplessMainLoop?.gainNode) {
+        state.gaplessMainLoop.gainNode.gain.value = Number.isFinite(vol) ? vol : 1;
+      }
       for (const rAudio of Object.values(state.refAudioMap)) {
         if (rAudio) rAudio.volume = vol;
       }
+      if (isFoobarEngineActive() && state.foobarPlayback?.beefwebConnected) {
+        if (state.foobarPlayback.volTimer) clearTimeout(state.foobarPlayback.volTimer);
+        state.foobarPlayback.volTimer = setTimeout(() => {
+          foobarApiPost("/api/playback/volume", { volume: Number.isFinite(vol) ? vol : 1 }).catch(() => {});
+        }, 60);
+      }
     });
 
-    el("btnToggleLoop").addEventListener("click", () => {
+    el("btnToggleLoop").addEventListener("click", async () => {
       state.loopEnabled = !state.loopEnabled;
       audio.loop = state.loopEnabled;
       updateLoopButton();
+      if (isFoobarEngineActive()) {
+        foobarApiPost("/api/playback/loop", { loop: state.loopEnabled }).catch(() => {});
+        return;
+      }
+      const g = state.gaplessMainLoop;
+      if (state.loopEnabled && !audio.paused && (window.AudioContext || window.webkitAudioContext)) {
+        const curPos = audio.currentTime || 0;
+        const ok = await startGaplessPlay(curPos);
+        if (ok) {
+          audio.pause();
+          syncGaplessPlayLabel(true);
+        }
+      } else if (!state.loopEnabled && g?.playing) {
+        const dur = Math.max(0.001, g.buffer?.duration || audio.duration || 1);
+        const curPos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : audio.currentTime;
+        stopGaplessEngine();
+        audio.currentTime = curPos;
+        applyBitTransparentAudioProps(audio);
+        audio.play().catch(() => {});
+        syncMainInstrumentalPlaybackUi();
+      }
     });
 
     // Diagnostics & Copy Diagnostic Report
@@ -6238,6 +7329,7 @@
     loadSavedSetupViewState();
     applySetupVisibility();
     wireEvents();
+    await refreshFoobarEngineStatus();
     await initProjects();
     await refreshDiagnostics();
   });
