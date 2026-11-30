@@ -21,7 +21,13 @@ import {
   X,
 } from 'lucide-react';
 import { AudioRefRecorderPlayer } from './AudioRefRecorderPlayer';
-import { MAX_AUDIO_REFERENCES, buildCompactAiAudioPayload } from './audioRecorderUtils';
+import {
+  MAX_AUDIO_REFERENCES,
+  RecorderSessionState,
+  TimelineClip,
+  buildCompactAiAudioPayload,
+  decodeAudioFileToTimelineClip,
+} from './audioRecorderUtils';
 
 type MainTab = 'preview' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
@@ -1583,7 +1589,25 @@ export default function App() {
   const [refError, setRefError] = useState<string | null>(null);
   const [refActionChooserOpen, setRefActionChooserOpen] = useState<boolean>(false);
   const [refRecorderOpen, setRefRecorderOpen] = useState<boolean>(false);
+  const [editingRecorderRefId, setEditingRecorderRefId] = useState<string | null>(null);
+  const [editingRecorderInitSession, setEditingRecorderInitSession] = useState<RecorderSessionState | null>(null);
+  const [editingRecorderInitClip, setEditingRecorderInitClip] = useState<TimelineClip | null>(null);
+  const [openRefPencilMenuId, setOpenRefPencilMenuId] = useState<string | null>(null);
+  const refRecorderSessionsRef = useRef<Record<string, RecorderSessionState>>({});
   const refUploadLabelContainerRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!openRefPencilMenuId) return;
+    const dismiss = () => setOpenRefPencilMenuId(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenRefPencilMenuId(null);
+    };
+    window.addEventListener('click', dismiss);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', dismiss);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openRefPencilMenuId]);
   const [editingMainInstVibe, setEditingMainInstVibe] = useState<boolean>(false);
   const [mainInstVibeDraft, setMainInstVibeDraft] = useState<string>('');
   const [editingRefVibeId, setEditingRefVibeId] = useState<string | null>(null);
@@ -3355,7 +3379,7 @@ export default function App() {
     }
   };
 
-  const ingestAudioReferenceFiles = async (rawFiles: File[]) => {
+  const ingestAudioReferenceFiles = async (rawFiles: File[], initialRecorderSession?: RecorderSessionState | null) => {
     if (rawFiles.length === 0) return;
     setRefError(null);
     const remainingSlots = Math.max(0, MAX_AUDIO_REFERENCES - audioRefs.length);
@@ -3381,6 +3405,9 @@ export default function App() {
         analyzePreviewAudioFile(file),
         buildCompactAiAudioPayload(file),
       ]);
+      if (initialRecorderSession && i === 0) {
+        refRecorderSessionsRef.current[id] = initialRecorderSession;
+      }
       analyzed.push({
         id,
         name: file.name,
@@ -3440,6 +3467,104 @@ export default function App() {
             prev.map((r) => (r.id === item.id ? { ...r, aiAnalyzing: false } : r))
           );
         });
+    }
+  };
+
+  const replaceEditedAudioReference = async (
+    targetRefId: string,
+    editedFile: File,
+    sessionState: RecorderSessionState
+  ) => {
+    setRefError(null);
+    refRecorderSessionsRef.current[targetRefId] = sessionState;
+    const oldEl = refAudioMapRef.current[targetRefId];
+    if (oldEl && !oldEl.paused) oldEl.pause();
+    const newUrl = URL.createObjectURL(editedFile);
+    const [analysis, compact] = await Promise.all([
+      analyzePreviewAudioFile(editedFile),
+      buildCompactAiAudioPayload(editedFile),
+    ]);
+    setAudioRefs((prev) =>
+      prev.map((r) => {
+        if (r.id !== targetRefId) return r;
+        if (r.url) {
+          try {
+            URL.revokeObjectURL(r.url);
+          } catch {}
+        }
+        return {
+          ...r,
+          name: editedFile.name,
+          url: newUrl,
+          file: editedFile,
+          vibeSummary: r.userLockedVibe || r.userClearedVibe ? r.vibeSummary : analysis.vibeSummary,
+          estimatedBpm: r.userLockedVibe ? r.estimatedBpm : analysis.estimatedBpm,
+          estimatedKey: r.userLockedVibe ? r.estimatedKey : analysis.estimatedKey,
+          audioBase64: compact?.audioBase64 ?? r.audioBase64,
+          audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
+          aiAnalyzing: Boolean(compact?.audioBase64),
+          currentTime: 0,
+        };
+      })
+    );
+    if (compact?.audioBase64) {
+      fetch('/api/preview/analyze-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: compact.audioBase64,
+          mimeType: compact.audioMimeType || 'audio/wav',
+          fileName: editedFile.name,
+          localTelemetry: analysis.vibeSummary,
+        }),
+      })
+        .then(async (r) => (r.ok ? r.json() : null))
+        .then((aiData) => {
+          setAudioRefs((prev) =>
+            prev.map((r) => {
+              if (r.id !== targetRefId) return r;
+              if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
+                return { ...r, aiAnalyzing: false };
+              }
+              return {
+                ...r,
+                vibeSummary: aiData.vibeSummary.trim(),
+                estimatedBpm: aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm,
+                estimatedKey: typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey,
+                aiAnalyzing: false,
+              };
+            })
+          );
+        })
+        .catch(() => {
+          setAudioRefs((prev) =>
+            prev.map((r) => (r.id === targetRefId ? { ...r, aiAnalyzing: false } : r))
+          );
+        });
+    }
+  };
+
+  const openAudioRefInRecorderForEdit = async (ref: PreviewAudioRef) => {
+    setOpenRefPencilMenuId(null);
+    setRefActionChooserOpen(false);
+    setRefError(null);
+    const savedSession = refRecorderSessionsRef.current[ref.id] || null;
+    if (savedSession) {
+      setEditingRecorderRefId(ref.id);
+      setEditingRecorderInitSession(savedSession);
+      setEditingRecorderInitClip(null);
+      setRefRecorderOpen(true);
+      return;
+    }
+    try {
+      const blob = ref.file || (await (await fetch(ref.url)).blob());
+      const clip = await decodeAudioFileToTimelineClip(blob);
+      setEditingRecorderRefId(ref.id);
+      setEditingRecorderInitSession(null);
+      setEditingRecorderInitClip(clip);
+      setRefRecorderOpen(true);
+    } catch (err) {
+      setRefError(err instanceof Error ? err.message : 'Unable to open audio in editor.');
     }
   };
 
@@ -3578,6 +3703,8 @@ export default function App() {
       rAudio.removeAttribute('src');
       delete refAudioMapRef.current[item.id];
     }
+    delete refRecorderSessionsRef.current[item.id];
+    if (openRefPencilMenuId === item.id) setOpenRefPencilMenuId(null);
     if (playingRefId === item.id) {
       setPlayingRefId(null);
       setRefPaused(true);
@@ -4549,23 +4676,23 @@ export default function App() {
                       </label>
                     )}
                     {audioRefs.length < MAX_AUDIO_REFERENCES && refActionChooserOpen && !refRecorderOpen && (
-                      <div className="bg-[#0e0e10] border border-zinc-700 rounded p-1.5 space-y-1">
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[10px] font-semibold text-zinc-300">Add Audio Reference</span>
-                          <button
-                            type="button"
-                            onClick={() => setRefActionChooserOpen(false)}
-                            aria-label="Close audio source chooser"
-                            className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 inline-flex items-center justify-center cursor-pointer shrink-0"
-                          >
-                            <X className="w-2.5 h-2.5" />
-                          </button>
-                        </div>
+                      <div className="relative bg-[#0e0e10] border border-zinc-700 rounded p-1.5 pr-6">
+                        <button
+                          type="button"
+                          onClick={() => setRefActionChooserOpen(false)}
+                          aria-label="Close audio source chooser"
+                          className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 inline-flex items-center justify-center cursor-pointer shrink-0"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
                         <div className="grid grid-cols-2 gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
                               setRefActionChooserOpen(false);
+                              setEditingRecorderRefId(null);
+                              setEditingRecorderInitSession(null);
+                              setEditingRecorderInitClip(null);
                               setRefRecorderOpen(true);
                             }}
                             className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold border border-zinc-700 rounded bg-[#18181b] text-zinc-100 hover:border-red-400 hover:bg-[#202024] cursor-pointer"
@@ -4581,18 +4708,36 @@ export default function App() {
                         </div>
                       </div>
                     )}
-                    {audioRefs.length < MAX_AUDIO_REFERENCES && refRecorderOpen && (
+                    {refRecorderOpen && (audioRefs.length < MAX_AUDIO_REFERENCES || editingRecorderRefId !== null) && (
                       <AudioRefRecorderPlayer
                         nextIndexNumber={audioRefs.length + 1}
                         volume={volume}
+                        initialSession={editingRecorderInitSession}
+                        initialClip={editingRecorderInitClip}
+                        initialFileName={
+                          editingRecorderRefId
+                            ? audioRefs.find((r) => r.id === editingRecorderRefId)?.name || null
+                            : null
+                        }
                         onCancel={() => {
                           setRefRecorderOpen(false);
                           setRefActionChooserOpen(false);
+                          setEditingRecorderRefId(null);
+                          setEditingRecorderInitSession(null);
+                          setEditingRecorderInitClip(null);
                         }}
-                        onDone={async (recordedFile) => {
+                        onDone={async (recordedFile, sessionState) => {
+                          const targetId = editingRecorderRefId;
                           setRefRecorderOpen(false);
                           setRefActionChooserOpen(false);
-                          await ingestAudioReferenceFiles([recordedFile]);
+                          setEditingRecorderRefId(null);
+                          setEditingRecorderInitSession(null);
+                          setEditingRecorderInitClip(null);
+                          if (targetId) {
+                            await replaceEditedAudioReference(targetId, recordedFile, sessionState);
+                          } else {
+                            await ingestAudioReferenceFiles([recordedFile], sessionState);
+                          }
                         }}
                       />
                     )}
@@ -4669,20 +4814,19 @@ export default function App() {
                                 <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={ref.name}>
                                   {ref.name}
                                 </span>
-                                <div className="flex items-center gap-1 shrink-0">
+                                <div className="relative flex items-center gap-1 shrink-0">
                                   <button
                                     type="button"
                                     aria-label={
                                       ref.lyricsText?.trim()
-                                        ? `Edit locked text & lyrics for ${ref.name}`
-                                        : `Add text & lyrics for ${ref.name}`
+                                        ? `Edit text or audio for ${ref.name}`
+                                        : `Add Text or Edit Audio for ${ref.name}`
                                     }
-                                    title={
-                                      ref.lyricsText?.trim()
-                                        ? 'View / edit locked text & lyrics for this Audio Reference'
-                                        : 'Add text & lyrics for this Audio Reference'
-                                    }
-                                    onClick={() => openPreviewAudioRefLyricsModal(ref)}
+                                    title="Add Text or Edit Audio"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setOpenRefPencilMenuId((cur) => (cur === ref.id ? null : ref.id));
+                                    }}
                                     className={`w-5 h-5 rounded flex items-center justify-center border cursor-pointer ${
                                       ref.lyricsText?.trim()
                                         ? 'text-[#f4f3ef] border-[rgba(244,243,239,0.35)] bg-[rgba(244,243,239,0.08)]'
@@ -4691,6 +4835,33 @@ export default function App() {
                                   >
                                     <SquarePen className="w-3.5 h-3.5" />
                                   </button>
+                                  {openRefPencilMenuId === ref.id && (
+                                    <div
+                                      role="menu"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="absolute right-0 top-6 z-40 min-w-[106px] bg-[#18181b] border border-zinc-700 rounded shadow-xl py-0.5 text-[11px]"
+                                    >
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                          setOpenRefPencilMenuId(null);
+                                          openPreviewAudioRefLyricsModal(ref);
+                                        }}
+                                        className="w-full px-2.5 py-1 text-left text-zinc-100 hover:bg-zinc-800 cursor-pointer block"
+                                      >
+                                        Add Text
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => openAudioRefInRecorderForEdit(ref)}
+                                        className="w-full px-2.5 py-1 text-left text-zinc-100 hover:bg-zinc-800 cursor-pointer block"
+                                      >
+                                        Edit Audio
+                                      </button>
+                                    </div>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => handleRemoveRef(ref)}
@@ -7227,6 +7398,21 @@ export default function App() {
 
                     {(() => {
                       const hasDraftText = Boolean(newRefTextDraft.trim());
+                      const isRefOrMainInstModal = Boolean(editingAudioRefId);
+                      const readyStyle = isRefOrMainInstModal
+                        ? {
+                            backgroundColor: '#6e6e70',
+                            color: '#101012',
+                            border: '1px solid #6e6e70',
+                            colorScheme: 'dark',
+                            forcedColorAdjust: 'none' as const,
+                          }
+                        : {
+                            backgroundColor: '#f4f3ef',
+                            color: '#09090b',
+                            colorScheme: 'only light',
+                            forcedColorAdjust: 'none' as const,
+                          };
                       return (
                         <button
                           type="button"
@@ -7234,12 +7420,7 @@ export default function App() {
                           onClick={handleConfirmPreviewNewLyricsOk}
                           style={
                             hasDraftText
-                              ? {
-                                  backgroundColor: '#f4f3ef',
-                                  color: '#09090b',
-                                  colorScheme: 'only light',
-                                  forcedColorAdjust: 'none',
-                                }
+                              ? readyStyle
                               : {
                                   backgroundColor: '#27272c',
                                   color: '#71717a',
@@ -7249,7 +7430,9 @@ export default function App() {
                           }
                           className={`w-full h-11 rounded-full text-[13px] font-bold ${
                             hasDraftText
-                              ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
+                              ? isRefOrMainInstModal
+                                ? 'bg-[#6e6e70] text-[#101012] cursor-pointer'
+                                : 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
                               : 'bg-[#27272c] text-[#71717a] cursor-not-allowed'
                           }`}
                         >

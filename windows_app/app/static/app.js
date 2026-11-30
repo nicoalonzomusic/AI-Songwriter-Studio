@@ -97,15 +97,25 @@
       isPlaying: false,
       screenAudioArmed: false,
       activeCaptureMode: "mic",
+      editingRefId: null,
+      editingFileName: null,
       sampleRate: 48000,
-      channels: [],
-      totalSamples: 0,
+      clips: [],
+      activeTakeChannels: [],
+      activeTakeSamples: 0,
       insertSample: 0,
       lastTakeStartSample: 0,
       trimStartSec: 0,
       trimEndSec: 0,
       playheadSec: 0,
-      draggingTrim: null,
+      zoom: 1,
+      viewStartSec: 0,
+      selectedClipIndex: null,
+      undoStack: [],
+      redoStack: [],
+      dragState: null,
+      dragMoved: false,
+      contextMenu: null,
       rafId: null,
       recCtx: null,
       recSource: null,
@@ -120,6 +130,9 @@
       playStartedAtCtxTime: 0,
       playStopBoundSec: 0,
     },
+    refRecorderSessions: {},
+    openRefPencilMenuId: null,
+    _recorderApi: null,
     artworkCrop: { zoom: 1, panX: 0, panY: 0 },
     artworkHoverTarget: null,
     artworkModalEditingField: null,
@@ -1157,7 +1170,7 @@
       }
     }
 
-    // Stop and clean up any removed reference audio elements
+    // Stop and clean up any removed reference audio elements & saved recorder sessions
     const activeIds = new Set(refs.map((r) => r.id));
     for (const [rid, a] of Object.entries(state.refAudioMap)) {
       if (!activeIds.has(rid)) {
@@ -1167,10 +1180,28 @@
         delete state.refUiMap[rid];
       }
     }
+    if (state.refRecorderSessions) {
+      for (const rid of Object.keys(state.refRecorderSessions)) {
+        if (!activeIds.has(rid)) delete state.refRecorderSessions[rid];
+      }
+    }
+    if (state.openRefPencilMenuId && !activeIds.has(state.openRefPencilMenuId)) {
+      state.openRefPencilMenuId = null;
+    }
     state.refUiMap = {};
     if (state.playingRefId && !activeIds.has(state.playingRefId)) {
       state.playingRefId = null;
     }
+
+    const syncOpenPencilMenus = () => {
+      const refListEl = el("refList");
+      if (!refListEl || typeof refListEl.querySelectorAll !== "function") return;
+      const menus = refListEl.querySelectorAll(".ref-pencil-menu");
+      menus.forEach((m) => {
+        const isOpen = m.getAttribute("data-ref-menu-id") === state.openRefPencilMenuId;
+        m.classList.toggle("hidden", !isOpen);
+      });
+    };
 
     const volVal = Number(el("volumeBar").value);
     const currentVol = Number.isFinite(volVal) ? volVal : 1;
@@ -1210,15 +1241,12 @@
       lyricsBtn.setAttribute(
         "aria-label",
         hasLockedText
-          ? `Edit locked text & lyrics for ${ref.displayName || "Audio Reference"}`
-          : `Add text & lyrics for ${ref.displayName || "Audio Reference"}`
+          ? `Edit text or audio for ${ref.displayName || "Audio Reference"}`
+          : `Add text or edit audio for ${ref.displayName || "Audio Reference"}`
       );
-      lyricsBtn.title = hasLockedText
-        ? "View / edit locked text & lyrics for this Audio Reference"
-        : "Add text & lyrics for this Audio Reference";
+      lyricsBtn.title = "Add Text or Edit Audio";
       lyricsBtn.innerHTML =
         '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>';
-      lyricsBtn.addEventListener("click", () => openAudioRefLyricsModal(ref));
 
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
@@ -1229,7 +1257,49 @@
       removeBtn.setAttribute("aria-label", `Remove ${ref.displayName || "Audio Reference"}`);
       removeBtn.addEventListener("click", () => removeAudioReference(ref.id));
 
-      actionsWrap.append(lyricsBtn, removeBtn);
+      const pencilMenu = document.createElement("div");
+      pencilMenu.className = state.openRefPencilMenuId === ref.id ? "ref-pencil-menu" : "ref-pencil-menu hidden";
+      pencilMenu.setAttribute("role", "menu");
+      pencilMenu.setAttribute("data-ref-menu-id", ref.id);
+      pencilMenu.setAttribute("aria-label", `Actions for ${ref.displayName || "Audio Reference"}`);
+      pencilMenu.addEventListener("click", (ev) => ev.stopPropagation());
+
+      const addTextMenuBtn = document.createElement("button");
+      addTextMenuBtn.type = "button";
+      addTextMenuBtn.className = "ref-rec-ctx-item";
+      addTextMenuBtn.setAttribute("role", "menuitem");
+      addTextMenuBtn.setAttribute("data-ref-menu-action", "text");
+      addTextMenuBtn.textContent = "Add Text";
+      addTextMenuBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.openRefPencilMenuId = null;
+        pencilMenu.classList.add("hidden");
+        openAudioRefLyricsModal(ref);
+      });
+
+      const editAudioMenuBtn = document.createElement("button");
+      editAudioMenuBtn.type = "button";
+      editAudioMenuBtn.className = "ref-rec-ctx-item";
+      editAudioMenuBtn.setAttribute("role", "menuitem");
+      editAudioMenuBtn.setAttribute("data-ref-menu-action", "edit-audio");
+      editAudioMenuBtn.textContent = "Edit Audio";
+      editAudioMenuBtn.disabled = ref.status !== "ready";
+      editAudioMenuBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.openRefPencilMenuId = null;
+        pencilMenu.classList.add("hidden");
+        state._recorderApi?.openForEdit(ref);
+      });
+
+      pencilMenu.append(addTextMenuBtn, editAudioMenuBtn);
+
+      lyricsBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.openRefPencilMenuId = state.openRefPencilMenuId === ref.id ? null : ref.id;
+        syncOpenPencilMenus();
+      });
+
+      actionsWrap.append(lyricsBtn, removeBtn, pencilMenu);
       top.append(playBtn, nameSpan, actionsWrap);
 
       // Per-reference mini audio time play bar directly under the title
@@ -1489,6 +1559,15 @@
       rAudio.pause();
       rAudio.removeAttribute("src");
       delete state.refAudioMap[refId];
+    }
+    if (state.refRecorderSessions) {
+      delete state.refRecorderSessions[refId];
+    }
+    if (state.openRefPencilMenuId === refId) {
+      state.openRefPencilMenuId = null;
+    }
+    if (state.refRecorder?.editingRefId === refId) {
+      state._recorderApi?.resetAndClose?.();
     }
     if (state.playingRefId === refId) {
       state.playingRefId = null;
@@ -2667,11 +2746,26 @@
 
   function applyCreamPillButtonState(btn, isReady) {
     if (!btn) return;
+    btn.classList.remove("is-player-gray");
     btn.classList.toggle("is-incomplete", !isReady);
     if (btn.style) {
       btn.style.backgroundColor = isReady ? "#f4f3ef" : "#27272c";
       btn.style.color = isReady ? "#09090b" : "#71717a";
+      btn.style.borderColor = "";
       btn.style.colorScheme = isReady ? "only light" : "dark";
+      btn.style.forcedColorAdjust = "none";
+    }
+  }
+
+  function applyPlayerGrayButtonState(btn, isReady) {
+    if (!btn) return;
+    btn.classList.toggle("is-player-gray", Boolean(isReady));
+    btn.classList.toggle("is-incomplete", !isReady);
+    if (btn.style) {
+      btn.style.backgroundColor = isReady ? "#6e6e70" : "#27272c";
+      btn.style.color = isReady ? "#101012" : "#71717a";
+      btn.style.borderColor = isReady ? "#6e6e70" : "";
+      btn.style.colorScheme = "dark";
       btn.style.forcedColorAdjust = "none";
     }
   }
@@ -2680,7 +2774,12 @@
     const okBtn = el("btnNewLyricsConfirmOk");
     const txt = String(el("inputNewRefText")?.value || "").trim();
     if (okBtn) okBtn.disabled = !txt;
-    applyCreamPillButtonState(okBtn, Boolean(txt));
+    const mode = state.editingRefTarget?.mode;
+    if (mode === "audio_ref" || mode === "main_instrumental") {
+      applyPlayerGrayButtonState(okBtn, Boolean(txt));
+    } else {
+      applyCreamPillButtonState(okBtn, Boolean(txt));
+    }
   }
 
   function updateBrowseApplyState() {
@@ -6687,6 +6786,7 @@
     // Audio References upload & Audacity/ProTools style Recording Player (up to 8 references)
     const MAX_REFS_COUNT = 8;
     const MAX_REC_SEC = 600;
+    const MICRO_DECLICK_SEC_JS = 0.002;
 
     function fmtRecClock(sec) {
       const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -6695,6 +6795,365 @@
       const whole = Math.floor(rem);
       const tenths = Math.floor((rem - whole) * 10);
       return `${String(m).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+    }
+
+    function cloneTimelineClipJs(clip, clonePcm = false) {
+      return {
+        id: clip.id,
+        channels: clonePcm
+          ? (clip.channels || []).map((ch) => new Float32Array(ch))
+          : (clip.channels || []).slice(),
+        sampleRate: clip.sampleRate || 48000,
+        fadeInSec: Math.max(0, Number(clip.fadeInSec) || 0),
+        fadeOutSec: Math.max(0, Number(clip.fadeOutSec) || 0),
+        crossfadeInSec: Math.max(0, Number(clip.crossfadeInSec) || 0),
+        crossfadeOffsetSec: Number(clip.crossfadeOffsetSec) || 0,
+      };
+    }
+
+    function cloneTimelineSnapshotJs(snap) {
+      return {
+        clips: (snap.clips || []).map((c) => cloneTimelineClipJs(c, false)),
+        trimStartSec: Number(snap.trimStartSec) || 0,
+        trimEndSec: Number(snap.trimEndSec) || 0,
+        playheadSec: Number(snap.playheadSec) || 0,
+        insertSample: Math.max(0, Math.floor(Number(snap.insertSample) || 0)),
+        selectedClipIndex: snap.selectedClipIndex ?? null,
+      };
+    }
+
+    function equalPowerGainJs(u, direction) {
+      const c = Math.max(0, Math.min(1, u));
+      return direction === "in" ? Math.sin(c * Math.PI * 0.5) : Math.cos(c * Math.PI * 0.5);
+    }
+
+    function getTimelineLayoutJs(clips) {
+      if (!clips || !clips.length) {
+        return { spans: [], boundaries: [], totalDurationSec: 0, totalSamples: 0, sampleRate: 48000 };
+      }
+      const sr = clips[0].sampleRate || 48000;
+      const spans = [];
+      const boundaries = [];
+      let cursorSec = 0;
+      for (let i = 0; i < clips.length; i++) {
+        const clip = clips[i];
+        const clipSr = clip.sampleRate || sr;
+        const len = clip.channels?.[0]?.length || 0;
+        const rawDurSec = len / clipSr;
+        let overlapSec = 0;
+        if (i > 0) {
+          const prevSpan = spans[i - 1];
+          const maxPrev = Math.max(0, prevSpan.rawDurSec * 0.48 - 0.002);
+          const maxCurr = Math.max(0, rawDurSec * 0.48 - 0.002);
+          const reqOverlap = Math.max(0, Number(clip.crossfadeInSec) || 0);
+          overlapSec = Math.min(reqOverlap, maxPrev, maxCurr);
+          if (overlapSec < 0.003) overlapSec = 0;
+        }
+        const startSec = Math.max(0, cursorSec - overlapSec);
+        const endSec = startSec + rawDurSec;
+        if (i > 0) {
+          const prevSpan = spans[i - 1];
+          const rawBoundary = cursorSec;
+          const offsetMax = overlapSec * 0.45;
+          const offsetClamped = Math.max(-offsetMax, Math.min(offsetMax, Number(clip.crossfadeOffsetSec) || 0));
+          const xfadeCenter = startSec + overlapSec * 0.5 + offsetClamped;
+          const half = overlapSec * 0.5;
+          const xfadeStart = overlapSec > 0 ? Math.max(prevSpan.startSec + 0.001, xfadeCenter - half) : rawBoundary;
+          const xfadeEnd = overlapSec > 0 ? Math.min(endSec - 0.001, xfadeCenter + half) : rawBoundary;
+          boundaries.push({
+            boundaryIndex: i - 1,
+            leftClipIndex: i - 1,
+            rightClipIndex: i,
+            cutSec: overlapSec > 0 ? xfadeCenter : rawBoundary,
+            crossfadeInSec: overlapSec,
+            crossfadeOffsetSec: offsetClamped,
+            xfadeStartSec: xfadeStart,
+            xfadeEndSec: xfadeEnd,
+          });
+        }
+        spans.push({ clipIndex: i, clip, startSec, endSec, rawDurSec, effectiveOverlapInSec: overlapSec });
+        cursorSec = endSec;
+      }
+      const totalDurationSec = spans.length ? Math.max(0, ...spans.map((s) => s.endSec)) : 0;
+      return { spans, boundaries, totalDurationSec, totalSamples: Math.round(totalDurationSec * sr), sampleRate: sr };
+    }
+
+    function renderTimelineToChannelsJs(clips, trimStartSec, trimEndSec) {
+      const layout = getTimelineLayoutJs(clips);
+      const sr = layout.sampleRate || 48000;
+      if (layout.totalSamples <= 0 || !clips || !clips.length) {
+        return { channels: [], sampleRate: sr, totalSamples: 0, durationSeconds: 0 };
+      }
+      const maxCh = clips.reduce((acc, c) => Math.max(acc, c.channels?.length || 1), 1);
+      const numCh = Math.max(1, Math.min(2, maxCh));
+      const fullSamples = Math.max(1, layout.totalSamples);
+      const outChannels = Array.from({ length: numCh }, () => new Float32Array(fullSamples));
+
+      for (let idx = 0; idx < layout.spans.length; idx++) {
+        const span = layout.spans[idx];
+        const clip = span.clip;
+        const clipLen = clip.channels?.[0]?.length || 0;
+        if (clipLen <= 0) continue;
+
+        const startSample = Math.max(0, Math.round(span.startSec * sr));
+        const prevBound = idx > 0 ? layout.boundaries[idx - 1] : null;
+        const nextBound = idx < layout.boundaries.length ? layout.boundaries[idx] : null;
+        const fadeInSamples = Math.min(Math.floor(clipLen * 0.48), Math.max(0, Math.round((clip.fadeInSec || 0) * sr)));
+        const fadeOutSamples = Math.min(Math.floor(clipLen * 0.48), Math.max(0, Math.round((clip.fadeOutSec || 0) * sr)));
+        const microDeclickSamples = Math.min(Math.floor(clipLen * 0.25), Math.round(MICRO_DECLICK_SEC_JS * sr));
+
+        const xInStart = prevBound && prevBound.crossfadeInSec > 0 ? Math.round(prevBound.xfadeStartSec * sr) : -1;
+        const xInEnd = prevBound && prevBound.crossfadeInSec > 0 ? Math.round(prevBound.xfadeEndSec * sr) : -1;
+        const xOutStart = nextBound && nextBound.crossfadeInSec > 0 ? Math.round(nextBound.xfadeStartSec * sr) : -1;
+        const xOutEnd = nextBound && nextBound.crossfadeInSec > 0 ? Math.round(nextBound.xfadeEndSec * sr) : -1;
+
+        for (let i = 0; i < clipLen; i++) {
+          const globalIdx = startSample + i;
+          if (globalIdx < 0 || globalIdx >= fullSamples) continue;
+          let g = 1.0;
+
+          if (xInEnd > xInStart) {
+            if (globalIdx < xInStart) g = 0;
+            else if (globalIdx <= xInEnd) g *= equalPowerGainJs((globalIdx - xInStart) / (xInEnd - xInStart), "in");
+          } else if (fadeInSamples > 0 && i < fadeInSamples) {
+            g *= equalPowerGainJs(i / fadeInSamples, "in");
+          } else if (microDeclickSamples > 1 && i < microDeclickSamples) {
+            g *= equalPowerGainJs(i / microDeclickSamples, "in");
+          }
+
+          const remFromEnd = clipLen - 1 - i;
+          if (xOutEnd > xOutStart) {
+            if (globalIdx > xOutEnd) g = 0;
+            else if (globalIdx >= xOutStart) g *= equalPowerGainJs((globalIdx - xOutStart) / (xOutEnd - xOutStart), "out");
+          } else if (fadeOutSamples > 0 && remFromEnd < fadeOutSamples) {
+            g *= equalPowerGainJs(remFromEnd / fadeOutSamples, "in");
+          } else if (microDeclickSamples > 1 && remFromEnd < microDeclickSamples) {
+            g *= equalPowerGainJs(remFromEnd / microDeclickSamples, "in");
+          }
+
+          for (let ch = 0; ch < numCh; ch++) {
+            const src = clip.channels[ch] || clip.channels[0];
+            if (src) outChannels[ch][globalIdx] += src[i] * g;
+          }
+        }
+      }
+
+      if (trimStartSec !== undefined || trimEndSec !== undefined) {
+        const t0 = Math.max(0, Math.min(fullSamples - 1, Math.floor((trimStartSec || 0) * sr)));
+        const t1 = Math.max(t0 + 1, Math.min(fullSamples, Math.ceil((trimEndSec || fullSamples / sr) * sr)));
+        if (t0 > 0 || t1 < fullSamples) {
+          const sliced = outChannels.map((ch) => ch.slice(t0, t1));
+          const sliceLen = sliced[0]?.length || 0;
+          const declickEdge = Math.min(Math.floor(sliceLen * 0.1), Math.round(0.0015 * sr));
+          if (declickEdge > 1) {
+            for (let ch = 0; ch < sliced.length; ch++) {
+              for (let i = 0; i < declickEdge; i++) {
+                const ramp = equalPowerGainJs(i / declickEdge, "in");
+                if (t0 > 0) sliced[ch][i] *= ramp;
+                if (t1 < fullSamples) sliced[ch][sliceLen - 1 - i] *= ramp;
+              }
+            }
+          }
+          return { channels: sliced, sampleRate: sr, totalSamples: sliceLen, durationSeconds: sliceLen / sr };
+        }
+      }
+      return { channels: outChannels, sampleRate: sr, totalSamples: fullSamples, durationSeconds: fullSamples / sr };
+    }
+
+    function cutTimelineClipsAtSecJs(clips, cutSec) {
+      const layout = getTimelineLayoutJs(clips);
+      const targetSpan = layout.spans.find((sp) => cutSec > sp.startSec + 0.025 && cutSec < sp.endSec - 0.025);
+      if (!targetSpan) return { clips, didCut: false };
+      const clip = targetSpan.clip;
+      const sr = clip.sampleRate || layout.sampleRate || 48000;
+      const clipLen = clip.channels?.[0]?.length || 0;
+      const localCutSample = Math.round((cutSec - targetSpan.startSec) * sr);
+      if (localCutSample <= Math.round(0.02 * sr) || localCutSample >= clipLen - Math.round(0.02 * sr)) {
+        return { clips, didCut: false };
+      }
+
+      const ch0 = clip.channels[0];
+      let bestCut = localCutSample;
+      if (ch0) {
+        let minAbs = Math.abs(ch0[localCutSample]);
+        const lo = Math.max(1, localCutSample - 128);
+        const hi = Math.min(clipLen - 2, localCutSample + 128);
+        for (let i = lo; i <= hi; i++) {
+          if ((ch0[i - 1] <= 0 && ch0[i] >= 0) || (ch0[i - 1] >= 0 && ch0[i] <= 0)) {
+            bestCut = i;
+            break;
+          }
+          const av = Math.abs(ch0[i]);
+          if (av < minAbs) {
+            minAbs = av;
+            bestCut = i;
+          }
+        }
+      }
+
+      const leftChannels = clip.channels.map((ch) => ch.slice(0, bestCut));
+      const rightChannels = clip.channels.map((ch) => ch.slice(bestCut));
+      const leftDur = bestCut / sr;
+      const rightDur = (clipLen - bestCut) / sr;
+      const leftClip = {
+        id: `${clip.id}_L_${Date.now().toString(36)}`,
+        channels: leftChannels,
+        sampleRate: sr,
+        fadeInSec: Math.min(clip.fadeInSec || 0, leftDur * 0.9),
+        fadeOutSec: 0,
+        crossfadeInSec: clip.crossfadeInSec || 0,
+        crossfadeOffsetSec: clip.crossfadeOffsetSec || 0,
+      };
+      const rightClip = {
+        id: `${clip.id}_R_${Date.now().toString(36)}`,
+        channels: rightChannels,
+        sampleRate: sr,
+        fadeInSec: 0,
+        fadeOutSec: Math.min(clip.fadeOutSec || 0, rightDur * 0.9),
+        crossfadeInSec: 0,
+        crossfadeOffsetSec: 0,
+      };
+      const next = clips.slice();
+      next.splice(targetSpan.clipIndex, 1, leftClip, rightClip);
+      return { clips: next, didCut: true };
+    }
+
+    function deleteTimelineClipAtIndexJs(clips, clipIndex) {
+      if (clipIndex < 0 || clipIndex >= clips.length) return clips;
+      const next = clips.filter((_, idx) => idx !== clipIndex).map((c) => cloneTimelineClipJs(c, false));
+      if (next.length > 0 && clipIndex === 0) {
+        next[0].crossfadeInSec = 0;
+        next[0].crossfadeOffsetSec = 0;
+      } else if (next[clipIndex]) {
+        next[clipIndex].crossfadeInSec = 0;
+        next[clipIndex].crossfadeOffsetSec = 0;
+      }
+      return next;
+    }
+
+    function computeLocalSmartCrossfadeJs(leftClip, rightClip) {
+      const sr = leftClip.sampleRate || 48000;
+      const lCh = leftClip.channels?.[0];
+      const rCh = rightClip.channels?.[0];
+      const lLen = lCh?.length || 0;
+      const rLen = rCh?.length || 0;
+      const maxSafe = Math.max(0.015, Math.min((lLen / sr) * 0.42, (rLen / sr) * 0.42, 0.45));
+      const win = Math.min(Math.round(sr * 0.08), lLen, rLen);
+      let lEnergy = 0;
+      let rEnergy = 0;
+      let lFlux = 0;
+      let rFlux = 0;
+      for (let i = 1; i < win; i++) {
+        const ls = lCh[lLen - win + i] || 0;
+        const rs = rCh[i] || 0;
+        lEnergy += ls * ls;
+        rEnergy += rs * rs;
+        lFlux += Math.abs(ls - (lCh[lLen - win + i - 1] || 0));
+        rFlux += Math.abs(rs - (rCh[i - 1] || 0));
+      }
+      const rmsAvg = Math.sqrt((lEnergy + rEnergy) / Math.max(1, 2 * win));
+      const fluxAvg = (lFlux + rFlux) / Math.max(1, 2 * win);
+      const rawRec = fluxAvg > rmsAvg * 0.45 ? 0.055 : rmsAvg > 0.08 ? 0.18 : 0.14;
+      const durationSec = Math.max(0.015, Math.min(maxSafe, rawRec));
+      const offsetRatio = Math.max(-0.25, Math.min(0.25, (lEnergy - rEnergy) * 0.5));
+      return { durationSec: Number(durationSec.toFixed(3)), offsetRatio: Number(offsetRatio.toFixed(3)) };
+    }
+
+    function buildInternalAudioCaptureFallbackStreamJs() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return typeof MediaStream !== "undefined" ? new MediaStream() : {};
+      const ctx = new AudioCtx();
+      const dest = ctx.createMediaStreamDestination();
+      if (typeof document !== "undefined") {
+        const els = Array.from(document.querySelectorAll("audio"));
+        for (const aEl of els) {
+          try {
+            const capFn = aEl.captureStream || aEl.mozCaptureStream;
+            if (typeof capFn === "function") {
+              const cap = capFn.call(aEl);
+              if (cap && cap.getAudioTracks().length > 0) {
+                ctx.createMediaStreamSource(cap).connect(dest);
+              }
+            }
+          } catch {}
+        }
+      }
+      const osc = ctx.createOscillator();
+      const zero = ctx.createGain();
+      zero.gain.value = 0;
+      osc.connect(zero);
+      zero.connect(dest);
+      osc.start();
+      return dest.stream;
+    }
+
+    async function acquirePermissiveMicStreamJs() {
+      const legacyGum = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia;
+      const tryGum = async (constraints) => {
+        try {
+          if (navigator.mediaDevices?.getUserMedia) return await navigator.mediaDevices.getUserMedia(constraints);
+          if (legacyGum) return await new Promise((res, rej) => legacyGum.call(navigator, constraints, res, rej));
+        } catch {
+          return null;
+        }
+        return null;
+      };
+      let stream = await tryGum({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 } },
+      });
+      if (stream && stream.getAudioTracks().length > 0) return { stream };
+      stream = await tryGum({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      if (stream && stream.getAudioTracks().length > 0) return { stream };
+      stream = await tryGum({ audio: true });
+      if (stream && stream.getAudioTracks().length > 0) return { stream };
+      try {
+        const devs = await navigator.mediaDevices?.enumerateDevices?.();
+        const inputs = (devs || []).filter((d) => d.kind === "audioinput" && d.deviceId);
+        for (const dev of inputs) {
+          const ds = await tryGum({ audio: { deviceId: { ideal: dev.deviceId } } });
+          if (ds && ds.getAudioTracks().length > 0) return { stream: ds };
+        }
+      } catch {}
+      return { stream: buildInternalAudioCaptureFallbackStreamJs(), isFallbackCarrier: true };
+    }
+
+    async function acquirePermissiveScreenAudioStreamJs() {
+      const stopVid = (s) => s.getVideoTracks?.().forEach((vt) => { try { vt.stop(); } catch {} });
+      if (navigator.mediaDevices?.getDisplayMedia) {
+        const tries = [
+          { video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: "include", surfaceSwitching: "include" },
+          { video: true, audio: true },
+          { audio: true },
+        ];
+        for (const opts of tries) {
+          try {
+            const ds = await navigator.mediaDevices.getDisplayMedia(opts);
+            stopVid(ds);
+            if (ds.getAudioTracks().length > 0) return { stream: ds };
+          } catch {}
+        }
+      }
+      try {
+        const devs = await navigator.mediaDevices?.enumerateDevices?.();
+        const inputs = (devs || []).filter((d) => d.kind === "audioinput");
+        const rx = /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal/i;
+        inputs.sort((a, b) => (rx.test(b.label) ? 1 : 0) - (rx.test(a.label) ? 1 : 0));
+        for (const dev of inputs) {
+          try {
+            const s = await navigator.mediaDevices.getUserMedia({
+              audio: dev.deviceId ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true,
+            });
+            if (s && s.getAudioTracks().length > 0) return { stream: s };
+          } catch {}
+        }
+      } catch {}
+      try {
+        if (navigator.mediaDevices?.getUserMedia) {
+          const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (s && s.getAudioTracks().length > 0) return { stream: s };
+        }
+      } catch {}
+      return { stream: buildInternalAudioCaptureFallbackStreamJs(), isFallbackCarrier: true };
     }
 
     function encodeLosslessWav24Js(channelData, sampleRate, startSample, endSample) {
@@ -6760,6 +7219,65 @@
       return new Blob([u8], { type: "audio/wav" });
     }
 
+    function captureRecSnapshotJs() {
+      const rec = state.refRecorder;
+      return cloneTimelineSnapshotJs({
+        clips: rec.clips,
+        trimStartSec: rec.trimStartSec,
+        trimEndSec: rec.trimEndSec,
+        playheadSec: rec.playheadSec,
+        insertSample: rec.insertSample,
+        selectedClipIndex: rec.selectedClipIndex,
+      });
+    }
+
+    function pushRecUndoSnapshotJs(snap) {
+      const rec = state.refRecorder;
+      const targetSnap = snap ? cloneTimelineSnapshotJs(snap) : captureRecSnapshotJs();
+      rec.undoStack = [...(rec.undoStack || []).slice(-49), targetSnap];
+      rec.redoStack = [];
+    }
+
+    function applyRecSnapshotJs(snap) {
+      const rec = state.refRecorder;
+      rec.clips = (snap.clips || []).map((c) => cloneTimelineClipJs(c, false));
+      const layout = getTimelineLayoutJs(rec.clips);
+      const dur = layout.totalDurationSec;
+      rec.sampleRate = layout.sampleRate || rec.sampleRate || 48000;
+      rec.trimStartSec = Math.max(0, Math.min(dur, Number(snap.trimStartSec) || 0));
+      rec.trimEndSec = Math.max(rec.trimStartSec, Math.min(dur, Number(snap.trimEndSec) || dur));
+      rec.playheadSec = Math.max(0, Math.min(dur, Number(snap.playheadSec) || 0));
+      rec.insertSample = Math.max(0, Math.min(layout.totalSamples, Math.floor(Number(snap.insertSample) || 0)));
+      rec.selectedClipIndex =
+        snap.selectedClipIndex !== null && snap.selectedClipIndex < rec.clips.length
+          ? snap.selectedClipIndex
+          : null;
+      rec.phase = dur > 0.02 ? "paused" : "idle";
+      const viewSpan = dur > 0 ? dur / Math.max(1, rec.zoom || 1) : 0;
+      const maxStart = Math.max(0, dur - viewSpan);
+      if ((rec.viewStartSec || 0) > maxStart) rec.viewStartSec = maxStart;
+      syncRefRecorderUi();
+    }
+
+    function syncRecLayoutJs(opts = {}) {
+      const rec = state.refRecorder;
+      const layout = getTimelineLayoutJs(rec.clips);
+      const dur = layout.totalDurationSec;
+      rec.sampleRate = layout.sampleRate || rec.sampleRate || 48000;
+      if (opts.resetTrimToEnd || rec.trimEndSec <= 0 || rec.trimEndSec > dur) rec.trimEndSec = dur;
+      if (rec.trimStartSec >= rec.trimEndSec && dur > 0.05) rec.trimStartSec = 0;
+      if (opts.clampPlayhead && rec.playheadSec > dur) rec.playheadSec = dur;
+      const viewSpan = dur > 0 ? dur / Math.max(1, rec.zoom || 1) : 0;
+      const maxStart = Math.max(0, dur - viewSpan);
+      if ((rec.viewStartSec || 0) > maxStart) rec.viewStartSec = maxStart;
+    }
+
+    function hideRefRecContextMenu() {
+      const rec = state.refRecorder;
+      if (rec) rec.contextMenu = null;
+      el("refRecContextMenu")?.classList.add("hidden");
+    }
+
     function stopRefRecPlayback(seekSec) {
       const rec = state.refRecorder;
       if (rec.playSource) {
@@ -6774,7 +7292,8 @@
       }
       rec.isPlaying = false;
       if (typeof seekSec === "number" && Number.isFinite(seekSec)) {
-        rec.playheadSec = Math.max(0, Math.min(rec.totalSamples / (rec.sampleRate || 48000), seekSec));
+        const dur = getTimelineLayoutJs(rec.clips).totalDurationSec;
+        rec.playheadSec = Math.max(0, Math.min(dur, seekSec));
       }
       syncRefRecorderUi();
     }
@@ -6830,14 +7349,24 @@
       rec.isPlaying = false;
       rec.screenAudioArmed = false;
       rec.activeCaptureMode = "mic";
-      rec.channels = [];
-      rec.totalSamples = 0;
+      rec.editingRefId = null;
+      rec.editingFileName = null;
+      rec.clips = [];
+      rec.activeTakeChannels = [];
+      rec.activeTakeSamples = 0;
       rec.insertSample = 0;
       rec.lastTakeStartSample = 0;
       rec.trimStartSec = 0;
       rec.trimEndSec = 0;
       rec.playheadSec = 0;
-      rec.draggingTrim = null;
+      rec.zoom = 1;
+      rec.viewStartSec = 0;
+      rec.selectedClipIndex = null;
+      rec.undoStack = [];
+      rec.redoStack = [];
+      rec.dragState = null;
+      rec.dragMoved = false;
+      hideRefRecContextMenu();
       if (closeCard) {
         rec.open = false;
         rec.chooserOpen = false;
@@ -6855,7 +7384,7 @@
       const rec = state.refRecorder;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const cssW = Math.max(160, canvas.clientWidth || 240);
-      const cssH = Math.max(48, canvas.clientHeight || 64);
+      const cssH = Math.max(48, canvas.clientHeight || 68);
       if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
@@ -6883,55 +7412,192 @@
       ctx.lineTo(cssW, midY);
       ctx.stroke();
 
-      const total = rec.totalSamples || 0;
-      const sr = rec.sampleRate || 48000;
-      const dur = total / sr;
-      if (total > 0 && rec.channels.length > 0 && dur > 0) {
-        const cols = Math.max(40, Math.floor(cssW));
-        const c0 = rec.channels[0];
-        const c1 = rec.channels.length > 1 ? rec.channels[1] : null;
-        const sPerCol = total / cols;
-        const tStartX = (rec.trimStartSec / dur) * cssW;
-        const tEndX = (rec.trimEndSec / dur) * cssW;
-        for (let b = 0; b < cols; b++) {
-          const s0 = Math.floor(b * sPerCol);
-          const s1 = Math.min(total, Math.max(s0 + 1, Math.floor((b + 1) * sPerCol)));
-          const stride = Math.max(1, Math.floor((s1 - s0) / 64));
-          let pk = 0;
-          for (let i = s0; i < s1; i += stride) {
-            const v0 = c0 ? Math.abs(c0[i]) : 0;
-            const v1 = c1 ? Math.abs(c1[i]) : 0;
-            if (v0 > pk) pk = v0;
-            if (v1 > pk) pk = v1;
+      const layout = getTimelineLayoutJs(rec.clips);
+      const dur = layout.totalDurationSec;
+      const sr = layout.sampleRate || rec.sampleRate || 48000;
+      if (dur > 0 && layout.spans.length > 0) {
+        const curZoom = Math.max(1, rec.zoom || 1);
+        const viewSpan = dur / curZoom;
+        const vStart = Math.max(0, Math.min(dur - viewSpan, rec.viewStartSec || 0));
+        const vEnd = vStart + viewSpan;
+        const secToX = (s) => ((s - vStart) / Math.max(1e-6, viewSpan)) * cssW;
+
+        for (const span of layout.spans) {
+          if (span.endSec < vStart || span.startSec > vEnd) continue;
+          const cX0 = Math.max(0, secToX(span.startSec));
+          const cX1 = Math.min(cssW, secToX(span.endSec));
+          const cW = Math.max(1, cX1 - cX0);
+          const isSel = rec.selectedClipIndex === span.clipIndex;
+
+          ctx.fillStyle = isSel ? "rgba(59, 130, 246, 0.14)" : "rgba(255, 255, 255, 0.025)";
+          ctx.fillRect(cX0, 0, cW, cssH);
+
+          const visStartSec = Math.max(span.startSec, vStart);
+          const visEndSec = Math.min(span.endSec, vEnd);
+          const clipLen = span.clip.channels?.[0]?.length || 0;
+          const localStart = Math.max(0, Math.floor((visStartSec - span.startSec) * sr));
+          const localEnd = Math.min(clipLen, Math.ceil((visEndSec - span.startSec) * sr));
+          const visX0 = secToX(visStartSec);
+          const visX1 = secToX(visEndSec);
+          const cols = Math.max(2, Math.floor(visX1 - visX0));
+          const c0 = span.clip.channels?.[0];
+          const c1 = span.clip.channels?.length > 1 ? span.clip.channels[1] : null;
+          if (clipLen > 0 && localEnd > localStart && c0) {
+            const sPerCol = (localEnd - localStart) / cols;
+            for (let b = 0; b < cols; b++) {
+              const s0 = localStart + Math.floor(b * sPerCol);
+              const s1 = Math.min(localEnd, Math.max(s0 + 1, localStart + Math.floor((b + 1) * sPerCol)));
+              const stride = Math.max(1, Math.floor((s1 - s0) / 64));
+              let pk = 0;
+              for (let i = s0; i < s1; i += stride) {
+                const v0 = Math.abs(c0[i]);
+                const v1 = c1 ? Math.abs(c1[i]) : 0;
+                if (v0 > pk) pk = v0;
+                if (v1 > pk) pk = v1;
+              }
+              const px = visX0 + (b / cols) * (visX1 - visX0);
+              const tSec = visStartSec + ((b + 0.5) / cols) * (visEndSec - visStartSec);
+              const localSec = tSec - span.startSec;
+              if (span.clip.fadeInSec > 0 && localSec < span.clip.fadeInSec) {
+                pk *= equalPowerGainJs(localSec / span.clip.fadeInSec, "in");
+              }
+              const rem = span.rawDurSec - localSec;
+              if (span.clip.fadeOutSec > 0 && rem < span.clip.fadeOutSec) {
+                pk *= equalPowerGainJs(Math.max(0, rem) / span.clip.fadeOutSec, "in");
+              }
+              const barH = Math.max(1.5, Math.min(1, pk) * (cssH - 12));
+              const inKeep = tSec >= rec.trimStartSec - 0.001 && tSec <= (rec.trimEndSec || dur) + 0.001;
+              ctx.fillStyle = !inKeep ? "#3f3f46" : isSel ? "#bfdbfe" : "#93c5fd";
+              ctx.fillRect(px, midY - barH / 2, Math.max(1, (visX1 - visX0) / cols - 0.25), barH);
+            }
           }
-          const px = (b / cols) * cssW;
-          const barH = Math.max(1.5, Math.min(1, pk) * (cssH - 10));
-          ctx.fillStyle = px >= tStartX - 0.5 && px <= tEndX + 0.5 ? "#93c5fd" : "#3f3f46";
-          ctx.fillRect(px, midY - barH / 2, Math.max(1, cssW / cols - 0.3), barH);
+
+          if ((span.clip.fadeInSec || 0) > 0.002) {
+            const fStart = secToX(span.startSec);
+            const fEnd = secToX(Math.min(span.endSec, span.startSec + span.clip.fadeInSec));
+            if (fEnd > 0 && fStart < cssW) {
+              ctx.fillStyle = "rgba(0,0,0,0.38)";
+              ctx.beginPath();
+              ctx.moveTo(fStart, 0);
+              ctx.lineTo(fEnd, 0);
+              ctx.lineTo(fStart, cssH);
+              ctx.closePath();
+              ctx.fill();
+              ctx.strokeStyle = "#fbbf24";
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(fStart, cssH);
+              ctx.quadraticCurveTo(fStart + (fEnd - fStart) * 0.35, cssH * 0.28, fEnd, 1);
+              ctx.stroke();
+            }
+          }
+          if ((span.clip.fadeOutSec || 0) > 0.002) {
+            const fStart = secToX(Math.max(span.startSec, span.endSec - span.clip.fadeOutSec));
+            const fEnd = secToX(span.endSec);
+            if (fEnd > 0 && fStart < cssW) {
+              ctx.fillStyle = "rgba(0,0,0,0.38)";
+              ctx.beginPath();
+              ctx.moveTo(fStart, 0);
+              ctx.lineTo(fEnd, 0);
+              ctx.lineTo(fEnd, cssH);
+              ctx.closePath();
+              ctx.fill();
+              ctx.strokeStyle = "#fbbf24";
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(fStart, 1);
+              ctx.quadraticCurveTo(fStart + (fEnd - fStart) * 0.65, cssH * 0.28, fEnd, cssH);
+              ctx.stroke();
+            }
+          }
+          if (rec.phase !== "recording" && cW >= 18) {
+            const tlX = secToX(span.startSec + (span.clip.fadeInSec || 0));
+            const trX = secToX(span.endSec - (span.clip.fadeOutSec || 0));
+            ctx.fillStyle = "#e4e4e7";
+            if (tlX >= -6 && tlX <= cssW + 6) ctx.fillRect(Math.max(0, tlX - 3), 0, 6, 6);
+            if (trX >= -6 && trX <= cssW + 6) ctx.fillRect(Math.min(cssW - 6, trX - 3), 0, 6, 6);
+          }
         }
+
+        for (const b of layout.boundaries) {
+          if (b.crossfadeInSec > 0) {
+            const x0 = secToX(b.xfadeStartSec);
+            const x1 = secToX(b.xfadeEndSec);
+            const xC = secToX(b.cutSec);
+            if (x1 >= -2 && x0 <= cssW + 2) {
+              ctx.fillStyle = "rgba(251, 191, 36, 0.14)";
+              ctx.fillRect(x0, 0, Math.max(2, x1 - x0), cssH);
+              ctx.strokeStyle = "#fbbf24";
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.moveTo(x0, 2);
+              ctx.quadraticCurveTo((x0 + x1) * 0.5, cssH * 0.35, x1, cssH - 2);
+              ctx.stroke();
+              ctx.strokeStyle = "#60a5fa";
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.moveTo(x0, cssH - 2);
+              ctx.quadraticCurveTo((x0 + x1) * 0.5, cssH * 0.35, x1, 2);
+              ctx.stroke();
+              ctx.fillStyle = "#fbbf24";
+              ctx.fillRect(x0 - 2.5, cssH - 7, 5, 7);
+              ctx.fillRect(x1 - 2.5, cssH - 7, 5, 7);
+              ctx.fillRect(xC - 3, midY - 3, 6, 6);
+            }
+          } else {
+            const cutX = secToX(b.cutSec);
+            if (cutX >= -2 && cutX <= cssW + 2) {
+              ctx.strokeStyle = "#f59e0b";
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.moveTo(cutX, 0);
+              ctx.lineTo(cutX, cssH);
+              ctx.stroke();
+            }
+          }
+        }
+
+        const tStartX = secToX(rec.trimStartSec);
+        const tEndX = secToX(rec.trimEndSec || dur);
         if (tStartX > 0.5) {
-          ctx.fillStyle = "rgba(0,0,0,0.52)";
-          ctx.fillRect(0, 0, tStartX, cssH);
+          ctx.fillStyle = "rgba(0,0,0,0.56)";
+          ctx.fillRect(0, 0, Math.min(cssW, tStartX), cssH);
         }
         if (tEndX < cssW - 0.5) {
-          ctx.fillStyle = "rgba(0,0,0,0.52)";
-          ctx.fillRect(tEndX, 0, cssW - tEndX, cssH);
+          const rx = Math.max(0, tEndX);
+          ctx.fillStyle = "rgba(0,0,0,0.56)";
+          ctx.fillRect(rx, 0, cssW - rx, cssH);
         }
-        const playX = Math.max(0, Math.min(cssW - 1, (rec.playheadSec / dur) * cssW));
-        ctx.strokeStyle = rec.phase === "recording" ? "#ef4444" : "#f4f3ef";
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(playX, 0);
-        ctx.lineTo(playX, cssH);
-        ctx.stroke();
+        const playX = secToX(rec.playheadSec);
+        if (playX >= -2 && playX <= cssW + 2) {
+          ctx.strokeStyle = rec.phase === "recording" ? "#ef4444" : "#f4f3ef";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(Math.max(0, Math.min(cssW - 1, playX)), 0);
+          ctx.lineTo(Math.max(0, Math.min(cssW - 1, playX)), cssH);
+          ctx.stroke();
+        }
+        if (rec.phase === "paused") {
+          const insX = secToX(rec.insertSample / sr);
+          if (Math.abs(insX - playX) > 2 && insX >= -2 && insX <= cssW + 2) {
+            ctx.strokeStyle = "rgba(239,68,68,0.85)";
+            ctx.setLineDash([3, 2]);
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.moveTo(insX, 0);
+            ctx.lineTo(insX, cssH);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
       }
       ctx.restore();
     }
 
     function syncRefRecorderUi() {
       const rec = state.refRecorder;
-      const sr = rec.sampleRate || 48000;
-      const dur = rec.totalSamples / sr;
+      const layout = getTimelineLayoutJs(rec.clips);
+      const dur = layout.totalDurationSec;
       const hasAudio = dur > 0.02;
 
       const dot = el("refRecDot");
@@ -6943,26 +7609,53 @@
       if (clock) {
         clock.textContent = `${fmtRecClock(rec.phase === "recording" ? dur : rec.playheadSec)} / ${fmtRecClock(dur)}`;
       }
+      const zoomResetBtn = el("btnRefRecZoomReset");
+      if (zoomResetBtn) {
+        const showZoom = (rec.zoom || 1) > 1.05;
+        zoomResetBtn.classList.toggle("hidden", !showZoom);
+        zoomResetBtn.textContent = `${Number(rec.zoom || 1).toFixed(1)}x`;
+      }
+      const undoBtn = el("btnRefRecUndo");
+      const redoBtn = el("btnRefRecRedo");
+      if (undoBtn) undoBtn.disabled = rec.phase === "recording" || !(rec.undoStack && rec.undoStack.length > 0);
+      if (redoBtn) redoBtn.disabled = rec.phase === "recording" || !(rec.redoStack && rec.redoStack.length > 0);
+
       el("refRecScreenTag")?.classList.toggle("hidden", !rec.screenAudioArmed);
       el("refRecEmptyHint")?.classList.toggle("hidden", hasAudio || rec.phase === "recording");
       el("refRecWaveWrap")?.classList.toggle("clickable", hasAudio && rec.phase !== "recording");
+
+      const viewSpan = hasAudio ? dur / Math.max(1, rec.zoom || 1) : 0;
+      const clampedViewStart = hasAudio ? Math.max(0, Math.min(dur - viewSpan, rec.viewStartSec || 0)) : 0;
+      const zoomPan = el("refRecZoomPan");
+      if (zoomPan) {
+        const showPan = hasAudio && (rec.zoom || 1) > 1.05 && dur > viewSpan;
+        zoomPan.classList.toggle("hidden", !showPan);
+        if (showPan) {
+          zoomPan.min = "0";
+          zoomPan.max = String(Math.max(0.01, dur - viewSpan));
+          zoomPan.value = String(clampedViewStart);
+        }
+      }
 
       const trimStartEl = el("refRecTrimStartHandle");
       const trimEndEl = el("refRecTrimEndHandle");
       const trimMeta = el("refRecTrimMeta");
       const showTrim = hasAudio && rec.phase !== "recording";
-      trimStartEl?.classList.toggle("hidden", !showTrim);
-      trimEndEl?.classList.toggle("hidden", !showTrim);
-      trimMeta?.classList.toggle("hidden", !hasAudio);
       if (hasAudio && trimStartEl && trimEndEl) {
-        const lp = Math.max(0, Math.min(100, (rec.trimStartSec / dur) * 100));
-        const rp = Math.max(lp, Math.min(100, ((rec.trimEndSec || dur) / dur) * 100));
+        const lp = ((rec.trimStartSec - clampedViewStart) / Math.max(1e-6, viewSpan)) * 100;
+        const rp = (((rec.trimEndSec || dur) - clampedViewStart) / Math.max(1e-6, viewSpan)) * 100;
+        trimStartEl.classList.toggle("hidden", !showTrim || lp < -2 || lp > 102);
+        trimEndEl.classList.toggle("hidden", !showTrim || rp < -2 || rp > 102);
         trimStartEl.style.left = `${lp}%`;
         trimEndEl.style.left = `${rp}%`;
         const kept = Math.max(0, (rec.trimEndSec || dur) - rec.trimStartSec);
         if (el("refRecTrimKept")) el("refRecTrimKept").textContent = `Kept: ${fmtRecClock(kept)}`;
         if (el("refRecTrimRange")) el("refRecTrimRange").textContent = `${fmtRecClock(rec.trimStartSec)}–${fmtRecClock(rec.trimEndSec || dur)}`;
+      } else {
+        trimStartEl?.classList.add("hidden");
+        trimEndEl?.classList.add("hidden");
       }
+      trimMeta?.classList.toggle("hidden", !hasAudio);
 
       const punchBtn = el("btnRefRecPunch");
       if (punchBtn) punchBtn.classList.toggle("hidden", rec.phase !== "paused");
@@ -6973,9 +7666,7 @@
         screenBtn.classList.toggle("is-armed", rec.screenAudioArmed);
         screenBtn.setAttribute("aria-pressed", String(rec.screenAudioArmed));
       }
-      if (screenCircle) {
-        screenCircle.setAttribute("fill", rec.screenAudioArmed ? "#ef4444" : "#52525b");
-      }
+      if (screenCircle) screenCircle.setAttribute("fill", rec.screenAudioArmed ? "#ef4444" : "#52525b");
 
       const centerBtn = el("btnRefRecCenter");
       if (centerBtn) {
@@ -7014,6 +7705,89 @@
       }
     }
 
+    function handleRefRecUndo() {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording" || !rec.undoStack?.length) return;
+      stopRefRecPlayback();
+      hideRefRecContextMenu();
+      const curr = captureRecSnapshotJs();
+      const prev = rec.undoStack[rec.undoStack.length - 1];
+      rec.undoStack = rec.undoStack.slice(0, -1);
+      rec.redoStack = [...(rec.redoStack || []).slice(-49), curr];
+      applyRecSnapshotJs(prev);
+    }
+
+    function handleRefRecRedo() {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording" || !rec.redoStack?.length) return;
+      stopRefRecPlayback();
+      hideRefRecContextMenu();
+      const curr = captureRecSnapshotJs();
+      const next = rec.redoStack[rec.redoStack.length - 1];
+      rec.redoStack = rec.redoStack.slice(0, -1);
+      rec.undoStack = [...(rec.undoStack || []).slice(-49), curr];
+      applyRecSnapshotJs(next);
+    }
+
+    function executeRefRecCutAt(cutSec) {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording") return;
+      stopRefRecPlayback();
+      const prevSnap = captureRecSnapshotJs();
+      const res = cutTimelineClipsAtSecJs(rec.clips, cutSec);
+      if (!res.didCut) return;
+      pushRecUndoSnapshotJs(prevSnap);
+      rec.clips = res.clips;
+      syncRecLayoutJs();
+      hideRefRecContextMenu();
+      syncRefRecorderUi();
+    }
+
+    function executeRefRecDeleteClip(clipIdx) {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording" || clipIdx === null || clipIdx < 0 || clipIdx >= rec.clips.length) return;
+      stopRefRecPlayback();
+      const prevSnap = captureRecSnapshotJs();
+      const nextClips = deleteTimelineClipAtIndexJs(rec.clips, clipIdx);
+      pushRecUndoSnapshotJs(prevSnap);
+      rec.clips = nextClips;
+      rec.selectedClipIndex = null;
+      const nextLayout = getTimelineLayoutJs(nextClips);
+      const dur = nextLayout.totalDurationSec;
+      rec.trimStartSec = Math.min(rec.trimStartSec, dur);
+      rec.trimEndSec = dur;
+      rec.playheadSec = Math.min(rec.playheadSec, dur);
+      rec.insertSample = Math.min(rec.insertSample, nextLayout.totalSamples);
+      rec.phase = nextClips.length === 0 ? "idle" : "paused";
+      hideRefRecContextMenu();
+      syncRecLayoutJs({ resetTrimToEnd: true, clampPlayhead: true });
+      syncRefRecorderUi();
+    }
+
+    function executeRefRecCrossfade(boundaryIndex) {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording") return;
+      const leftClip = rec.clips[boundaryIndex];
+      const rightClip = rec.clips[boundaryIndex + 1];
+      if (!leftClip || !rightClip) return;
+      stopRefRecPlayback();
+      hideRefRecContextMenu();
+      const prevSnap = captureRecSnapshotJs();
+      const smart = computeLocalSmartCrossfadeJs(leftClip, rightClip);
+      pushRecUndoSnapshotJs(prevSnap);
+      rec.clips = rec.clips.map((c, idx) =>
+        idx === boundaryIndex + 1
+          ? {
+              ...c,
+              crossfadeInSec: smart.durationSec,
+              crossfadeOffsetSec: Number((smart.durationSec * smart.offsetRatio).toFixed(4)),
+            }
+          : c
+      );
+      syncRecLayoutJs({ resetTrimToEnd: true, clampPlayhead: true });
+      syncRefRecorderUi();
+    }
+
     function stopRefRecRecordingTemporarily() {
       const rec = state.refRecorder;
       if (rec.phase !== "recording") return;
@@ -7028,11 +7802,10 @@
       }
       rec.phase = "paused";
       const sr = rec.sampleRate || 48000;
-      const totalDur = rec.totalSamples / sr;
+      const layout = getTimelineLayoutJs(rec.clips);
+      const totalDur = layout.totalDurationSec;
       rec.playheadSec = Math.max(0, Math.min(totalDur, rec.lastTakeStartSample / sr));
-      if (rec.trimEndSec <= 0 || rec.trimEndSec > totalDur) {
-        rec.trimEndSec = totalDur;
-      }
+      if (rec.trimEndSec <= 0 || rec.trimEndSec > totalDur) rec.trimEndSec = totalDur;
       syncRefRecorderUi();
     }
 
@@ -7040,6 +7813,7 @@
       const rec = state.refRecorder;
       if (rec.phase === "recording") return;
       setRefRecError("");
+      hideRefRecContextMenu();
       stopRefRecPlayback();
 
       const srInit = rec.sampleRate || 48000;
@@ -7055,41 +7829,21 @@
           if (liveScreen && rec.screenStream) {
             stream = rec.screenStream;
           } else {
-            if (!navigator.mediaDevices?.getDisplayMedia) {
-              throw new Error("Screen audio capture is not supported.");
-            }
-            const dStream = await navigator.mediaDevices.getDisplayMedia({
-              video: true,
-              audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-            });
-            dStream.getVideoTracks().forEach((vt) => { try { vt.stop(); } catch {} });
-            if (dStream.getAudioTracks().length === 0) {
-              throw new Error('No screen audio shared. Enable "Share audio" when picking screen/tab.');
-            }
-            dStream.getAudioTracks().forEach((at) => {
+            const cap = await acquirePermissiveScreenAudioStreamJs();
+            stream = cap.stream;
+            stream.getAudioTracks().forEach((at) => {
               at.onended = () => {
                 if (rec.phase === "recording" && rec.activeCaptureMode === "screen") {
                   stopRefRecRecordingTemporarily();
                 }
               };
             });
-            rec.screenStream = dStream;
-            stream = dStream;
+            rec.screenStream = stream;
           }
           rec.activeCaptureMode = "screen";
         } else {
-          if (!navigator.mediaDevices?.getUserMedia) {
-            throw new Error("Microphone recording is unavailable.");
-          }
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-              channelCount: { ideal: 2 },
-              sampleRate: { ideal: 48000 },
-            },
-          });
+          const cap = await acquirePermissiveMicStreamJs();
+          stream = cap.stream;
           rec.micStream = stream;
           rec.activeCaptureMode = "mic";
         }
@@ -7100,12 +7854,24 @@
           rec.recCtx = new AudioCtx({ latencyHint: "interactive" });
         }
         if (rec.recCtx.state === "suspended") await rec.recCtx.resume().catch(() => {});
-        if (rec.totalSamples === 0) rec.sampleRate = rec.recCtx.sampleRate || 48000;
+
+        if (rec.clips.length > 0) {
+          pushRecUndoSnapshotJs();
+          const rendered = renderTimelineToChannelsJs(rec.clips);
+          rec.activeTakeChannels = rendered.channels.map((ch) => new Float32Array(ch));
+          rec.activeTakeSamples = rendered.totalSamples;
+          rec.sampleRate = rendered.sampleRate || rec.recCtx.sampleRate || 48000;
+        } else {
+          rec.sampleRate = rec.recCtx.sampleRate || 48000;
+          rec.activeTakeChannels = [];
+          rec.activeTakeSamples = 0;
+        }
 
         const sr = rec.sampleRate || 48000;
         const maxSamples = sr * MAX_REC_SEC;
-        const audioOnly = new MediaStream(stream.getAudioTracks());
-        const chNum = Math.min(2, Math.max(1, stream.getAudioTracks()[0]?.getSettings?.().channelCount || 2));
+        const audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+        const audioOnly = audioTracks.length > 0 ? new MediaStream(audioTracks) : stream;
+        const chNum = Math.min(2, Math.max(1, audioTracks[0]?.getSettings?.().channelCount || 2));
 
         disconnectRefRecNodes();
         const src = rec.recCtx.createMediaStreamSource(audioOnly);
@@ -7114,7 +7880,8 @@
         zeroGain.gain.value = 0;
 
         rec.lastTakeStartSample = rec.insertSample;
-        const prevAtEnd = rec.totalSamples === 0 || Math.abs(rec.trimEndSec - rec.totalSamples / sr) < 0.08;
+        const prevAtEnd = rec.activeTakeSamples === 0 || Math.abs(rec.trimEndSec - rec.activeTakeSamples / sr) < 0.08;
+        const activeClipId = `clip_${Date.now().toString(36)}`;
 
         proc.onaudioprocess = (ev) => {
           if (rec.phase !== "recording") return;
@@ -7123,18 +7890,29 @@
           const chunkLen = inBuf.length;
           const safeIns = Math.max(0, Math.min(maxSamples, rec.insertSample));
           const copyLen = Math.min(chunkLen, Math.max(0, maxSamples - safeIns));
-          const newTotal = Math.max(rec.totalSamples, safeIns + copyLen);
+          const newTotal = Math.max(rec.activeTakeSamples, safeIns + copyLen);
           const nextChannels = [];
           for (let c = 0; c < nCh; c++) {
             const dst = new Float32Array(newTotal);
-            const oldCh = rec.channels[c] || rec.channels[0];
-            if (oldCh && rec.totalSamples > 0) dst.set(oldCh.subarray(0, rec.totalSamples), 0);
+            const oldCh = rec.activeTakeChannels[c] || rec.activeTakeChannels[0];
+            if (oldCh && rec.activeTakeSamples > 0) dst.set(oldCh.subarray(0, rec.activeTakeSamples), 0);
             dst.set(inBuf.getChannelData(c).subarray(0, copyLen), safeIns);
             nextChannels.push(dst);
           }
-          rec.channels = nextChannels;
+          rec.activeTakeChannels = nextChannels;
+          rec.activeTakeSamples = newTotal;
           rec.insertSample = safeIns + copyLen;
-          rec.totalSamples = newTotal;
+          rec.clips = [
+            {
+              id: activeClipId,
+              channels: nextChannels,
+              sampleRate: sr,
+              fadeInSec: 0,
+              fadeOutSec: 0,
+              crossfadeInSec: 0,
+              crossfadeOffsetSec: 0,
+            },
+          ];
           rec.playheadSec = rec.insertSample / sr;
           if (prevAtEnd) rec.trimEndSec = newTotal / sr;
           if (rec.insertSample >= maxSamples) stopRefRecRecordingTemporarily();
@@ -7157,24 +7935,26 @@
         rec.rafId = requestAnimationFrame(tick);
       } catch (err) {
         setRefRecError(err.message || String(err));
-        rec.phase = rec.totalSamples > 0 ? "paused" : "idle";
+        rec.phase = rec.clips.length > 0 ? "paused" : "idle";
         syncRefRecorderUi();
       }
     }
 
     async function startRefRecPlayback() {
       const rec = state.refRecorder;
-      if (rec.phase === "recording" || rec.totalSamples === 0 || !rec.channels.length) return;
+      if (rec.phase === "recording" || !rec.clips.length) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
       try {
         stopRefRecPlayback();
+        const rendered = renderTimelineToChannelsJs(rec.clips);
+        if (rendered.totalSamples <= 0 || !rendered.channels.length) return;
         if (!rec.playCtx || rec.playCtx.state === "closed") rec.playCtx = new AudioCtx();
         if (rec.playCtx.state === "suspended") await rec.playCtx.resume().catch(() => {});
-        const sr = rec.sampleRate || 48000;
-        const nCh = Math.max(1, Math.min(2, rec.channels.length));
-        const aBuf = rec.playCtx.createBuffer(nCh, rec.totalSamples, sr);
-        for (let c = 0; c < nCh; c++) aBuf.getChannelData(c).set(rec.channels[c].subarray(0, rec.totalSamples));
+        const sr = rendered.sampleRate || 48000;
+        const nCh = Math.max(1, Math.min(2, rendered.channels.length));
+        const aBuf = rec.playCtx.createBuffer(nCh, rendered.totalSamples, sr);
+        for (let c = 0; c < nCh; c++) aBuf.getChannelData(c).set(rendered.channels[c].subarray(0, rendered.totalSamples));
         if (!rec.playGain) {
           rec.playGain = rec.playCtx.createGain();
           rec.playGain.connect(rec.playCtx.destination);
@@ -7182,7 +7962,7 @@
         const volVal = Number(el("volumeBar")?.value);
         rec.playGain.gain.value = Number.isFinite(volVal) ? volVal : 1;
 
-        const dur = rec.totalSamples / sr;
+        const dur = rendered.durationSeconds;
         const tStart = Math.max(0, Math.min(dur, rec.trimStartSec));
         const tEnd = Math.max(tStart + 0.02, Math.min(dur, rec.trimEndSec || dur));
         let startAt = rec.playheadSec;
@@ -7224,7 +8004,7 @@
     }
 
     async function uploadAudioReferenceFiles(files) {
-      if (!files.length || !state.project) return;
+      if (!files.length || !state.project) return null;
       const existingCount = Array.isArray(state.project.audioReferences)
         ? state.project.audioReferences.length
         : 0;
@@ -7235,9 +8015,10 @@
           statusEl.textContent = `Maximum ${MAX_REFS_COUNT} audio references allowed per project.`;
           statusEl.classList.remove("hidden");
         }
-        return;
+        return null;
       }
       const filesToUpload = files.slice(0, remainingSlots);
+      let lastAddedRef = null;
       try {
         for (let i = 0; i < filesToUpload.length; i++) {
           const file = filesToUpload[i];
@@ -7257,15 +8038,136 @@
           const data = await resp.json();
           if (!resp.ok) throw new Error(data.error || "Reference upload failed");
           state.project = data;
+          const refs = data.audioReferences || [];
+          lastAddedRef = refs[refs.length - 1] || null;
         }
         renderAudioReferences();
+        return lastAddedRef;
       } catch (err) {
         const statusEl = el("refStatus");
         if (statusEl) {
           statusEl.textContent = `Reference error: ${err.message}`;
           statusEl.classList.remove("hidden");
         }
+        return null;
       }
+    }
+
+    async function replaceEditedAudioReferenceFile(refId, file) {
+      if (!state.project || !refId || !file) return false;
+      try {
+        const analysis = await analyzeAudioReferenceFile(file);
+        const headers = {
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Audio-Type": file.type || "audio/wav",
+        };
+        if (analysis) {
+          headers["X-Reference-Analysis"] = encodeURIComponent(JSON.stringify(analysis));
+        }
+        const resp = await fetch(`/api/projects/${state.project.id}/references/${refId}/audio`, {
+          method: "PUT",
+          headers,
+          body: file,
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Failed updating edited audio reference");
+        state.project = data;
+        renderAudioReferences();
+        return true;
+      } catch (err) {
+        const statusEl = el("refStatus");
+        if (statusEl) {
+          statusEl.textContent = `Reference edit error: ${err.message}`;
+          statusEl.classList.remove("hidden");
+        }
+        return false;
+      }
+    }
+
+    async function openRefInRecorderForEdit(ref) {
+      if (!state.project || !ref) return;
+      cleanupRefRecorderStreamsAndReset(false);
+      const rec = state.refRecorder;
+      rec.chooserOpen = false;
+      rec.open = true;
+      rec.editingRefId = ref.id;
+      rec.editingFileName = ref.displayName || null;
+      setRefRecError("");
+      el("refActionChooser")?.classList.add("hidden");
+      el("refUploadLabel")?.classList.add("hidden");
+      el("refRecorderCard")?.classList.remove("hidden");
+
+      const saved = state.refRecorderSessions?.[ref.id];
+      if (saved && Array.isArray(saved.clips) && saved.clips.length > 0) {
+        rec.sampleRate = saved.sampleRate || 48000;
+        rec.zoom = Math.max(1, saved.zoom || 1);
+        rec.viewStartSec = Math.max(0, saved.viewStartSec || 0);
+        rec.undoStack = (saved.undoStack || []).map((s) => cloneTimelineSnapshotJs(s));
+        rec.redoStack = (saved.redoStack || []).map((s) => cloneTimelineSnapshotJs(s));
+        applyRecSnapshotJs(saved);
+        return;
+      }
+
+      try {
+        const resp = await fetch(`/api/projects/${state.project.id}/references/${ref.id}?t=${encodeURIComponent(ref.sha256 || "1")}`);
+        if (!resp.ok) throw new Error("Unable to load audio reference into editor.");
+        const arrBuf = await resp.arrayBuffer();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) throw new Error("Web Audio API unavailable.");
+        const ctx = new AudioCtx();
+        try {
+          const decoded = await ctx.decodeAudioData(arrBuf);
+          const chCount = Math.max(1, Math.min(2, decoded.numberOfChannels || 1));
+          const channels = [];
+          for (let c = 0; c < chCount; c++) channels.push(new Float32Array(decoded.getChannelData(c)));
+          const dur = (channels[0]?.length || 0) / (decoded.sampleRate || 48000);
+          rec.sampleRate = decoded.sampleRate || 48000;
+          rec.clips = [
+            {
+              id: `clip_${Date.now().toString(36)}`,
+              channels,
+              sampleRate: rec.sampleRate,
+              fadeInSec: 0,
+              fadeOutSec: 0,
+              crossfadeInSec: 0,
+              crossfadeOffsetSec: 0,
+            },
+          ];
+          rec.trimStartSec = 0;
+          rec.trimEndSec = dur;
+          rec.playheadSec = 0;
+          rec.insertSample = channels[0]?.length || 0;
+          rec.phase = dur > 0.02 ? "paused" : "idle";
+          syncRefRecorderUi();
+        } finally {
+          ctx.close?.().catch(() => {});
+        }
+      } catch (err) {
+        setRefRecError(err.message || "Could not decode audio reference.");
+        syncRefRecorderUi();
+      }
+    }
+
+    state._recorderApi = {
+      openForEdit: openRefInRecorderForEdit,
+      resetAndClose: () => cleanupRefRecorderStreamsAndReset(true),
+      executeCutAt: executeRefRecCutAt,
+      executeCrossfade: executeRefRecCrossfade,
+      executeDeleteClip: executeRefRecDeleteClip,
+      undo: handleRefRecUndo,
+      redo: handleRefRecRedo,
+    };
+
+    function recXToTimeSec(clientX) {
+      const box = el("refRecWaveWrap");
+      const rec = state.refRecorder;
+      const total = getTimelineLayoutJs(rec.clips).totalDurationSec;
+      if (!box || total <= 0) return 0;
+      const rect = box.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      const viewSpan = total / Math.max(1, rec.zoom || 1);
+      const vStart = Math.max(0, Math.min(total - viewSpan, rec.viewStartSec || 0));
+      return Math.max(0, Math.min(total, vStart + ratio * viewSpan));
     }
 
     el("refUploadLabel")?.addEventListener("click", (e) => {
@@ -7310,6 +8212,18 @@
       cleanupRefRecorderStreamsAndReset(true);
     });
 
+    el("btnRefRecUndo")?.addEventListener("click", handleRefRecUndo);
+    el("btnRefRecRedo")?.addEventListener("click", handleRefRecRedo);
+    el("btnRefRecZoomReset")?.addEventListener("click", () => {
+      state.refRecorder.zoom = 1;
+      state.refRecorder.viewStartSec = 0;
+      syncRefRecorderUi();
+    });
+    el("refRecZoomPan")?.addEventListener("input", (e) => {
+      state.refRecorder.viewStartSec = Number(e.target.value) || 0;
+      syncRefRecorderUi();
+    });
+
     el("btnRefRecScreenAudio")?.addEventListener("click", () => {
       const rec = state.refRecorder;
       if (rec.phase === "recording" && rec.activeCaptureMode === "screen") {
@@ -7340,29 +8254,160 @@
       const rec = state.refRecorder;
       if (rec.phase === "recording") stopRefRecRecordingTemporarily();
       stopRefRecPlayback();
-      const total = rec.totalSamples || 0;
-      const sr = rec.sampleRate || 48000;
-      if (total <= 0 || !rec.channels.length) return;
-      const startSample = Math.max(0, Math.min(total - 1, Math.floor(rec.trimStartSec * sr)));
-      const endSample = Math.max(startSample + 1, Math.min(total, Math.ceil((rec.trimEndSec || total / sr) * sr)));
-      const wavBlob = encodeLosslessWav24Js(rec.channels, sr, startSample, endSample);
-      const nextIdx = (state.project?.audioReferences?.length || 0) + 1;
+      hideRefRecContextMenu();
+      if (!rec.clips.length) return;
+      const rendered = renderTimelineToChannelsJs(rec.clips, rec.trimStartSec, rec.trimEndSec);
+      if (rendered.totalSamples <= 0 || !rendered.channels.length) return;
+      const wavBlob = encodeLosslessWav24Js(rendered.channels, rendered.sampleRate);
       const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
-      const wavFile = new File([wavBlob], `Recording_${nextIdx}_${stamp}.wav`, { type: "audio/wav" });
+      const targetRefId = rec.editingRefId;
+      const baseStem = rec.editingFileName
+        ? String(rec.editingFileName).replace(/\.[^.]+$/, "")
+        : `Recording_${(state.project?.audioReferences?.length || 0) + 1}_${stamp}`;
+      const wavFile = new File([wavBlob], `${baseStem}.wav`, { type: "audio/wav" });
+      const savedSessionState = {
+        ...captureRecSnapshotJs(),
+        sampleRate: rec.sampleRate || 48000,
+        zoom: rec.zoom || 1,
+        viewStartSec: rec.viewStartSec || 0,
+        undoStack: (rec.undoStack || []).map((s) => cloneTimelineSnapshotJs(s)),
+        redoStack: (rec.redoStack || []).map((s) => cloneTimelineSnapshotJs(s)),
+      };
       cleanupRefRecorderStreamsAndReset(true);
-      await uploadAudioReferenceFiles([wavFile]);
+      if (targetRefId) {
+        state.refRecorderSessions[targetRefId] = savedSessionState;
+        await replaceEditedAudioReferenceFile(targetRefId, wavFile);
+      } else {
+        const added = await uploadAudioReferenceFiles([wavFile]);
+        if (added?.id) state.refRecorderSessions[added.id] = savedSessionState;
+      }
+    });
+
+    el("btnRefCtxCut")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cm = state.refRecorder.contextMenu;
+      if (cm?.canCut) executeRefRecCutAt(cm.clickSec);
+    });
+    el("btnRefCtxCrossfade")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cm = state.refRecorder.contextMenu;
+      if (cm?.canCrossfade && cm.boundaryIndex !== null) executeRefRecCrossfade(cm.boundaryIndex);
+    });
+    el("btnRefCtxDelete")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cm = state.refRecorder.contextMenu;
+      if (cm?.canDelete && cm.clipIndex !== null) executeRefRecDeleteClip(cm.clipIndex);
+    });
+
+    el("refRecWaveWrap")?.addEventListener(
+      "wheel",
+      (e) => {
+        const rec = state.refRecorder;
+        const total = getTimelineLayoutJs(rec.clips).totalDurationSec;
+        if (total <= 0.02) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const box = e.currentTarget;
+        const rect = box.getBoundingClientRect();
+        const pointerRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+
+        if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+          const viewSpan = total / Math.max(1, rec.zoom || 1);
+          const maxStart = Math.max(0, total - viewSpan);
+          const delta = ((e.deltaX || e.deltaY) / 300) * viewSpan;
+          rec.viewStartSec = Math.max(0, Math.min(maxStart, (rec.viewStartSec || 0) + delta));
+          syncRefRecorderUi();
+          return;
+        }
+        const oldZoom = Math.max(1, rec.zoom || 1);
+        const oldSpan = total / oldZoom;
+        const oldStart = Math.max(0, Math.min(total - oldSpan, rec.viewStartSec || 0));
+        const anchorSec = oldStart + pointerRatio * oldSpan;
+        const factor = e.deltaY < 0 ? 1.25 : 0.8;
+        const nextZoom = Math.max(1, Math.min(50, Number((oldZoom * factor).toFixed(3))));
+        const nextSpan = total / nextZoom;
+        const rawStart = anchorSec - pointerRatio * nextSpan;
+        rec.zoom = nextZoom <= 1.01 ? 1 : nextZoom;
+        rec.viewStartSec = rec.zoom <= 1.01 ? 0 : Math.max(0, Math.min(total - nextSpan, rawStart));
+        syncRefRecorderUi();
+      },
+      { passive: false }
+    );
+
+    el("refRecWaveWrap")?.addEventListener("pointerdown", (e) => {
+      const rec = state.refRecorder;
+      if (e.button !== 0 || rec.phase === "recording") return;
+      const box = e.currentTarget;
+      const layout = getTimelineLayoutJs(rec.clips);
+      if (!box || layout.totalDurationSec <= 0) return;
+      const rect = box.getBoundingClientRect();
+      const localY = e.clientY - rect.top;
+      const localX = e.clientX - rect.left;
+      const dur = layout.totalDurationSec;
+      const viewSpan = dur / Math.max(1, rec.zoom || 1);
+      const vStart = Math.max(0, Math.min(dur - viewSpan, rec.viewStartSec || 0));
+      const secToPx = (s) => ((s - vStart) / Math.max(1e-6, viewSpan)) * rect.width;
+
+      if (localY <= 22) {
+        for (const span of layout.spans) {
+          const tlPx = secToPx(span.startSec + (span.clip.fadeInSec || 0));
+          const trPx = secToPx(span.endSec - (span.clip.fadeOutSec || 0));
+          if (Math.abs(localX - tlPx) <= 10) {
+            e.stopPropagation();
+            rec.dragMoved = false;
+            rec.dragState = { kind: "fadeIn", clipIndex: span.clipIndex, spanStartSec: span.startSec, rawDurSec: span.rawDurSec, baseline: captureRecSnapshotJs() };
+            return;
+          }
+          if (Math.abs(localX - trPx) <= 10) {
+            e.stopPropagation();
+            rec.dragMoved = false;
+            rec.dragState = { kind: "fadeOut", clipIndex: span.clipIndex, spanEndSec: span.endSec, rawDurSec: span.rawDurSec, baseline: captureRecSnapshotJs() };
+            return;
+          }
+        }
+      }
+
+      for (const b of layout.boundaries) {
+        if (b.crossfadeInSec <= 0) continue;
+        const x0Px = secToPx(b.xfadeStartSec);
+        const x1Px = secToPx(b.xfadeEndSec);
+        const xCPx = secToPx(b.cutSec);
+        const maxDur = Math.max(0.02, Math.min(layout.spans[b.leftClipIndex].rawDurSec * 0.48, layout.spans[b.rightClipIndex].rawDurSec * 0.48));
+        if (localY >= rect.height - 20 && Math.abs(localX - x0Px) <= 10) {
+          e.stopPropagation();
+          rec.dragMoved = false;
+          rec.dragState = { kind: "xfadeLeft", rightClipIndex: b.rightClipIndex, fixedEndSec: b.xfadeEndSec, maxDurSec: maxDur, baseline: captureRecSnapshotJs() };
+          return;
+        }
+        if (localY >= rect.height - 20 && Math.abs(localX - x1Px) <= 10) {
+          e.stopPropagation();
+          rec.dragMoved = false;
+          rec.dragState = { kind: "xfadeRight", rightClipIndex: b.rightClipIndex, fixedStartSec: b.xfadeStartSec, maxDurSec: maxDur, baseline: captureRecSnapshotJs() };
+          return;
+        }
+        if (Math.abs(localX - xCPx) <= 9) {
+          e.stopPropagation();
+          rec.dragMoved = false;
+          rec.dragState = { kind: "xfadeCenter", rightClipIndex: b.rightClipIndex, startXSec: recXToTimeSec(e.clientX), origOffsetSec: b.crossfadeOffsetSec, maxOffsetSec: b.crossfadeInSec * 0.45, baseline: captureRecSnapshotJs() };
+          return;
+        }
+      }
     });
 
     el("refRecWaveWrap")?.addEventListener("click", (e) => {
+      hideRefRecContextMenu();
       const rec = state.refRecorder;
-      if (rec.draggingTrim || rec.phase === "recording") return;
-      const sr = rec.sampleRate || 48000;
-      const totalDur = rec.totalSamples / sr;
-      if (totalDur <= 0) return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      const clickedSec = ratio * totalDur;
-      const samplePos = Math.max(0, Math.min(rec.totalSamples, Math.round(clickedSec * sr)));
+      if (rec.dragState || rec.dragMoved || rec.phase === "recording") {
+        rec.dragMoved = false;
+        return;
+      }
+      const layout = getTimelineLayoutJs(rec.clips);
+      if (layout.totalDurationSec <= 0) return;
+      const clickedSec = recXToTimeSec(e.clientX);
+      const sr = layout.sampleRate || 48000;
+      const samplePos = Math.max(0, Math.min(layout.totalSamples, Math.round(clickedSec * sr)));
+      const hitSpan = layout.spans.find((s) => clickedSec >= s.startSec && clickedSec <= s.endSec);
+      rec.selectedClipIndex = hitSpan ? hitSpan.clipIndex : null;
       rec.insertSample = samplePos;
       rec.lastTakeStartSample = samplePos;
       rec.playheadSec = clickedSec;
@@ -7370,45 +8415,170 @@
       else syncRefRecorderUi();
     });
 
+    el("refRecWaveWrap")?.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rec = state.refRecorder;
+      if (rec.phase === "recording") return;
+      const box = e.currentTarget;
+      const layout = getTimelineLayoutJs(rec.clips);
+      const total = layout.totalDurationSec;
+      if (!box || total <= 0.04 || layout.spans.length === 0) return;
+      const rect = box.getBoundingClientRect();
+      const clickSec = recXToTimeSec(e.clientX);
+      const viewSpan = total / Math.max(1, rec.zoom || 1);
+      const vStart = Math.max(0, Math.min(total - viewSpan, rec.viewStartSec || 0));
+      const clickPx = e.clientX - rect.left;
+      const secToPx = (s) => ((s - vStart) / Math.max(1e-6, viewSpan)) * rect.width;
+
+      let hitBoundary = null;
+      let bestDist = Infinity;
+      for (const b of layout.boundaries) {
+        const dist = Math.min(
+          Math.abs(clickPx - secToPx(b.cutSec)),
+          Math.abs(clickPx - secToPx(b.xfadeStartSec)),
+          Math.abs(clickPx - secToPx(b.xfadeEndSec))
+        );
+        if (dist <= 16 && dist < bestDist) {
+          bestDist = dist;
+          hitBoundary = b;
+        }
+      }
+      const hitSpan = layout.spans.find((s) => clickSec >= s.startSec && clickSec <= s.endSec) || layout.spans[0];
+      if (hitSpan) rec.selectedClipIndex = hitSpan.clipIndex;
+      const canCut = Boolean(hitSpan && clickSec > hitSpan.startSec + 0.025 && clickSec < hitSpan.endSec - 0.025);
+      const canCrossfade = hitBoundary !== null;
+      const canDelete = Boolean(hitSpan);
+      rec.contextMenu = {
+        clickSec,
+        clipIndex: hitSpan ? hitSpan.clipIndex : null,
+        boundaryIndex: hitBoundary ? hitBoundary.boundaryIndex : null,
+        canCut,
+        canCrossfade,
+        canDelete,
+      };
+      const menuEl = el("refRecContextMenu");
+      if (menuEl) {
+        menuEl.style.left = `${Math.min(window.innerWidth - 165, Math.max(8, e.clientX || rect.left + 20))}px`;
+        menuEl.style.top = `${Math.min(window.innerHeight - 130, Math.max(8, e.clientY || rect.top + 20))}px`;
+        const cutBtn = el("btnRefCtxCut");
+        const xfadeBtn = el("btnRefCtxCrossfade");
+        const delBtn = el("btnRefCtxDelete");
+        if (cutBtn) cutBtn.disabled = !canCut;
+        if (xfadeBtn) xfadeBtn.disabled = !canCrossfade;
+        if (delBtn) delBtn.disabled = !canDelete;
+        menuEl.classList.remove("hidden");
+      }
+      syncRefRecorderUi();
+    });
+
     el("refRecTrimStartHandle")?.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
-      state.refRecorder.draggingTrim = "start";
+      state.refRecorder.dragMoved = false;
+      state.refRecorder.dragState = { kind: "trimStart", baseline: captureRecSnapshotJs() };
     });
     el("refRecTrimEndHandle")?.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
-      state.refRecorder.draggingTrim = "end";
+      state.refRecorder.dragMoved = false;
+      state.refRecorder.dragState = { kind: "trimEnd", baseline: captureRecSnapshotJs() };
     });
     window.addEventListener("pointermove", (ev) => {
       const rec = state.refRecorder;
-      if (!rec.draggingTrim) return;
-      const box = el("refRecWaveWrap");
-      const totalDur = rec.totalSamples / (rec.sampleRate || 48000);
-      if (!box || totalDur <= 0) return;
-      const rect = box.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-      const sec = ratio * totalDur;
-      if (rec.draggingTrim === "start") {
-        rec.trimStartSec = Math.max(0, Math.min((rec.trimEndSec || totalDur) - 0.05, sec));
+      const drag = rec.dragState;
+      if (!drag) return;
+      rec.dragMoved = true;
+      const total = getTimelineLayoutJs(rec.clips).totalDurationSec;
+      if (total <= 0) return;
+      const sec = recXToTimeSec(ev.clientX);
+      if (drag.kind === "trimStart") {
+        rec.trimStartSec = Math.max(0, Math.min((rec.trimEndSec || total) - 0.05, sec));
         if (rec.playheadSec < rec.trimStartSec) rec.playheadSec = rec.trimStartSec;
-      } else {
-        rec.trimEndSec = Math.max(rec.trimStartSec + 0.05, Math.min(totalDur, sec));
+      } else if (drag.kind === "trimEnd") {
+        rec.trimEndSec = Math.max(rec.trimStartSec + 0.05, Math.min(total, sec));
         if (rec.playheadSec > rec.trimEndSec) rec.playheadSec = rec.trimEndSec;
+      } else if (drag.kind === "fadeIn") {
+        const target = rec.clips[drag.clipIndex];
+        if (!target) return;
+        const maxFade = Math.max(0, drag.rawDurSec - (target.fadeOutSec || 0) - 0.01);
+        const nextFadeIn = Math.max(0, Math.min(maxFade, sec - drag.spanStartSec));
+        rec.clips = rec.clips.map((c, idx) => (idx === drag.clipIndex ? { ...c, fadeInSec: Number(nextFadeIn.toFixed(4)) } : c));
+      } else if (drag.kind === "fadeOut") {
+        const target = rec.clips[drag.clipIndex];
+        if (!target) return;
+        const maxFade = Math.max(0, drag.rawDurSec - (target.fadeInSec || 0) - 0.01);
+        const nextFadeOut = Math.max(0, Math.min(maxFade, drag.spanEndSec - sec));
+        rec.clips = rec.clips.map((c, idx) => (idx === drag.clipIndex ? { ...c, fadeOutSec: Number(nextFadeOut.toFixed(4)) } : c));
+      } else if (drag.kind === "xfadeCenter") {
+        const delta = sec - drag.startXSec;
+        const nextOffset = Math.max(-drag.maxOffsetSec, Math.min(drag.maxOffsetSec, drag.origOffsetSec + delta));
+        rec.clips = rec.clips.map((c, idx) => (idx === drag.rightClipIndex ? { ...c, crossfadeOffsetSec: Number(nextOffset.toFixed(4)) } : c));
+      } else if (drag.kind === "xfadeLeft") {
+        const nextDur = Math.max(0.01, Math.min(drag.maxDurSec, drag.fixedEndSec - sec));
+        rec.clips = rec.clips.map((c, idx) => (idx === drag.rightClipIndex ? { ...c, crossfadeInSec: Number(nextDur.toFixed(4)) } : c));
+        syncRecLayoutJs({ resetTrimToEnd: true, clampPlayhead: true });
+      } else if (drag.kind === "xfadeRight") {
+        const nextDur = Math.max(0.01, Math.min(drag.maxDurSec, sec - drag.fixedStartSec));
+        rec.clips = rec.clips.map((c, idx) => (idx === drag.rightClipIndex ? { ...c, crossfadeInSec: Number(nextDur.toFixed(4)) } : c));
+        syncRecLayoutJs({ resetTrimToEnd: true, clampPlayhead: true });
       }
       syncRefRecorderUi();
     });
     window.addEventListener("pointerup", () => {
-      if (state.refRecorder) state.refRecorder.draggingTrim = null;
+      const rec = state.refRecorder;
+      const drag = rec?.dragState;
+      if (rec) rec.dragState = null;
+      if (drag && rec.dragMoved) {
+        pushRecUndoSnapshotJs(drag.baseline);
+        syncRefRecorderUi();
+      }
+      if (rec) rec.dragMoved = false;
+    });
+
+    window.addEventListener("click", () => {
+      if (state.openRefPencilMenuId) {
+        state.openRefPencilMenuId = null;
+        el("refList")?.querySelectorAll?.(".ref-pencil-menu").forEach((m) => m.classList.add("hidden"));
+      }
+      hideRefRecContextMenu();
     });
 
     window.addEventListener(
       "keydown",
       (e) => {
+        if (e.key === "Escape") {
+          if (state.openRefPencilMenuId) {
+            state.openRefPencilMenuId = null;
+            el("refList")?.querySelectorAll?.(".ref-pencil-menu").forEach((m) => m.classList.add("hidden"));
+          }
+          hideRefRecContextMenu();
+        }
         const rec = state.refRecorder;
         if (!rec?.open) return;
-        if (e.code !== "Space" && e.key !== " ") return;
         const target = e.target;
         const tag = target?.tagName?.toUpperCase() || "";
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+
+        if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "z") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.shiftKey) handleRefRecRedo();
+          else handleRefRecUndo();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "y") {
+          e.preventDefault();
+          e.stopPropagation();
+          handleRefRecRedo();
+          return;
+        }
+        if ((e.key === "Delete" || e.key === "Backspace") && rec.selectedClipIndex !== null && rec.phase !== "recording") {
+          e.preventDefault();
+          e.stopPropagation();
+          executeRefRecDeleteClip(rec.selectedClipIndex);
+          return;
+        }
+
+        if (e.code !== "Space" && e.key !== " ") return;
         e.preventDefault();
         e.stopPropagation();
         if (e.ctrlKey || e.metaKey) {

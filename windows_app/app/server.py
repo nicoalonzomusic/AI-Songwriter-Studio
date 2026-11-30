@@ -144,6 +144,7 @@ def create_handler(ctx: SongwriterAppContext):
             self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Permissions-Policy", "microphone=*, display-capture=*, autoplay=*")
             self.end_headers()
             self.wfile.write(data)
 
@@ -867,6 +868,36 @@ def create_handler(ctx: SongwriterAppContext):
                 try:
                     body = self._read_json_body()
                     updated = ctx.store.update_image_reference_metadata(m_img_put.group(1), body)
+                    self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            m_ref_audio_put = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/references/([A-Za-z0-9_-]+)/audio", parsed.path)
+            if m_ref_audio_put:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise ProjectError("Empty upload body.")
+                    if length > MAX_AUDIO_UPLOAD_BYTES:
+                        raise ProjectError("Audio file exceeds the 200 MB limit.")
+                    filename = unquote(self.headers.get("X-Filename") or "edited_reference.wav")
+                    audio_ctype = self.headers.get("X-Audio-Type") or self.headers.get("Content-Type") or ""
+                    raw_analysis = self.headers.get("X-Reference-Analysis")
+                    client_analysis = None
+                    if raw_analysis:
+                        try:
+                            client_analysis = json.loads(unquote(raw_analysis))
+                        except Exception:
+                            client_analysis = None
+                    raw = self.rfile.read(length)
+                    updated = ctx.store.replace_audio_reference_audio(
+                        m_ref_audio_put.group(1),
+                        m_ref_audio_put.group(2),
+                        filename,
+                        raw,
+                        content_type=audio_ctype,
+                        client_analysis=client_analysis,
+                    )
                     self._send_json(200, updated)
                 except ProjectError as exc:
                     self._send_json(400, {"error": str(exc)})

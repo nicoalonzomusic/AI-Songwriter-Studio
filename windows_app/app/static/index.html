@@ -124,10 +124,7 @@
               <input id="refFileInput" type="file" accept="audio/*" multiple />
             </label>
             <div id="refActionChooser" class="ref-action-chooser hidden">
-              <div class="ref-chooser-head">
-                <span class="ref-chooser-title">Add Audio Reference</span>
-                <button id="btnRefChooserClose" class="tempo-unlock-btn" type="button" title="Close" aria-label="Close audio source chooser">&times;</button>
-              </div>
+              <button id="btnRefChooserClose" class="tempo-unlock-btn ref-chooser-close-btn" type="button" title="Close" aria-label="Close audio source chooser">&times;</button>
               <div class="ref-chooser-grid">
                 <button id="btnRefChooseRecord" class="ref-chooser-btn" type="button">
                   <svg class="ref-chooser-icon rec" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
@@ -144,16 +141,26 @@
                 <div class="ref-rec-status">
                   <span id="refRecDot" class="ref-rec-status-dot"></span>
                   <span id="refRecClock" class="ref-rec-clock mono">00:00.0 / 00:00.0</span>
+                  <button id="btnRefRecZoomReset" class="ref-rec-zoom-btn hidden" type="button" title="Reset zoom to 1.0x">1.0x</button>
                   <span id="refRecScreenTag" class="ref-rec-screen-tag hidden">Screen Audio</span>
                 </div>
-                <button id="btnRefRecClose" class="tempo-unlock-btn" type="button" title="Exit without saving" aria-label="Close Recording Player">&times;</button>
+                <div class="ref-rec-header-actions">
+                  <button id="btnRefRecUndo" class="tempo-unlock-btn" type="button" disabled title="Undo audio edit (Ctrl+Z)" aria-label="Undo audio edit">
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="transform: scaleX(-1);"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+                  </button>
+                  <button id="btnRefRecRedo" class="tempo-unlock-btn" type="button" disabled title="Redo audio edit (Ctrl+Y)" aria-label="Redo audio edit">
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+                  </button>
+                  <button id="btnRefRecClose" class="tempo-unlock-btn" type="button" title="Exit without saving" aria-label="Close Recording Player">&times;</button>
+                </div>
               </div>
-              <div id="refRecWaveWrap" class="ref-rec-wave-wrap" title="Click waveform to pick play/record position · Drag left/right handles to trim">
+              <div id="refRecWaveWrap" class="ref-rec-wave-wrap" title="Scroll wheel to zoom · Drag top corners to fade · Right-click to Cut, Delete, or Crossfade at a Cut · Drag left/right edges to trim">
                 <canvas id="refRecCanvas" class="ref-rec-canvas"></canvas>
                 <div id="refRecEmptyHint" class="ref-rec-empty-hint">Press Record or Spacebar (max 10:00)</div>
                 <div id="refRecTrimStartHandle" class="ref-rec-trim-handle hidden" role="slider" aria-label="Trim start" title="Drag to trim audio start"></div>
                 <div id="refRecTrimEndHandle" class="ref-rec-trim-handle hidden" role="slider" aria-label="Trim end" title="Drag to trim audio end"></div>
               </div>
+              <input id="refRecZoomPan" class="ref-rec-zoom-pan hidden" type="range" min="0" max="1" step="0.01" value="0" aria-label="Pan zoomed waveform" />
               <div id="refRecTrimMeta" class="ref-rec-trim-meta mono hidden">
                 <span id="refRecTrimKept">Kept: 00:00.0</span>
                 <span id="refRecTrimRange">00:00.0–00:00.0</span>
@@ -178,6 +185,11 @@
                   <span class="ref-rec-red-dot-lg"></span>
                 </button>
                 <button id="btnRefRecDone" class="ref-rec-done-btn" type="button" disabled aria-label="Done recording">Done</button>
+              </div>
+              <div id="refRecContextMenu" class="ref-rec-ctx-menu hidden" role="menu" aria-label="Audio edit menu">
+                <button id="btnRefCtxCut" class="ref-rec-ctx-item" type="button" role="menuitem">Cut</button>
+                <button id="btnRefCtxCrossfade" class="ref-rec-ctx-item is-xfade" type="button" role="menuitem">Crossfade</button>
+                <button id="btnRefCtxDelete" class="ref-rec-ctx-item is-del" type="button" role="menuitem">Delete Clip</button>
               </div>
             </div>
             <div id="refStatus" class="meta-text">No audio references uploaded.</div>

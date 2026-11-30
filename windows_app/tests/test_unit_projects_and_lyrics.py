@@ -766,6 +766,64 @@ class TestProjectsAndLyrics(unittest.TestCase):
             self.assertIn("user cleared text description", blank_usr)
             self.assertNotIn("warm vinyl cracks", blank_usr)
 
+    def test_replace_audio_reference_preserves_metadata_and_cleans_old_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = AppPaths.from_root(Path(tmp) / "SongwriterAI")
+            paths.ensure_managed_dirs()
+            store = ProjectStore(paths)
+            proj = store.create_project("Persistent Recorder Edits")
+            pid = proj["id"]
+
+            orig_wav = make_minimal_wav()
+            attached = store.attach_audio_reference(pid, "take_1.wav", orig_wav)
+            ref = attached["audioReferences"][0]
+            ref_id = ref["id"]
+            old_path = store.resolve_reference_path(pid, ref_id)
+            self.assertTrue(old_path.is_file())
+
+            store.update_audio_reference_text(pid, ref_id, "Keep exact hook lyrics locked")
+            store.update_audio_reference_metadata(
+                pid,
+                ref_id,
+                {"vibeSummary": "96 BPM · Dm · warm analog tape", "userLockedVibe": True},
+            )
+
+            import io
+            import math
+            import struct
+            import wave
+
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22050)
+                frames = bytearray()
+                for i in range(4410):
+                    val = int(9000 * math.sin(2 * math.pi * 220 * i / 22050))
+                    frames.extend(struct.pack("<h", val))
+                wf.writeframes(bytes(frames))
+            edited_wav = buf.getvalue()
+
+            replaced_proj = store.replace_audio_reference_audio(
+                pid,
+                ref_id,
+                "take_1_edited.wav",
+                edited_wav,
+                content_type="audio/wav",
+            )
+            self.assertEqual(len(replaced_proj["audioReferences"]), 1)
+            new_ref = replaced_proj["audioReferences"][0]
+            self.assertEqual(new_ref["id"], ref_id)
+            self.assertEqual(new_ref["lyricsText"], "Keep exact hook lyrics locked")
+            self.assertTrue(new_ref["userLockedVibe"])
+            self.assertEqual(new_ref["analysis"]["vibeSummary"], "96 BPM · Dm · warm analog tape")
+            self.assertNotEqual(new_ref["sha256"], ref["sha256"])
+            self.assertFalse(old_path.exists())
+            new_path = store.resolve_reference_path(pid, ref_id)
+            self.assertTrue(new_path.is_file())
+            self.assertEqual(new_path.read_bytes(), edited_wav)
+
 
 
 

@@ -560,7 +560,7 @@ class FakeElement {
     this.selectionStart = start;
     this.selectionEnd = end;
   }
-  getBoundingClientRect() { return { left: 0, width: this.clientWidth || 480 }; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth || 480, height: this.clientHeight || 0 }; }
   contains(node) {
     if (!node) return false;
     if (node === this) return true;
@@ -617,10 +617,12 @@ function reg(tag, id, extra = {}) {
   ["label", "audioUploadLabel"], ["input", "audioFileInput"], ["button", "btnRemoveAudio", { hidden: true }], ["div", "audioStatus"],
   ["span", "refCountBadge", { hidden: true }], ["input", "refFileInput"], ["label", "refUploadLabel"], ["div", "refStatus"], ["div", "refList"],
   ["div", "refActionChooser", { hidden: true }], ["button", "btnRefChooserClose"], ["button", "btnRefChooseRecord"], ["button", "btnRefChooseUpload"],
-  ["div", "refRecorderCard", { hidden: true }], ["span", "refRecDot"], ["span", "refRecClock"], ["span", "refRecScreenTag", { hidden: true }], ["button", "btnRefRecClose"],
+  ["div", "refRecorderCard", { hidden: true }], ["span", "refRecDot"], ["span", "refRecClock"], ["button", "btnRefRecZoomReset", { hidden: true }], ["span", "refRecScreenTag", { hidden: true }], ["button", "btnRefRecUndo"], ["button", "btnRefRecRedo"], ["button", "btnRefRecClose"],
   ["div", "refRecWaveWrap"], ["canvas", "refRecCanvas"], ["div", "refRecEmptyHint"], ["div", "refRecTrimStartHandle", { hidden: true }], ["div", "refRecTrimEndHandle", { hidden: true }],
+  ["input", "refRecZoomPan", { hidden: true }],
   ["div", "refRecTrimMeta", { hidden: true }], ["span", "refRecTrimKept"], ["span", "refRecTrimRange"], ["div", "refRecError", { hidden: true }],
   ["button", "btnRefRecPunch", { hidden: true }], ["button", "btnRefRecScreenAudio"], ["circle", "refRecScreenCircle"], ["button", "btnRefRecCenter"], ["button", "btnRefRecDone"],
+  ["div", "refRecContextMenu", { hidden: true }], ["button", "btnRefCtxCut"], ["button", "btnRefCtxCrossfade"], ["button", "btnRefCtxDelete"],
   ["label", "imgUploadLabel"], ["input", "imgFileInput"], ["button", "btnRemoveImg", { hidden: true }], ["div", "imgStatus"],
   ["div", "artworkThumbStage", { hidden: true }], ["button", "artworkThumbBtn", { hidden: true }], ["img", "artworkThumbImg"], ["div", "imgVibeText", { hidden: true }],
   ["div", "artworkModal", { hidden: true }], ["button", "btnCloseArtworkModal"], ["div", "artworkFullStage"], ["img", "artworkFullImg"],
@@ -695,6 +697,10 @@ byId["btnToggleLoop"].classList.add("btn-secondary");
 byId["dockChipsRow"].clientWidth = 480;
 byId["dockChipsRow"].scrollWidth = 960;
 byId["dockChipsRow"].scrollLeft = 0;
+byId["refRecWaveWrap"].clientWidth = 480;
+byId["refRecWaveWrap"].clientHeight = 68;
+byId["refRecCanvas"].clientWidth = 480;
+byId["refRecCanvas"].clientHeight = 68;
 
 // Build sheetCard-sheet-1 & mainInstCard realistic child hierarchy matching index.html
 const s1Title = new FakeElement("span");
@@ -821,6 +827,33 @@ const fakeLocalStorage = {
   removeItem: (k) => { delete fakeStorage[k]; },
 };
 
+const fakeAudioSamples = new Float32Array(48000);
+for (let i = 0; i < fakeAudioSamples.length; i++) {
+  fakeAudioSamples[i] = Math.sin((i / 48000) * 440 * Math.PI * 2) * 0.5;
+}
+class FakeAudioContext {
+  constructor() { this.state = "running"; this.sampleRate = 48000; this.currentTime = 0; }
+  resume() { return Promise.resolve(); }
+  close() { return Promise.resolve(); }
+  createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+  createBuffer(ch, len, sr) {
+    const bufs = Array.from({ length: ch }, () => new Float32Array(len));
+    return { numberOfChannels: ch, length: len, sampleRate: sr, duration: len / sr, getChannelData: (c) => bufs[c] };
+  }
+  createBufferSource() {
+    return { buffer: null, loop: false, onended: null, connect() {}, disconnect() {}, start() {}, stop() {} };
+  }
+  decodeAudioData() {
+    return Promise.resolve({
+      numberOfChannels: 1,
+      length: fakeAudioSamples.length,
+      sampleRate: 48000,
+      duration: 1.0,
+      getChannelData: () => fakeAudioSamples,
+    });
+  }
+}
+fakeWindow.AudioContext = FakeAudioContext;
 const sandbox = {
   window: fakeWindow,
   document: fakeDocument,
@@ -829,6 +862,11 @@ const sandbox = {
   URL: { createObjectURL: (b) => { sandbox.__lastBlob = b; return "blob:mock-export"; }, revokeObjectURL: () => {} },
   fetch: (url, opts) => fetch(url.startsWith("/") ? `${baseUrl}${url}` : url, opts),
   Audio: function () { return new FakeElement("audio"); },
+  Uint8Array,
+  ArrayBuffer,
+  DataView,
+  Blob,
+  File,
   setTimeout,
   clearTimeout,
   console,
@@ -2031,27 +2069,36 @@ vm.runInNewContext(appJsCode, sandbox);
   assert.strictEqual(byId["refStatus"].textContent, "");
   assert.ok(!byId["refStatus"].textContent.includes("analyzed"));
 
-  // Check paper-with-pencil icon button sits immediately to the left of the circular × button on every Audio Reference card
+  // Check paper-with-pencil icon button sits immediately to the left of the circular × button on every Audio Reference card,
+  // and exposes the 2-option menu ("Add Text" | "Edit Audio")
   const refActionButtons = byId["refList"].children.map((card) => {
     const topRow = card.children[0];
     const actionsWrap = topRow.children[2];
     const pencilBtn = actionsWrap.children[0];
     const removeBtn = actionsWrap.children[1];
+    const pencilMenu = actionsWrap.children[2];
     assert.strictEqual(removeBtn.textContent, "×");
     assert.strictEqual(removeBtn.classList.contains("tempo-unlock-btn"), true);
     assert.strictEqual(removeBtn.title, "Remove Audio Reference");
     assert.ok(pencilBtn.innerHTML.includes("M18.375 2.625"));
     assert.ok(pencilBtn.getAttribute("data-ref-lyrics-id"));
-    return { pencilBtn, removeBtn, id: pencilBtn.getAttribute("data-ref-lyrics-id") };
+    assert.strictEqual(pencilMenu.classList.contains("ref-pencil-menu"), true);
+    assert.strictEqual(pencilMenu.classList.contains("hidden"), true);
+    assert.strictEqual(pencilMenu.children[0].textContent, "Add Text");
+    assert.strictEqual(pencilMenu.children[1].textContent, "Edit Audio");
+    return { pencilBtn, removeBtn, pencilMenu, id: pencilBtn.getAttribute("data-ref-lyrics-id") };
   });
   assert.strictEqual(refActionButtons.length, 3);
 
-  // Open Add lyrics popup from Ref #1's paper-with-pencil icon -> starts empty + OK incomplete
+  // Open Ref #1 pencil menu -> click "Add Text" -> starts empty + OK incomplete -> turns #6e6e70 player gray when filled!
   const refModal = byId["lyricistModal"];
   const refNewView = byId["lyricistNewLyricsView"];
   const refTextarea = byId["inputNewRefText"];
   const refOkBtn = byId["btnNewLyricsConfirmOk"];
   await refActionButtons[0].pencilBtn.dispatch("click");
+  assert.strictEqual(refActionButtons[0].pencilMenu.classList.contains("hidden"), false);
+  await refActionButtons[0].pencilMenu.children[0].dispatch("click");
+  assert.strictEqual(refActionButtons[0].pencilMenu.classList.contains("hidden"), true);
   assert.strictEqual(refModal.classList.contains("hidden"), false);
   assert.strictEqual(refNewView.classList.contains("hidden"), false);
   assert.strictEqual(refTextarea.value, "");
@@ -2061,7 +2108,9 @@ vm.runInNewContext(appJsCode, sandbox);
   refTextarea.value = alphaExactLyrics;
   await refTextarea.dispatch("input");
   assert.strictEqual(refOkBtn.classList.contains("is-incomplete"), false);
-  assert.strictEqual(refOkBtn.style.backgroundColor, "#f4f3ef");
+  assert.strictEqual(refOkBtn.classList.contains("is-player-gray"), true);
+  assert.strictEqual(refOkBtn.style.backgroundColor, "#6e6e70");
+  assert.strictEqual(refOkBtn.style.color, "#101012");
   await refOkBtn.dispatch("click");
   for (let i = 0; i < 40; i++) {
     if (refModal.classList.contains("hidden")) break;
@@ -2069,17 +2118,19 @@ vm.runInNewContext(appJsCode, sandbox);
   }
   assert.strictEqual(refModal.classList.contains("hidden"), true);
 
-  // Open Ref #3 paper-with-pencil icon -> enter distinct Gamma text -> OK
+  // Open Ref #3 pencil menu -> Add Text -> enter distinct Gamma text -> OK
   const refreshedCardsAfter1 = byId["refList"].children;
   assert.strictEqual(refreshedCardsAfter1[0].children[0].children[2].children[0].classList.contains("has-lyrics"), true);
   assert.strictEqual(refreshedCardsAfter1[1].children[0].children[2].children[0].classList.contains("has-lyrics"), false);
-  const ref3Pencil = refreshedCardsAfter1[2].children[0].children[2].children[0];
-  await ref3Pencil.dispatch("click");
+  const ref3Actions = refreshedCardsAfter1[2].children[0].children[2];
+  await ref3Actions.children[0].dispatch("click");
+  await ref3Actions.children[2].children[0].dispatch("click");
   assert.strictEqual(refModal.classList.contains("hidden"), false);
   assert.strictEqual(refTextarea.value, "");
   const gammaExactLyrics = "[Chorus]\\nSilver static on the midnight dial\\nDriving westward for a hundred miles";
   refTextarea.value = gammaExactLyrics;
   await refTextarea.dispatch("input");
+  assert.strictEqual(refOkBtn.style.backgroundColor, "#6e6e70");
   await refOkBtn.dispatch("click");
   for (let i = 0; i < 40; i++) {
     if (refModal.classList.contains("hidden")) break;
@@ -2087,14 +2138,16 @@ vm.runInNewContext(appJsCode, sandbox);
   }
   assert.strictEqual(refModal.classList.contains("hidden"), true);
 
-  // Reopen Ref #1's paper-with-pencil icon -> pre-fills Alpha text; Back closes modal cleanly; Reopen & edit Alpha -> OK
-  const ref1PencilReopen = byId["refList"].children[0].children[0].children[2].children[0];
-  await ref1PencilReopen.dispatch("click");
+  // Reopen Ref #1's pencil menu -> Add Text -> pre-fills Alpha text; Back closes modal cleanly; Reopen & edit Alpha -> OK
+  const ref1ActionsReopen = byId["refList"].children[0].children[0].children[2];
+  await ref1ActionsReopen.children[0].dispatch("click");
+  await ref1ActionsReopen.children[2].children[0].dispatch("click");
   assert.strictEqual(refTextarea.value, alphaExactLyrics);
   await byId["btnNewLyricsBack"].dispatch("click");
   assert.strictEqual(refModal.classList.contains("hidden"), true);
 
-  await ref1PencilReopen.dispatch("click");
+  await ref1ActionsReopen.children[0].dispatch("click");
+  await ref1ActionsReopen.children[2].children[0].dispatch("click");
   const alphaEditedLyrics = "[Verse 1]\\nCopper key inside the marble lock\\nTwo a.m. across the city block";
   refTextarea.value = alphaEditedLyrics;
   await refTextarea.dispatch("input");
@@ -2401,9 +2454,11 @@ vm.runInNewContext(appJsCode, sandbox);
   assert.ok(firstRefTextarea);
   assert.strictEqual(firstRefTextarea.tagName, "TEXTAREA");
 
-  // Delete all text in Main Instrumental Add lyrics -> OK disables -> close via x clears lyricsText cleanly
+  // Delete all text in Main Instrumental Add lyrics -> OK disables -> verify OK is #6e6e70 when non-empty, then close via x clears lyricsText
   await byId["btnMainCardLyrics"].dispatch("click");
   assert.strictEqual(byId["inputNewRefText"].value, "Main beat pocket notes");
+  assert.strictEqual(byId["btnNewLyricsConfirmOk"].style.backgroundColor, "#6e6e70");
+  assert.strictEqual(byId["btnNewLyricsConfirmOk"].style.color, "#101012");
   byId["inputNewRefText"].value = "";
   await byId["inputNewRefText"].dispatch("input");
   assert.strictEqual(byId["btnNewLyricsConfirmOk"].disabled, true);
@@ -2417,9 +2472,10 @@ vm.runInNewContext(appJsCode, sandbox);
     await new Promise((r) => setTimeout(r, 20));
   }
 
-  // Delete all text in Audio Reference #1 Add lyrics -> OK disables -> close via backdrop click clears ref lyricsText cleanly
-  const ref1PencilClear = byId["refList"].children[0].children[0].children[2].children[0];
-  await ref1PencilClear.dispatch("click");
+  // Delete all text in Audio Reference #1 Add Text -> OK disables -> close via backdrop click clears ref lyricsText cleanly
+  const ref1ClearActions = byId["refList"].children[0].children[0].children[2];
+  await ref1ClearActions.children[0].dispatch("click");
+  await ref1ClearActions.children[2].children[0].dispatch("click");
   assert.ok(byId["inputNewRefText"].value.includes("Copper key"));
   byId["inputNewRefText"].value = "   ";
   await byId["inputNewRefText"].dispatch("input");
@@ -2574,6 +2630,68 @@ vm.runInNewContext(appJsCode, sandbox);
 
   await byId["btnLyricsPreview"].dispatch("click");
   assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), false);
+
+  // 11. DAW Recording Player & Edit Audio persistence workflow:
+  // Chooser -> Edit Audio on Ref #1 -> mouse wheel zoom -> right-click Cut -> Crossfade at Cut -> Undo/Redo -> Done -> Reopen Edit Audio retains Undo/Redo!
+  const beforeRecActions = byId["refList"].children[0].children[0].children[2];
+  const editedRefId = beforeRecActions.children[0].getAttribute("data-ref-lyrics-id");
+  await beforeRecActions.children[0].dispatch("click");
+  await beforeRecActions.children[2].children[1].dispatch("click"); // Click "Edit Audio"
+  for (let i = 0; i < 40; i++) {
+    if (!byId["refRecorderCard"].classList.contains("hidden") && byId["btnRefRecDone"].disabled === false) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnRefRecDone"].disabled, false);
+
+  // Mouse scroll wheel zooms in cleanly under cursor & enables reset pill + pan slider
+  await byId["refRecWaveWrap"].dispatch("wheel", { deltaY: -120, deltaX: 0, clientX: 240 });
+  assert.strictEqual(byId["btnRefRecZoomReset"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["refRecZoomPan"].classList.contains("hidden"), false);
+  await byId["btnRefRecZoomReset"].dispatch("click");
+  assert.strictEqual(byId["btnRefRecZoomReset"].classList.contains("hidden"), true);
+
+  // Right-click middle of single clip -> Cut & Delete enabled, Crossfade DISABLED (not at a Cut)
+  await byId["refRecWaveWrap"].dispatch("contextmenu", { clientX: 240, clientY: 30 });
+  assert.strictEqual(byId["refRecContextMenu"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnRefCtxCut"].disabled, false);
+  assert.strictEqual(byId["btnRefCtxCrossfade"].disabled, true);
+  assert.strictEqual(byId["btnRefCtxDelete"].disabled, false);
+
+  // Click Cut -> pushes undo snapshot & splits into 2 clips
+  await byId["btnRefCtxCut"].dispatch("click");
+  assert.strictEqual(byId["refRecContextMenu"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["btnRefRecUndo"].disabled, false);
+
+  // Right-click directly on the Cut boundary (x=240px for 0.5s of 1.0s) -> Crossfade IS NOW ENABLED!
+  await byId["refRecWaveWrap"].dispatch("contextmenu", { clientX: 240, clientY: 30 });
+  assert.strictEqual(byId["btnRefCtxCrossfade"].disabled, false);
+  await byId["btnRefCtxCrossfade"].dispatch("click");
+  assert.strictEqual(byId["refRecContextMenu"].classList.contains("hidden"), true);
+
+  // Undo restores before Crossfade & enables Redo; Redo restores Crossfade
+  await byId["btnRefRecUndo"].dispatch("click");
+  assert.strictEqual(byId["btnRefRecRedo"].disabled, false);
+  await byId["btnRefRecRedo"].dispatch("click");
+
+  // Save edited audio via Done -> PUT updates exact reference in-place
+  await byId["btnRefRecDone"].dispatch("click");
+  for (let i = 0; i < 40; i++) {
+    if (byId["refRecorderCard"].classList.contains("hidden")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["refList"].children[0].children[0].children[2].children[0].getAttribute("data-ref-lyrics-id"), editedRefId);
+
+  // Reopen "Edit Audio" on the same reference -> exact session + active Undo & Redo stacks remain intact!
+  await byId["refList"].children[0].children[0].children[2].children[0].dispatch("click");
+  await byId["refList"].children[0].children[0].children[2].children[2].children[1].dispatch("click");
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnRefRecUndo"].disabled, false);
+  await byId["btnRefRecUndo"].dispatch("click");
+  assert.strictEqual(byId["btnRefRecRedo"].disabled, false);
+  await byId["btnRefRecClose"].dispatch("click");
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), true);
 
   console.log("ALL_NODE_DOM_CHECKS_PASSED");
 })().catch((err) => {
@@ -2915,6 +3033,20 @@ vm.runInNewContext(appJsCode, sandbox);
             self.assertIn("text-xs font-bold bg-[#6e6e70] border-[#6e6e70] text-[#101012]", tsx)
             self.assertIn("bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer whitespace-nowrap shrink-0", tsx)
             self.assertEqual(tsx.count('<rect x="6" y="4" width="4" height="16" />'), 2)
+            self.assertNotIn("Add Audio Reference", tsx)
+            self.assertIn("Add Text", tsx)
+            self.assertIn("Edit Audio", tsx)
+
+        # Verify Audio Chooser & DAW Recorder controls + zero-permission-block capture contracts
+        self.assertNotIn("Add Audio Reference", html)
+        self.assertIn('id="btnRefRecUndo"', html)
+        self.assertIn('id="btnRefRecRedo"', html)
+        self.assertIn('id="btnRefCtxCut"', html)
+        self.assertIn('id="btnRefCtxCrossfade"', html)
+        self.assertIn('id="btnRefCtxDelete"', html)
+        self.assertIn("acquirePermissiveMicStreamJs", app_js)
+        self.assertIn("acquirePermissiveScreenAudioStreamJs", app_js)
+        self.assertIn("is-player-gray", css)
 
     def test_export_bundle_zip_naming_sheet_titles_and_binary_fidelity(self) -> None:
         win_root = Path(__file__).resolve().parents[1]

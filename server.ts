@@ -232,6 +232,10 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
   app.use(express.json({ limit: '50mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'microphone=*, display-capture=*, autoplay=*');
+    next();
+  });
 
   app.get('/api/status', (_req, res) => {
     const geminiConfigured = Boolean(getGeminiClient());
@@ -405,6 +409,89 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         error: `Audio analysis failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/crossfade-analyze', async (req, res) => {
+    const ai = getGeminiClient();
+    const body = req.body || {};
+    const maxSafeSec = Math.max(0.02, Math.min(0.8, Number(body.maxSafeSec || 0.35) || 0.35));
+    const localRecDuration = Math.max(0.015, Math.min(maxSafeSec, Number(body.localDurationSec || 0.12) || 0.12));
+    const localOffsetRatio = Math.max(-0.4, Math.min(0.4, Number(body.localOffsetRatio || 0) || 0));
+
+    if (!ai) {
+      res.json({
+        durationSec: localRecDuration,
+        offsetRatio: localOffsetRatio,
+        curveType: 'equal_power',
+        source: 'dsp',
+      });
+      return;
+    }
+
+    try {
+      const audioBase64 = String(body.audioBase64 || '').trim();
+      if (!audioBase64) {
+        res.status(400).json({ error: 'audioBase64 is required.' });
+        return;
+      }
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'audio/wav',
+                data: audioBase64,
+              },
+            },
+            {
+              text:
+                `Analyze this 600ms boundary snippet (first 300ms = outgoing clip tail, next 300ms = incoming clip head; maxSafeSec=${maxSafeSec.toFixed(3)}). ` +
+                'Recommend optimal Pro Tools equal-power crossfade parameters so there is ZERO click, ZERO pop, and an imperceptible seamless transition: ' +
+                `durationSec (0.015 to ${maxSafeSec.toFixed(3)}), offsetRatio (-0.4 to 0.4), curveType ("equal_power" | "s_curve").`,
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a mastering and Pro Tools audio editing engineer specializing in invisible clickless zero-pop crossfades.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              durationSec: { type: Type.NUMBER },
+              offsetRatio: { type: Type.NUMBER },
+              curveType: { type: Type.STRING },
+            },
+            required: ['durationSec', 'offsetRatio', 'curveType'],
+          },
+        },
+      });
+      const rawText = (response?.text || '').trim();
+      let parsed: Record<string, any> = {};
+      try {
+        parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
+      } catch {
+        parsed = {};
+      }
+      const dur = Number(parsed.durationSec);
+      const off = Number(parsed.offsetRatio);
+      const curveRaw = String(parsed.curveType || 'equal_power').trim();
+      res.json({
+        durationSec: Number.isFinite(dur) ? Math.max(0.015, Math.min(maxSafeSec, dur)) : localRecDuration,
+        offsetRatio: Number.isFinite(off) ? Math.max(-0.4, Math.min(0.4, off)) : localOffsetRatio,
+        curveType: curveRaw === 's_curve' || curveRaw === 'linear' ? curveRaw : 'equal_power',
+        model: modelUsed,
+        source: 'ai',
+      });
+    } catch {
+      res.json({
+        durationSec: localRecDuration,
+        offsetRatio: localOffsetRatio,
+        curveType: 'equal_power',
+        source: 'dsp',
       });
     }
   });

@@ -1915,6 +1915,84 @@ class ProjectStore:
             self._write_project_json(pdir, project)
             return self.load_project(project_id)
 
+    def replace_audio_reference_audio(
+        self,
+        project_id: str,
+        ref_id: str,
+        filename: str,
+        data: bytes,
+        content_type: str = "",
+        client_analysis: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Replace the stored audio bytes of an existing Audio Reference while keeping its id, lyricsText, and vibe lock flags."""
+        pdir = self._project_dir(project_id)
+        if not pdir.exists():
+            raise ProjectError(f"Project '{project_id}' not found.")
+
+        ext = validate_audio_bytes(filename, data, content_type=content_type)
+        safe_name = sanitize_filename(filename)
+        refs_dir = pdir / "references"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        stored_name = f"{ref_id}_{safe_name}"
+        dest = refs_dir / stored_name
+        tmp_dest = refs_dir / f".{stored_name}.tmp"
+        tmp_dest.write_bytes(data)
+        tmp_dest.replace(dest)
+
+        analysis: dict[str, Any] | None = None
+        if isinstance(client_analysis, dict) and client_analysis.get("vibeSummary"):
+            analysis = {
+                "durationSeconds": client_analysis.get("durationSeconds"),
+                "channels": client_analysis.get("channels"),
+                "sampleRate": client_analysis.get("sampleRate"),
+                "energyLabel": str(client_analysis.get("energyLabel") or ""),
+                "toneLabel": str(client_analysis.get("toneLabel") or ""),
+                "paceLabel": str(client_analysis.get("paceLabel") or ""),
+                "estimatedBpm": client_analysis.get("estimatedBpm"),
+                "estimatedKey": str(client_analysis.get("estimatedKey") or "")[:32],
+                "vibeSummary": str(client_analysis.get("vibeSummary") or "")[:240],
+            }
+        elif ext == ".wav":
+            analysis = analyze_wav_bytes(data)
+
+        with self._io_lock:
+            project = self.load_project(project_id)
+            refs = list(project.get("audioReferences") or [])
+            matched = False
+            next_refs: list[dict[str, Any]] = []
+            for item in refs:
+                if isinstance(item, dict) and item.get("id") == ref_id:
+                    old_rel = item.get("relativePath")
+                    if old_rel and old_rel != f"references/{stored_name}":
+                        old_path = (pdir / old_rel).resolve()
+                        try:
+                            old_path.relative_to(refs_dir.resolve())
+                            if old_path.is_file():
+                                old_path.unlink()
+                        except ValueError:
+                            pass
+                    updated = dict(item)
+                    updated["relativePath"] = f"references/{stored_name}"
+                    updated["displayName"] = Path(filename).name
+                    updated["sizeBytes"] = len(data)
+                    updated["sha256"] = hashlib.sha256(data).hexdigest()
+                    updated["status"] = "ready"
+                    if analysis and not updated.get("userLockedVibe") and not updated.get("userClearedVibe"):
+                        updated["analysis"] = analysis
+                    elif analysis and isinstance(updated.get("analysis"), dict) and analysis.get("durationSeconds") is not None:
+                        updated["analysis"] = dict(updated["analysis"])
+                        updated["analysis"]["durationSeconds"] = analysis["durationSeconds"]
+                    next_refs.append(updated)
+                    matched = True
+                else:
+                    next_refs.append(item)
+            if not matched:
+                raise ProjectError(f"Audio reference '{ref_id}' not found.")
+            project["audioReferences"] = next_refs
+            project["updatedAt"] = _utc_now()
+            self._write_project_json(pdir, project)
+            return self.load_project(project_id)
+
     def remove_audio_reference(self, project_id: str, ref_id: str) -> dict[str, Any]:
         pdir = self._project_dir(project_id)
         if not pdir.exists():
