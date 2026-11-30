@@ -528,7 +528,7 @@ def create_handler(ctx: SongwriterAppContext):
             m_export_bundle = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/export-bundle", path)
             if m_export_bundle:
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(max_bytes=128 * 1024 * 1024)
                     fname, ctype, raw = ctx.store.build_export_bundle(m_export_bundle.group(1), body)
                     ascii_fallback = re.sub(r'[^A-Za-z0-9._ -]', '_', fname) or "export.zip"
                     utf8_quoted = quote(fname)

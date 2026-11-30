@@ -10,6 +10,7 @@ import {
   FileText,
   FolderOpen,
   Lock,
+  Mic,
   Minus,
   Pause,
   Play,
@@ -19,6 +20,8 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import { AudioRefRecorderPlayer } from './AudioRefRecorderPlayer';
+import { MAX_AUDIO_REFERENCES, buildCompactAiAudioPayload } from './audioRecorderUtils';
 
 type MainTab = 'preview' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
@@ -41,9 +44,13 @@ interface PreviewAudioRef {
   file?: File;
   vibeSummary: string;
   userLockedVibe?: boolean;
+  userClearedVibe?: boolean;
   estimatedBpm?: number | null;
   estimatedKey?: string;
   lyricsText?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  aiAnalyzing?: boolean;
   currentTime: number;
   duration: number;
 }
@@ -1188,6 +1195,61 @@ async function renderCroppedImageBase64(
   });
 }
 
+async function renderLosslessCroppedArtworkPngBytes(
+  imageUrl: string,
+  crop: { zoom: number; panX: number; panY: number }
+): Promise<Uint8Array | null> {
+  if (!imageUrl || Number(crop?.zoom || 1) <= 1.001) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const nw = img.naturalWidth || img.width || 1024;
+        const nh = img.naturalHeight || img.height || 1024;
+        const side = Math.min(8192, Math.max(64, nw, nh));
+        const canvas = document.createElement('canvas');
+        canvas.width = side;
+        canvas.height = side;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, side, side);
+        const fitScale = Math.min(side / nw, side / nh);
+        const dw = nw * fitScale;
+        const dh = nh * fitScale;
+        ctx.save();
+        ctx.translate(side / 2 + (Number(crop.panX) || 0) * side, side / 2 + (Number(crop.panY) || 0) * side);
+        ctx.scale(Number(crop.zoom) || 1, Number(crop.zoom) || 1);
+        ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+        ctx.restore();
+        canvas.toBlob(
+          async (blob) => {
+            if (!blob) {
+              resolve(null);
+              return;
+            }
+            try {
+              resolve(new Uint8Array(await blob.arrayBuffer()));
+            } catch {
+              resolve(null);
+            }
+          },
+          'image/png'
+        );
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = imageUrl;
+  });
+}
+
 function computePreviewViewportLocked(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return true;
   const doc = document as Document & { webkitFullscreenElement?: Element | null };
@@ -1519,6 +1581,9 @@ export default function App() {
   const [playingRefId, setPlayingRefId] = useState<string | null>(null);
   const [refPaused, setRefPaused] = useState<boolean>(true);
   const [refError, setRefError] = useState<string | null>(null);
+  const [refActionChooserOpen, setRefActionChooserOpen] = useState<boolean>(false);
+  const [refRecorderOpen, setRefRecorderOpen] = useState<boolean>(false);
+  const refUploadLabelContainerRef = useRef<HTMLDivElement | null>(null);
   const [editingMainInstVibe, setEditingMainInstVibe] = useState<boolean>(false);
   const [mainInstVibeDraft, setMainInstVibeDraft] = useState<string>('');
   const [editingRefVibeId, setEditingRefVibeId] = useState<string | null>(null);
@@ -3101,14 +3166,16 @@ export default function App() {
           effectiveBpm: effBpm,
           effectiveKey: effKey,
         },
-        audioReferences: audioRefs.map((r) => ({
+        audioReferences: audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => ({
           id: r.id,
           name: r.name,
           vibeSummary: r.vibeSummary,
           userLockedVibe: Boolean(r.userLockedVibe),
+          userClearedVibe: Boolean(r.userClearedVibe),
           estimatedBpm: r.estimatedBpm ?? null,
           estimatedKey: r.estimatedKey ?? '',
           lyricsText: r.lyricsText || '',
+          ...(r.audioBase64 ? { audioBase64: r.audioBase64, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
         })),
         imageReference: imageRef
           ? {
@@ -3288,17 +3355,15 @@ export default function App() {
     }
   };
 
-  const handleReferencePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (picked.length === 0) return;
+  const ingestAudioReferenceFiles = async (rawFiles: File[]) => {
+    if (rawFiles.length === 0) return;
     setRefError(null);
-    const remainingSlots = Math.max(0, 3 - audioRefs.length);
+    const remainingSlots = Math.max(0, MAX_AUDIO_REFERENCES - audioRefs.length);
     if (remainingSlots <= 0) {
-      setRefError('Maximum 3 audio references allowed.');
+      setRefError(`Maximum ${MAX_AUDIO_REFERENCES} audio references allowed.`);
       return;
     }
-    const validFiles = picked.filter((f) => isPreviewAudioFile(f));
+    const validFiles = rawFiles.filter((f) => isPreviewAudioFile(f));
     if (validFiles.length === 0) {
       setRefError('Please upload an audio file.');
       return;
@@ -3307,12 +3372,17 @@ export default function App() {
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
     const analyzed: PreviewAudioRef[] = [];
+    const compactPayloads: Array<{ id: string; file: File; localVibe: string; compact: { audioBase64: string; audioMimeType: string } | null }> = [];
     for (let i = 0; i < filesToAdd.length; i++) {
       const file = filesToAdd[i];
       const url = URL.createObjectURL(file);
-      const analysis = await analyzePreviewAudioFile(file);
+      const id = `ref_${baseTs}_${i}`;
+      const [analysis, compact] = await Promise.all([
+        analyzePreviewAudioFile(file),
+        buildCompactAiAudioPayload(file),
+      ]);
       analyzed.push({
-        id: `ref_${baseTs}_${i}`,
+        id,
         name: file.name,
         url,
         file,
@@ -3320,16 +3390,64 @@ export default function App() {
         estimatedBpm: analysis.estimatedBpm,
         estimatedKey: analysis.estimatedKey,
         lyricsText: '',
+        audioBase64: compact?.audioBase64,
+        audioMimeType: compact?.audioMimeType,
+        aiAnalyzing: Boolean(compact?.audioBase64),
         currentTime: 0,
         duration: 0,
       });
+      compactPayloads.push({ id, file, localVibe: analysis.vibeSummary, compact });
     }
-    setAudioRefs((prev) => [...prev, ...analyzed].slice(0, 3));
+    setAudioRefs((prev) => [...prev, ...analyzed].slice(0, MAX_AUDIO_REFERENCES));
     if (skippedExtra > 0) {
-      setRefError(`Maximum 3 audio references allowed (${skippedExtra} extra skipped).`);
-    } else if (validFiles.length < picked.length) {
+      setRefError(`Maximum ${MAX_AUDIO_REFERENCES} audio references allowed (${skippedExtra} extra skipped).`);
+    } else if (validFiles.length < rawFiles.length) {
       setRefError('Some non-audio files were skipped.');
     }
+
+    for (const item of compactPayloads) {
+      if (!item.compact?.audioBase64) continue;
+      fetch('/api/preview/analyze-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: item.compact.audioBase64,
+          mimeType: item.compact.audioMimeType || 'audio/wav',
+          fileName: item.file.name,
+          localTelemetry: item.localVibe,
+        }),
+      })
+        .then(async (r) => (r.ok ? r.json() : null))
+        .then((aiData) => {
+          setAudioRefs((prev) =>
+            prev.map((r) => {
+              if (r.id !== item.id) return r;
+              if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
+                return { ...r, aiAnalyzing: false };
+              }
+              return {
+                ...r,
+                vibeSummary: aiData.vibeSummary.trim(),
+                estimatedBpm: aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm,
+                estimatedKey: typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey,
+                aiAnalyzing: false,
+              };
+            })
+          );
+        })
+        .catch(() => {
+          setAudioRefs((prev) =>
+            prev.map((r) => (r.id === item.id ? { ...r, aiAnalyzing: false } : r))
+          );
+        });
+    }
+  };
+
+  const handleReferencePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = '';
+    setRefActionChooserOpen(false);
+    await ingestAudioReferenceFiles(picked);
   };
 
   const stopGaplessMainLoop = () => {
@@ -3616,22 +3734,21 @@ export default function App() {
 
   const commitRefVibe = (refId: string) => {
     const clean = refVibeDraft.trim();
-    if (clean) {
-      const parsed = parseBpmAndKeyFromVibeText(clean);
-      setAudioRefs((prev) =>
-        prev.map((r) =>
-          r.id === refId
-            ? {
-                ...r,
-                vibeSummary: clean,
-                userLockedVibe: true,
-                estimatedBpm: parsed.bpm !== null ? parsed.bpm : r.estimatedBpm,
-                estimatedKey: parsed.key || r.estimatedKey,
-              }
-            : r
-        )
-      );
-    }
+    const parsed = clean ? parseBpmAndKeyFromVibeText(clean) : { bpm: null, key: '' };
+    setAudioRefs((prev) =>
+      prev.map((r) =>
+        r.id === refId
+          ? {
+              ...r,
+              vibeSummary: clean,
+              userLockedVibe: true,
+              userClearedVibe: clean === '',
+              estimatedBpm: clean ? (parsed.bpm !== null ? parsed.bpm : r.estimatedBpm) : r.estimatedBpm,
+              estimatedKey: clean ? (parsed.key || r.estimatedKey) : r.estimatedKey,
+            }
+          : r
+      )
+    );
     setEditingRefVibeId(null);
   };
 
@@ -3730,16 +3847,43 @@ export default function App() {
 
     if (imageRef) {
       const imgFilename = sanitizeExportFilename(imageRef.name || 'Artwork.png', 'Artwork.png');
-      nextItems.push({
-        id: 'image:artwork',
-        label: `Album Artwork — ${imgFilename}`,
-        isText: false,
-        include: true,
-        format: '',
-        filename: imgFilename,
-        nameEdited: false,
-        sizeLabel: formatBytesLabel(imageRef.file?.size),
-      });
+      const isCropped = Number(artworkCrop?.zoom || 1) > 1.001;
+      if (isCropped) {
+        const dotIdx = imgFilename.lastIndexOf('.');
+        const imgStem = dotIdx > 0 ? imgFilename.slice(0, dotIdx) : imgFilename;
+        const croppedFilename = sanitizeExportFilename(`${imgStem} (Cropped).png`, 'Artwork (Cropped).png');
+        nextItems.push({
+          id: 'image:artwork_cropped',
+          label: `Album Artwork (1:1 Cropped) — ${croppedFilename}`,
+          isText: false,
+          include: true,
+          format: '',
+          filename: croppedFilename,
+          nameEdited: false,
+          sizeLabel: '1:1 PNG Lossless',
+        });
+        nextItems.push({
+          id: 'image:artwork',
+          label: `Album Artwork (Original Uncropped) — ${imgFilename}`,
+          isText: false,
+          include: false,
+          format: '',
+          filename: imgFilename,
+          nameEdited: false,
+          sizeLabel: formatBytesLabel(imageRef.file?.size),
+        });
+      } else {
+        nextItems.push({
+          id: 'image:artwork',
+          label: `Album Artwork — ${imgFilename}`,
+          isText: false,
+          include: true,
+          format: '',
+          filename: imgFilename,
+          nameEdited: false,
+          sizeLabel: formatBytesLabel(imageRef.file?.size),
+        });
+      }
     }
 
     setExportMode('zip');
@@ -3878,6 +4022,15 @@ export default function App() {
               mimeType: formatted.mimeType,
             });
           }
+        } else if (item.id === 'image:artwork_cropped' && imageRef) {
+          const croppedBytes = await renderLosslessCroppedArtworkPngBytes(imageRef.url, artworkCrop);
+          const fallbackBytes = croppedBytes || (await readPreviewAssetBytes(imageRef.file, imageRef.url));
+          const fallbackMime = croppedBytes ? 'image/png' : imageRef.mimeType || imageRef.file?.type || 'application/octet-stream';
+          builtFiles.push({
+            name: sanitizeExportFilename(item.filename || 'Artwork (Cropped).png', 'Artwork (Cropped).png'),
+            bytes: fallbackBytes,
+            mimeType: fallbackMime,
+          });
         } else if (item.id === 'image:artwork' && imageRef) {
           const bytes = await readPreviewAssetBytes(imageRef.file, imageRef.url);
           builtFiles.push({
@@ -4154,11 +4307,20 @@ export default function App() {
                             onClick={toggleMainAudioPlay}
                             className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center cursor-pointer ${
                               isPlaying
-                                ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
-                                : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-zinc-100 hover:text-zinc-950'
+                                ? 'bg-[#6e6e70] text-[#101012] border-[#6e6e70]'
+                                : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-[#6e6e70] hover:text-[#101012] hover:border-[#6e6e70]'
                             }`}
                           >
-                            {isPlaying ? <Pause className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+                            {isPlaying ? (
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <rect x="6" y="4" width="4" height="16" />
+                                <rect x="14" y="4" width="4" height="16" />
+                              </svg>
+                            ) : (
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <polygon points="7,4 20,12 7,20" />
+                              </svg>
+                            )}
                           </button>
                           <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={audioName}>
                             {audioName}
@@ -4363,14 +4525,21 @@ export default function App() {
                       <span>Audio References</span>
                       {audioRefs.length > 0 && (
                         <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400 shrink-0">
-                          {audioRefs.length}/3
+                          {audioRefs.length}/{MAX_AUDIO_REFERENCES}
                         </span>
                       )}
                     </span>
                   </summary>
-                  <div className="pt-1.5 space-y-1">
-                    {audioRefs.length < 3 && (
-                      <label className="flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
+                  <div ref={refUploadLabelContainerRef} className="pt-1.5 space-y-1">
+                    {audioRefs.length < MAX_AUDIO_REFERENCES && !refRecorderOpen && !refActionChooserOpen && (
+                      <label
+                        onClick={(e) => {
+                          if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+                          e.preventDefault();
+                          setRefActionChooserOpen(true);
+                        }}
+                        className="flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer"
+                      >
                         <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                         <span className="flex flex-col items-center text-center leading-tight">
                           <span>Upload Audio</span>
@@ -4378,6 +4547,54 @@ export default function App() {
                         </span>
                         <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
                       </label>
+                    )}
+                    {audioRefs.length < MAX_AUDIO_REFERENCES && refActionChooserOpen && !refRecorderOpen && (
+                      <div className="bg-[#0e0e10] border border-zinc-700 rounded p-1.5 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-semibold text-zinc-300">Add Audio Reference</span>
+                          <button
+                            type="button"
+                            onClick={() => setRefActionChooserOpen(false)}
+                            aria-label="Close audio source chooser"
+                            className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 inline-flex items-center justify-center cursor-pointer shrink-0"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefActionChooserOpen(false);
+                              setRefRecorderOpen(true);
+                            }}
+                            className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold border border-zinc-700 rounded bg-[#18181b] text-zinc-100 hover:border-red-400 hover:bg-[#202024] cursor-pointer"
+                          >
+                            <Mic className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                            <span>Record Audio</span>
+                          </button>
+                          <label className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold border border-zinc-700 rounded bg-[#18181b] text-zinc-100 hover:border-zinc-500 hover:bg-[#202024] cursor-pointer">
+                            <FolderOpen className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
+                            <span>Upload Audio</span>
+                            <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
+                          </label>
+                        </div>
+                      </div>
+                    )}
+                    {audioRefs.length < MAX_AUDIO_REFERENCES && refRecorderOpen && (
+                      <AudioRefRecorderPlayer
+                        nextIndexNumber={audioRefs.length + 1}
+                        volume={volume}
+                        onCancel={() => {
+                          setRefRecorderOpen(false);
+                          setRefActionChooserOpen(false);
+                        }}
+                        onDone={async (recordedFile) => {
+                          setRefRecorderOpen(false);
+                          setRefActionChooserOpen(false);
+                          await ingestAudioReferenceFiles([recordedFile]);
+                        }}
+                      />
                     )}
                     {refError && <div className="text-[11px] text-red-400">{refError}</div>}
                     {audioRefs.length === 0 ? (
@@ -4434,11 +4651,20 @@ export default function App() {
                                   onClick={() => handleToggleRefPlay(ref)}
                                   className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center cursor-pointer ${
                                     isRefPlaying
-                                      ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
-                                      : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-zinc-100 hover:text-zinc-950'
+                                      ? 'bg-[#6e6e70] text-[#101012] border-[#6e6e70]'
+                                      : 'bg-[#202024] text-zinc-100 border-zinc-700 hover:bg-[#6e6e70] hover:text-[#101012] hover:border-[#6e6e70]'
                                   }`}
                                 >
-                                  {isRefPlaying ? <Pause className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+                                  {isRefPlaying ? (
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                      <rect x="6" y="4" width="4" height="16" />
+                                      <rect x="14" y="4" width="4" height="16" />
+                                    </svg>
+                                  ) : (
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                      <polygon points="7,4 20,12 7,20" />
+                                    </svg>
+                                  )}
                                 </button>
                                 <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={ref.name}>
                                   {ref.name}
@@ -4537,10 +4763,21 @@ export default function App() {
                                     setRefVibeDraft(ref.vibeSummary || '');
                                     setEditingRefVibeId(ref.id);
                                   }}
-                                  title="Click to edit BPM, Key, and description (Enter or click anywhere to lock into AI)"
-                                  className="w-full text-left text-[10px] text-zinc-400 hover:text-zinc-100 leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5"
+                                  title={
+                                    ref.vibeSummary
+                                      ? 'Click to edit or delete text (Enter or click anywhere to lock into AI)'
+                                      : 'Blank description (AI uses audio file directly) — Click to add text'
+                                  }
+                                  aria-label={`Description for ${ref.name}`}
+                                  className={`w-full text-left text-[10px] leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5 ${
+                                    ref.vibeSummary
+                                      ? 'text-zinc-400 hover:text-zinc-100'
+                                      : 'min-h-[14px] border border-dashed border-transparent hover:border-zinc-700 text-zinc-500'
+                                  }`}
                                 >
-                                  {ref.vibeSummary}
+                                  {ref.aiAnalyzing && !ref.userLockedVibe && !ref.userClearedVibe
+                                    ? `${ref.vibeSummary ? `${ref.vibeSummary} · ` : ''}Analyzing AI audio...`
+                                    : ref.vibeSummary}
                                 </button>
                               )}
                             </div>
@@ -4836,7 +5073,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={openExportModal}
-                      className="px-4 py-1 text-xs font-bold rounded-full bg-white text-zinc-950 hover:bg-zinc-200 cursor-pointer whitespace-nowrap shrink-0"
+                      className="px-4 py-1 text-xs font-bold rounded-full bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Export
                     </button>
@@ -6025,10 +6262,10 @@ export default function App() {
                     }
                   }
                 }}
-                className={`px-2 sm:px-2.5 py-1 text-[11px] font-semibold rounded border disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                className={`px-2 sm:px-2.5 py-1 rounded border disabled:opacity-40 cursor-pointer whitespace-nowrap ${
                   loopActive
-                    ? 'bg-[#6e6e70] border-[#6e6e70] text-[#101012]'
-                    : 'bg-zinc-800 border-zinc-700 text-zinc-200'
+                    ? 'text-xs font-bold bg-[#6e6e70] border-[#6e6e70] text-[#101012]'
+                    : 'text-[11px] font-semibold bg-zinc-800 border-zinc-700 text-zinc-200'
                 }`}
               >
                 {loopActive ? 'Loop On' : 'Loop Off'}
@@ -7051,7 +7288,7 @@ export default function App() {
                 <div className="pr-8">
                   <h2 className="text-[17px] font-bold text-zinc-50">Export Session</h2>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Choose .zip archive (default) or separate files, rename any item, and click OK to export.
+                    Choose .zip archive (default) or separate files, rename any, click OK to export.
                   </p>
                 </div>
 
@@ -7065,7 +7302,7 @@ export default function App() {
                         : 'border-zinc-800 bg-[#111114] text-zinc-400 hover:border-zinc-600'
                     }`}
                   >
-                    .zip Archive (Default)
+                    .zip (Default)
                   </button>
                   <button
                     type="button"
@@ -7084,7 +7321,7 @@ export default function App() {
                   {exportMode === 'zip' && (
                     <div className="flex flex-col gap-1">
                       <label htmlFor="previewExportArchiveName" className="text-[11px] font-semibold text-zinc-300">
-                        Archive File Name (.zip)
+                        File Name (.zip)
                       </label>
                       <input
                         id="previewExportArchiveName"
@@ -7121,7 +7358,7 @@ export default function App() {
                         }}
                         className="w-full bg-[#232328] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
                       >
-                        <option value="txt">.txt (Plain Text — Default)</option>
+                        <option value="txt">.txt (Plain Text)</option>
                         <option value="md">.md (Markdown)</option>
                         <option value="lrc">.lrc (Timed Lyrics)</option>
                         <option value="json">.json (Structured Data)</option>
@@ -7240,11 +7477,11 @@ export default function App() {
                           onClick={handleConfirmExportSession}
                           className={`px-6 py-2 rounded-full text-xs font-bold ${
                             selectedCount > 0
-                              ? 'bg-[#f4f3ef] text-zinc-950 hover:bg-white cursor-pointer'
+                              ? 'bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer'
                               : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                           }`}
                         >
-                          OK
+                          Ok
                         </button>
                       </div>
                     </>

@@ -123,6 +123,63 @@
               </span>
               <input id="refFileInput" type="file" accept="audio/*" multiple />
             </label>
+            <div id="refActionChooser" class="ref-action-chooser hidden">
+              <div class="ref-chooser-head">
+                <span class="ref-chooser-title">Add Audio Reference</span>
+                <button id="btnRefChooserClose" class="tempo-unlock-btn" type="button" title="Close" aria-label="Close audio source chooser">&times;</button>
+              </div>
+              <div class="ref-chooser-grid">
+                <button id="btnRefChooseRecord" class="ref-chooser-btn" type="button">
+                  <svg class="ref-chooser-icon rec" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+                  <span>Record Audio</span>
+                </button>
+                <button id="btnRefChooseUpload" class="ref-chooser-btn" type="button">
+                  <svg class="ref-chooser-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+                  <span>Upload Audio</span>
+                </button>
+              </div>
+            </div>
+            <div id="refRecorderCard" class="ref-recorder-card hidden">
+              <div class="ref-rec-header">
+                <div class="ref-rec-status">
+                  <span id="refRecDot" class="ref-rec-status-dot"></span>
+                  <span id="refRecClock" class="ref-rec-clock mono">00:00.0 / 00:00.0</span>
+                  <span id="refRecScreenTag" class="ref-rec-screen-tag hidden">Screen Audio</span>
+                </div>
+                <button id="btnRefRecClose" class="tempo-unlock-btn" type="button" title="Exit without saving" aria-label="Close Recording Player">&times;</button>
+              </div>
+              <div id="refRecWaveWrap" class="ref-rec-wave-wrap" title="Click waveform to pick play/record position · Drag left/right handles to trim">
+                <canvas id="refRecCanvas" class="ref-rec-canvas"></canvas>
+                <div id="refRecEmptyHint" class="ref-rec-empty-hint">Press Record or Spacebar (max 10:00)</div>
+                <div id="refRecTrimStartHandle" class="ref-rec-trim-handle hidden" role="slider" aria-label="Trim start" title="Drag to trim audio start"></div>
+                <div id="refRecTrimEndHandle" class="ref-rec-trim-handle hidden" role="slider" aria-label="Trim end" title="Drag to trim audio end"></div>
+              </div>
+              <div id="refRecTrimMeta" class="ref-rec-trim-meta mono hidden">
+                <span id="refRecTrimKept">Kept: 00:00.0</span>
+                <span id="refRecTrimRange">00:00.0–00:00.0</span>
+              </div>
+              <div id="refRecError" class="ref-rec-error hidden"></div>
+              <div class="ref-rec-controls">
+                <div class="ref-rec-left-group">
+                  <button id="btnRefRecPunch" class="ref-rec-circle-btn hidden" type="button" aria-label="Resume or record over" title="Record / Punch-in from cursor (Ctrl+Spacebar)">
+                    <span class="ref-rec-red-dot"></span>
+                  </button>
+                  <button id="btnRefRecScreenAudio" class="ref-rec-screen-btn" type="button" aria-pressed="false" aria-label="Screen Recording Audio Only" title="Screen Recording Audio Only (capture external PC/screen audio only)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M4.5 9.2V4.5H9.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" />
+                      <path d="M14.8 4.5H19.5V9.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" />
+                      <path d="M19.5 14.8V19.5H14.8" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" />
+                      <path d="M9.2 19.5H4.5V14.8" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" />
+                      <circle id="refRecScreenCircle" cx="12" cy="12" r="4.2" fill="#52525b" />
+                    </svg>
+                  </button>
+                </div>
+                <button id="btnRefRecCenter" class="ref-rec-center-btn" type="button" aria-label="Record Audio" title="Start recording (Spacebar or Ctrl+Spacebar)">
+                  <span class="ref-rec-red-dot-lg"></span>
+                </button>
+                <button id="btnRefRecDone" class="ref-rec-done-btn" type="button" disabled aria-label="Done recording">Done</button>
+              </div>
+            </div>
             <div id="refStatus" class="meta-text">No audio references uploaded.</div>
             <div id="refList" class="ref-list"></div>
           </div>
@@ -201,7 +258,7 @@
                 <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Preview displayed lyrics sheets fullscreen">Preview</button>
                 <span id="saveStatus" class="meta-text">Saved locally</span>
                 <button id="btnSave" class="btn btn-done" type="button">Save</button>
-                <button id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export</button>
+                <button id="btnExportTxt" class="btn btn-player-gray btn-compact" type="button">Export</button>
               </div>
             </div>
           </div>
@@ -649,24 +706,24 @@
       <button id="btnCloseExportModal" class="lyricist-modal-close" type="button" aria-label="Close Export modal">&times;</button>
       <div class="lyricist-header export-modal-header">
         <h2 class="lyricist-title">Export Session</h2>
-        <p class="lyricist-subtitle">Choose .zip archive (default) or separate files, rename any item, and click OK to export.</p>
+        <p class="lyricist-subtitle">Choose .zip archive (default) or separate files, rename any, click OK to export.</p>
       </div>
 
       <div class="export-mode-row" role="group" aria-label="Export bundle type">
-        <button id="btnExportModeZip" class="export-mode-btn active" data-mode="zip" type="button">.zip Archive (Default)</button>
+        <button id="btnExportModeZip" class="export-mode-btn active" data-mode="zip" type="button">.zip (Default)</button>
         <button id="btnExportModeSeparate" class="export-mode-btn" data-mode="separate" type="button">Separate Files (Any Format)</button>
       </div>
 
       <div class="export-settings-grid">
         <div id="exportArchiveField" class="field">
-          <label for="inputExportArchiveName" class="lyricist-field-label">Archive File Name (.zip)</label>
+          <label for="inputExportArchiveName" class="lyricist-field-label">File Name (.zip)</label>
           <input id="inputExportArchiveName" class="control" type="text" placeholder="Song Title.zip" />
         </div>
         <div class="field">
           <label for="selectExportTextFormat" class="lyricist-field-label">Lyrics / Text File Type</label>
           <div class="export-custom-ext-wrap">
             <select id="selectExportTextFormat" class="control" aria-label="Default lyrics file type">
-              <option value="txt">.txt (Plain Text — Default)</option>
+              <option value="txt">.txt (Plain Text)</option>
               <option value="md">.md (Markdown)</option>
               <option value="lrc">.lrc (Timed Lyrics)</option>
               <option value="json">.json (Structured Data)</option>
@@ -691,7 +748,7 @@
 
       <div class="export-modal-actions">
         <button id="btnCancelExport" class="btn btn-secondary" type="button">Cancel</button>
-        <button id="btnConfirmExport" class="btn btn-done" type="button">OK</button>
+        <button id="btnConfirmExport" class="btn btn-done btn-player-gray" type="button">Ok</button>
       </div>
     </div>
   </div>

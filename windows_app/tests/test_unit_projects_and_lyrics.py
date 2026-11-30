@@ -163,17 +163,17 @@ class TestProjectsAndLyrics(unittest.TestCase):
             self.assertEqual(len(p1["audioReferences"]), 1)
             self.assertIn("warm", p1["audioReferences"][0]["analysis"]["toneLabel"])
 
-            store.attach_audio_reference(pid, "ref2.wav", wav_bytes)
-            p3 = store.attach_audio_reference(pid, "ref3.wav", wav_bytes)
-            self.assertEqual(len(p3["audioReferences"]), 3)
+            for idx in range(2, 9):
+                p_latest = store.attach_audio_reference(pid, f"ref{idx}.wav", wav_bytes)
+            self.assertEqual(len(p_latest["audioReferences"]), 8)
 
             with self.assertRaises(ProjectError):
-                store.attach_audio_reference(pid, "ref4.wav", wav_bytes)
+                store.attach_audio_reference(pid, "ref9.wav", wav_bytes)
 
-            first_id = p3["audioReferences"][0]["id"]
+            first_id = p_latest["audioReferences"][0]["id"]
             self.assertTrue(store.resolve_reference_path(pid, first_id).is_file())
             after_del = store.remove_audio_reference(pid, first_id)
-            self.assertEqual(len(after_del["audioReferences"]), 2)
+            self.assertEqual(len(after_del["audioReferences"]), 7)
 
     def test_image_reference_any_format_attach_and_remove(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -742,6 +742,29 @@ class TestProjectsAndLyrics(unittest.TestCase):
                 {u["sheetId"]: u["lyrics"] for u in parsed},
                 {"sheet-1": "Alpha line", "sheet-2": "Beta line"},
             )
+
+            # Verify deleting/clearing an Audio Reference description saves blank ("") & routes directly to audio file telemetry
+            cleared_proj = store.update_audio_reference_metadata(
+                pid,
+                ref_id,
+                {"vibeSummary": "", "userLockedVibe": True, "userClearedVibe": True},
+            )
+            cleared_ref = cleared_proj["audioReferences"][0]
+            self.assertTrue(cleared_ref["userClearedVibe"])
+            self.assertEqual(cleared_ref["analysis"]["vibeSummary"], "")
+            blank_msgs = build_lyric_messages(
+                mode="prompt",
+                brief=cleared_proj["brief"],
+                lyrics_text="",
+                user_instruction="Write 2 lines matching vinyl_ref.wav",
+                instrumental_meta=cleared_proj["instrumental"],
+                audio_references=cleared_proj["audioReferences"],
+                visible_sheets=[visible_sheets[0]],
+                active_sheet_id="sheet-1",
+            )
+            blank_usr = blank_msgs[1]["content"]
+            self.assertIn("user cleared text description", blank_usr)
+            self.assertNotIn("warm vinyl cracks", blank_usr)
 
 
 

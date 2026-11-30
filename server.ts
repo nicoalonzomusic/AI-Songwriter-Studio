@@ -231,7 +231,7 @@ function buildZipBuffer(entries: ZipEntry[]): Buffer {
 async function startServer() {
   const app = express();
   const PORT = 3000;
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   app.get('/api/status', (_req, res) => {
     const geminiConfigured = Boolean(getGeminiClient());
@@ -313,6 +313,98 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         error: `Image analysis failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/analyze-audio', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured in server environment.',
+      });
+      return;
+    }
+    try {
+      const body = req.body || {};
+      const audioBase64 = String(body.audioBase64 || '').trim();
+      const rawMime = String(body.mimeType || 'audio/wav').trim().toLowerCase();
+      const mimeType = rawMime.startsWith('audio/') ? rawMime.split(';')[0] : 'audio/wav';
+      const fileName = String(body.fileName || 'audio').trim();
+      const localTelemetry = String(body.localTelemetry || '').trim();
+      if (!audioBase64) {
+        res.status(400).json({ error: 'audioBase64 is required.' });
+        return;
+      }
+      if (audioBase64.length > 16_000_000) {
+        res.status(413).json({ error: 'Audio payload too large for direct analysis.' });
+        return;
+      }
+
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: audioBase64,
+              },
+            },
+            {
+              text:
+                `Listen carefully to and analyze this uploaded/recorded Audio Reference ("${fileName}").${localTelemetry ? ` Client acoustic measurement: ${localTelemetry}.` : ''} ` +
+                'It may be speech, spoken word, rapping, singing, melody/vocals, any instrumentation, a beat, sound effects, room/ambient noise, or a full mix. ' +
+                'Identify accurately what is ACTUALLY heard in the audio: ' +
+                '1) If speech, rapping, or singing is heard, state the vocal delivery/cadence/flow/emotion and summarize or quote key intelligible words/topic; ' +
+                '2) If instrumentation or beat is heard, name the instruments, groove, and mood; ' +
+                '3) If noise/SFX/ambient audio, describe the exact sound character honestly; ' +
+                '4) Provide estimatedBpm (integer or null if non-rhythmic/free speech/noise) and estimatedKey (e.g. "A minor" or "" if non-tonal). ' +
+                'Return concise vibeSummary (max 220 characters, NO filename/bytes clutter) in JSON.',
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a world-class audio engineer and songwriting analyst. Accurately identify whatever is heard in the audio—speech, rapping, singing, instruments, percussion, ambient noise, tempo, and key—without inventing unheard elements.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              estimatedBpm: { type: Type.INTEGER, nullable: true },
+              estimatedKey: { type: Type.STRING },
+              vibeSummary: { type: Type.STRING },
+            },
+            required: ['estimatedKey', 'vibeSummary'],
+          },
+        },
+      });
+
+      const rawText = (response?.text || '').trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Gemini returned an empty audio analysis.' });
+        return;
+      }
+      let parsed: Record<string, any> = {};
+      try {
+        const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        parsed = JSON.parse(cleaned);
+      } catch {
+        parsed = { vibeSummary: rawText.slice(0, 220), estimatedKey: '' };
+      }
+      const vibeSummary = String(parsed.vibeSummary || '').trim().replace(/\s+/g, ' ').slice(0, 240);
+      const bpmNum = Number(parsed.estimatedBpm);
+      const estimatedBpm = Number.isFinite(bpmNum) && bpmNum >= 40 && bpmNum <= 240 ? Math.round(bpmNum) : null;
+      const estimatedKey = String(parsed.estimatedKey || '').trim().slice(0, 32);
+      res.json({
+        vibeSummary,
+        estimatedBpm,
+        estimatedKey,
+        model: modelUsed,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: `Audio analysis failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   });
@@ -402,13 +494,17 @@ async function startServer() {
         : '(none applied)';
 
       const refTextEntries: Array<{ idx: number; name: string }> = [];
-      const refsBlock = audioRefs.length
-        ? audioRefs
-            .slice(0, 3)
+      const audioParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+      let totalAudioB64Chars = 0;
+      const cappedAudioRefs = audioRefs.slice(0, 8);
+      const refsBlock = cappedAudioRefs.length
+        ? cappedAudioRefs
             .map((r, i) => {
               const idx = i + 1;
               const rName = String(r.name || r.displayName || `Reference ${idx}`).trim();
-              const rVibe = String(r.vibeSummary || r.analysis?.vibeSummary || 'Uploaded audio reference').trim();
+              const rawVibeProp = r.vibeSummary !== undefined ? r.vibeSummary : r.analysis?.vibeSummary;
+              const hasBlankVibe = Boolean(r.userClearedVibe) || (rawVibeProp !== undefined && String(rawVibeProp).trim() === '');
+              const rVibe = hasBlankVibe ? '' : String(rawVibeProp || 'Uploaded audio reference').trim();
               const rBpm = r.estimatedBpm || r.analysis?.estimatedBpm;
               const rKey = String(r.estimatedKey || r.analysis?.estimatedKey || '').trim();
               const extraBits = [
@@ -421,9 +517,26 @@ async function startServer() {
               if (attached) {
                 refTextEntries.push({ idx, name: rName });
               }
+              const b64 = String(r.audioBase64 || '').trim();
+              const rawMime = String(r.audioMimeType || 'audio/wav').trim().toLowerCase();
+              const aMime = rawMime.startsWith('audio/') ? rawMime.split(';')[0] : 'audio/wav';
+              let attachedAudioTag = '';
+              if (b64 && b64.length <= 6_000_000 && totalAudioB64Chars + b64.length <= 16_000_000) {
+                audioParts.push({
+                  inlineData: {
+                    mimeType: aMime,
+                    data: b64,
+                  },
+                });
+                totalAudioB64Chars += b64.length;
+                attachedAudioTag = ` [Exact audio clip #${audioParts.length} attached directly for listening]`;
+              }
+              const vibeLine = hasBlankVibe
+                ? `   Acoustic Vibe / Description: (Blank — user deleted description text; ignore text description and listen to / use Audio Reference #${idx}'s actual audio file${attachedAudioTag ? ' attached directly' : ''} with 100% accuracy${extraNote})`
+                : `   Acoustic Vibe${r.userLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${rVibe}${extraNote}`;
               return [
-                `Audio Reference #${idx} — File: "${rName}"`,
-                `   Acoustic Vibe${r.userLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${rVibe}${extraNote}`,
+                `Audio Reference #${idx} — File: "${rName}"${attachedAudioTag}`,
+                vibeLine,
                 attached
                   ? `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}" ONLY — LOCKED IN SESSION):\n   <<<\n${attached}\n   >>>`
                   : `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}"): (none attached)`,
@@ -433,8 +546,8 @@ async function startServer() {
         : '(none uploaded)';
 
       const lyricistAudioBridge =
-        lyricists.length && audioRefs.length
-          ? `\n\nAUDIO REFERENCE AWARENESS FOR ALL ACTIVE LYRICISTS:\nActive Lyricist(s) also know all ${Math.min(3, audioRefs.length)} uploaded Audio Reference file(s) and each file's exact locked Attached Reference Lyrics/Text (${refTextEntries.length ? refTextEntries.map((e) => `#${e.idx} "${e.name}"`).join(', ') : 'none with attached text'}) shown under AUDIO REFERENCES below. Distinguish each Audio Reference cleanly 1-to-1 and apply them together or individually.`
+        lyricists.length && cappedAudioRefs.length
+          ? `\n\nAUDIO REFERENCE AWARENESS FOR ALL ACTIVE LYRICISTS:\nActive Lyricist(s) also know all ${cappedAudioRefs.length} uploaded Audio Reference file(s) and each file's exact locked Attached Reference Lyrics/Text (${refTextEntries.length ? refTextEntries.map((e) => `#${e.idx} "${e.name}"`).join(', ') : 'none with attached text'}) shown under AUDIO REFERENCES below. Distinguish each Audio Reference cleanly 1-to-1 and apply them together or individually.`
           : '';
 
       let imgBlock = '(none uploaded)';
@@ -539,7 +652,7 @@ async function startServer() {
           `  * Use applyMode = "replace_selection" ONLY when SELECTED TEXT is non-empty AND the prompt asks to edit, change, rewrite, fix, or replace that highlighted text.\n` +
           `  * Use applyMode = "replace_all" ONLY when the prompt explicitly commands changing, editing, rewriting, revising, removing, fixing, adjusting, reformatting, or restructuring existing lyrics already written on the page (output the COMPLETE updated song text cleanly while keeping unchanged verses and locked lines intact).\n` +
           `- Follow EVERY instruction, length, structure, style, formatting, target lines/section, or creative request literally with ZERO arbitrary line-count caps or refusals.\n` +
-          `- Full awareness of ALL Song Setup & session context is active at all times: Song Title, Main Instrumental (audio file/vibe), BPM & Key (manual locked overrides take priority over auto-detected), ALL Audio References (#1-#3) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text, Image Reference / Album Artwork (description, locked description, cropped view, and attached visual image bytes), Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually however prompted.\n` +
+          `- Full awareness of ALL Song Setup & session context is active at all times: Song Title, Main Instrumental (audio file/vibe), BPM & Key (manual locked overrides take priority over auto-detected), ALL Audio References (#1-#8) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text and actual attached audio bytes, Image Reference / Album Artwork (description, locked description, cropped view, and attached visual image bytes), Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually however prompted.\n` +
           `- ${lyrNote}`;
       } else {
         const label = buttonLabel || 'Custom AI Button';
@@ -640,11 +753,11 @@ async function startServer() {
 
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
         contents: {
-          parts: [...imageParts, { text: userPrompt }],
+          parts: [...imageParts, ...audioParts, { text: userPrompt }],
         },
         config: {
           systemInstruction:
-            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#3 and every Audio Reference\'s exact 1-to-1 locked Attached Reference Lyrics/Text without ever mixing text between different Audio References), Album Artwork / Image Reference (visual image, description, user-locked description, and crop view), ALL Active Lyricist Personalities & References (when applied), All Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. When any AI button is clicked or prompt submitted, follow those exact button titles/directions literally with zero meta-commentary, returning clean lyrics directly for the lyrics sheet(s).',
+            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#8, every attached multimodal audio clip, and every Audio Reference\'s exact 1-to-1 locked Attached Reference Lyrics/Text without ever mixing text or audio between different Audio References), Album Artwork / Image Reference (visual image, description, user-locked description, and crop view), ALL Active Lyricist Personalities & References (when applied), All Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. When any Audio Reference has a blank description, listen directly to its attached audio clip and use it accurately. When any AI button is clicked or prompt submitted, follow those exact button titles/directions literally with zero meta-commentary, returning clean lyrics directly for the lyrics sheet(s).',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           ...(isDirectMode
             ? {

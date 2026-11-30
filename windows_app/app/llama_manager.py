@@ -247,10 +247,13 @@ def build_lyric_messages(
 
     ref_lines: list[str] = []
     ref_text_entries: list[tuple[int, str, str]] = []
-    for idx, ref in enumerate(audio_refs[:3], start=1):
+    for idx, ref in enumerate(audio_refs[:8], start=1):
         name = str(ref.get("displayName") or ref.get("name") or f"Reference {idx}").strip()
         analysis = ref.get("analysis") or {}
-        vibe = str(analysis.get("vibeSummary") or ref.get("vibeSummary") or "Uploaded audio reference").strip()
+        has_explicit_vibe = "vibeSummary" in analysis or "vibeSummary" in ref
+        raw_vibe = analysis.get("vibeSummary") if "vibeSummary" in analysis else ref.get("vibeSummary")
+        is_blank_vibe = bool(ref.get("userClearedVibe")) or (has_explicit_vibe and not str(raw_vibe or "").strip())
+        vibe = "" if is_blank_vibe else str(raw_vibe or "Uploaded audio reference").strip()
         ref_locked_vibe = bool(ref.get("userLockedVibe"))
         bpm = analysis.get("estimatedBpm")
         key = analysis.get("estimatedKey")
@@ -258,7 +261,17 @@ def build_lyric_messages(
         if bpm and f"{bpm} BPM" not in vibe:
             extra_bits.append(f"{bpm} BPM")
         if key and key not in vibe:
-            extra_bits.append(key)
+            extra_bits.append(str(key))
+        dur_s = analysis.get("durationSeconds")
+        sr_hz = analysis.get("sampleRate")
+        ch_n = analysis.get("channels")
+        if is_blank_vibe:
+            if dur_s:
+                extra_bits.append(f"{dur_s}s")
+            if sr_hz:
+                extra_bits.append(f"{sr_hz}Hz")
+            if ch_n:
+                extra_bits.append("stereo" if int(ch_n) > 1 else "mono")
         extra_note = f" ({', '.join(extra_bits)})" if extra_bits else ""
         raw_attached = str(ref.get("lyricsText") or ref.get("attachedLyrics") or "")
         attached_clean = raw_attached[:4000] if raw_attached.strip() else ""
@@ -271,9 +284,14 @@ def build_lyric_messages(
         else:
             attached_block = f'\n   Attached Reference Lyrics/Text for Audio Reference #{idx} ("{name}"): (none attached)'
         vibe_tag = " (USER-LOCKED AUTHORITATIVE)" if ref_locked_vibe else ""
+        vibe_line = (
+            f'   Acoustic Vibe / Description: (Blank — user cleared text description; rely directly on Audio Reference #{idx} "{name}" audio signal telemetry{extra_note})'
+            if is_blank_vibe
+            else f"   Acoustic Vibe{vibe_tag}: {vibe}{extra_note}"
+        )
         ref_lines.append(
             f'Audio Reference #{idx} — File: "{name}"\n'
-            f"   Acoustic Vibe{vibe_tag}: {vibe}{extra_note}"
+            f"{vibe_line}"
             f"{attached_block}"
         )
     refs_block = "\n\n".join(ref_lines) if ref_lines else "(none uploaded)"
@@ -531,7 +549,7 @@ def build_lyric_messages(
             "  * [APPLY:REPLACE_ALL] if the prompt asks to edit, rewrite, revise, rearrange, or replace existing lyrics across the song page (output the full updated lyrics keeping locked lines intact unless explicitly commanded otherwise).\n"
             "- Immediately after that single tag line, output ONLY the clean lyrics.\n"
             "- Follow EVERY single instruction, length, structure, style, target lines/section, or creative request literally with zero arbitrary restrictions or line-count caps.\n"
-            "- Full awareness of ALL Song Setup context is active at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#3) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text, Image Reference / Album Artwork visual description & crop, Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually exactly as requested by the prompt.\n"
+            "- Full awareness of ALL Song Setup context is active at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#8) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text, Image Reference / Album Artwork visual description & crop, Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually exactly as requested by the prompt.\n"
             f"- {lyricist_note}"
         )
     elif mode_norm == "alternatives":

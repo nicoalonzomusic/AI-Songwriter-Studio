@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import io
@@ -23,7 +24,7 @@ from typing import Any
 
 from .config import ALLOWED_AUDIO_EXTENSIONS, AppPaths, MAX_AUDIO_UPLOAD_BYTES
 
-MAX_AUDIO_REFERENCES = 3
+MAX_AUDIO_REFERENCES = 8
 
 
 class ProjectError(ValueError):
@@ -497,6 +498,18 @@ def analyze_wav_bytes(data: bytes) -> dict[str, Any] | None:
     zcr = sum(1 for i in range(1, n) if (norm[i] >= 0) != (norm[i - 1] >= 0)) / max(1, n - 1)
     bright_hz_est = zcr * (framerate / 2.0)
 
+    # Measure short-term syllabic/onset envelope variance (speech vs steady sustained vs percussive)
+    hop = max(1, int(framerate * 0.02))
+    env_vals: list[float] = []
+    for pos in range(0, n, hop):
+        end_p = min(n, pos + hop)
+        if end_p > pos:
+            seg = norm[pos:end_p]
+            env_vals.append(math.sqrt(sum(v * v for v in seg) / (end_p - pos)))
+    env_mean = (sum(env_vals) / len(env_vals)) if env_vals else 0.0
+    env_std = math.sqrt(sum((e - env_mean) ** 2 for e in env_vals) / max(1, len(env_vals))) if env_vals else 0.0
+    mod_depth = env_std / max(env_mean, 1e-6) if env_vals else 0.0
+
     estimated_bpm = _detect_bpm_from_mono(norm, framerate)
     estimated_key = _detect_key_from_mono(norm, framerate)
 
@@ -517,14 +530,19 @@ def analyze_wav_bytes(data: bytes) -> dict[str, Any] | None:
     else:
         tone_label = "bright / crisp top-end"
 
-    pace_label = "steady groove"
-    if estimated_bpm is not None:
+    if mod_depth > 0.75 and 400 <= bright_hz_est <= 2600 and estimated_bpm is None:
+        pace_label = "speech / vocal cadence"
+    elif mod_depth < 0.18 and bright_hz_est > 2400 and not estimated_key:
+        pace_label = "broadband / ambient texture"
+    elif estimated_bpm is not None:
         if estimated_bpm < 84:
             pace_label = "slow / atmospheric"
         elif estimated_bpm <= 116:
             pace_label = "mid-tempo groove"
         else:
             pace_label = "driving / upbeat pulse"
+    else:
+        pace_label = "steady groove"
 
     head_parts: list[str] = []
     if estimated_bpm is not None:
@@ -1529,6 +1547,8 @@ class ProjectStore:
                             copy_item["analysis"] = stored_an
                         if "userLockedVibe" in inc:
                             copy_item["userLockedVibe"] = bool(inc["userLockedVibe"])
+                        if "userClearedVibe" in inc:
+                            copy_item["userClearedVibe"] = bool(inc["userClearedVibe"])
                         updated_refs.append(copy_item)
                     else:
                         updated_refs.append(ref_item)
@@ -1868,7 +1888,7 @@ class ProjectStore:
                         clean_vibe = str(payload.get("vibeSummary") or "").strip()[:300]
                         stored_an = dict(updated_item.get("analysis") or {})
                         stored_an["vibeSummary"] = clean_vibe
-                        parsed_bpm, parsed_key = _parse_bpm_key_from_vibe(clean_vibe)
+                        parsed_bpm, parsed_key = _parse_bpm_key_from_vibe(clean_vibe) if clean_vibe else (None, "")
                         if "estimatedBpm" in payload:
                             stored_an["estimatedBpm"] = payload.get("estimatedBpm")
                         elif parsed_bpm is not None:
@@ -1878,9 +1898,12 @@ class ProjectStore:
                         elif parsed_key:
                             stored_an["estimatedKey"] = parsed_key
                         updated_item["analysis"] = stored_an
-                        updated_item["userLockedVibe"] = bool(payload.get("userLockedVibe", bool(clean_vibe)))
+                        updated_item["userLockedVibe"] = bool(payload.get("userLockedVibe", True))
+                        updated_item["userClearedVibe"] = bool(payload.get("userClearedVibe", clean_vibe == ""))
                     elif "userLockedVibe" in payload:
                         updated_item["userLockedVibe"] = bool(payload.get("userLockedVibe"))
+                        if "userClearedVibe" in payload:
+                            updated_item["userClearedVibe"] = bool(payload.get("userClearedVibe"))
                     next_refs.append(updated_item)
                     matched = True
                 else:
@@ -2166,6 +2189,7 @@ class ProjectStore:
         main_notes: str | None = None,
         sheets_override: list[dict[str, Any]] | None = None,
         default_text_format: str = "txt",
+        cropped_artwork_png_b64: str | None = None,
     ) -> list[dict[str, Any]]:
         project = self.load_project(project_id)
         brief = project.get("brief") or {}
@@ -2352,11 +2376,41 @@ class ProjectStore:
                     str(img.get("displayName") or img.get("filename") or img_path.name), fallback=img_path.name
                 )
                 img_bytes = img_path.read_bytes()
+                raw_crop = img.get("crop") if isinstance(img.get("crop"), dict) else {}
+                is_cropped = bool(cropped_artwork_png_b64) or float(raw_crop.get("zoom") or 1) > 1.001
+                if is_cropped:
+                    cropped_bytes: bytes | None = None
+                    if cropped_artwork_png_b64:
+                        try:
+                            decoded = base64.b64decode(cropped_artwork_png_b64.strip(), validate=True)
+                            if decoded:
+                                cropped_bytes = decoded
+                        except Exception as exc:
+                            raise ProjectError(f"Invalid lossless cropped artwork payload: {exc}") from exc
+                    img_stem = Path(img_name).stem or "Artwork"
+                    cropped_fname = sanitize_export_filename(
+                        f"{img_stem} (Cropped).png", fallback="Artwork (Cropped).png"
+                    )
+                    entries.append(
+                        {
+                            "id": "image:artwork_cropped",
+                            "kind": "image",
+                            "label": f"Album Artwork (1:1 Cropped) — {cropped_fname}",
+                            "defaultFilename": cropped_fname,
+                            "contentType": "image/png" if cropped_bytes else str(img_ctype or mimetypes.guess_type(img_name)[0] or "application/octet-stream"),
+                            "rawBytes": cropped_bytes if cropped_bytes is not None else img_bytes,
+                            "sizeBytes": len(cropped_bytes) if cropped_bytes is not None else len(img_bytes),
+                        }
+                    )
                 entries.append(
                     {
                         "id": "image:artwork",
                         "kind": "image",
-                        "label": f"Album Artwork — {img_name}",
+                        "label": (
+                            f"Album Artwork (Original Uncropped) — {img_name}"
+                            if is_cropped
+                            else f"Album Artwork — {img_name}"
+                        ),
                         "defaultFilename": img_name,
                         "contentType": str(img_ctype or mimetypes.guess_type(img_name)[0] or "application/octet-stream"),
                         "rawBytes": img_bytes,
@@ -2383,12 +2437,14 @@ class ProjectStore:
         main_notes = str(opts["mainInstNotes"]) if opts.get("mainInstNotes") is not None else None
         sheets_override = opts.get("sheets") if isinstance(opts.get("sheets"), list) else None
 
+        cropped_b64 = str(opts.get("croppedArtworkPngBase64") or "").strip() or None
         entries = self._collect_export_entries(
             project_id,
             song_title=song_title,
             main_notes=main_notes,
             sheets_override=sheets_override,
             default_text_format=default_text_fmt,
+            cropped_artwork_png_b64=cropped_b64,
         )
         by_id = {entry["id"]: entry for entry in entries}
 

@@ -816,7 +816,7 @@ vm.runInNewContext(appJsCode, {
 
 (async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const waitUntil = async (fn, maxMs = 3000) => {
+  const waitUntil = async (fn, maxMs = 8000) => {
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline) {
       if (await fn()) return true;

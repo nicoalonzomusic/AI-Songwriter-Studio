@@ -616,6 +616,11 @@ function reg(tag, id, extra = {}) {
   ["button", "mainCardVibeBtn"], ["textarea", "mainCardVibeInput", { hidden: true }],
   ["label", "audioUploadLabel"], ["input", "audioFileInput"], ["button", "btnRemoveAudio", { hidden: true }], ["div", "audioStatus"],
   ["span", "refCountBadge", { hidden: true }], ["input", "refFileInput"], ["label", "refUploadLabel"], ["div", "refStatus"], ["div", "refList"],
+  ["div", "refActionChooser", { hidden: true }], ["button", "btnRefChooserClose"], ["button", "btnRefChooseRecord"], ["button", "btnRefChooseUpload"],
+  ["div", "refRecorderCard", { hidden: true }], ["span", "refRecDot"], ["span", "refRecClock"], ["span", "refRecScreenTag", { hidden: true }], ["button", "btnRefRecClose"],
+  ["div", "refRecWaveWrap"], ["canvas", "refRecCanvas"], ["div", "refRecEmptyHint"], ["div", "refRecTrimStartHandle", { hidden: true }], ["div", "refRecTrimEndHandle", { hidden: true }],
+  ["div", "refRecTrimMeta", { hidden: true }], ["span", "refRecTrimKept"], ["span", "refRecTrimRange"], ["div", "refRecError", { hidden: true }],
+  ["button", "btnRefRecPunch", { hidden: true }], ["button", "btnRefRecScreenAudio"], ["circle", "refRecScreenCircle"], ["button", "btnRefRecCenter"], ["button", "btnRefRecDone"],
   ["label", "imgUploadLabel"], ["input", "imgFileInput"], ["button", "btnRemoveImg", { hidden: true }], ["div", "imgStatus"],
   ["div", "artworkThumbStage", { hidden: true }], ["button", "artworkThumbBtn", { hidden: true }], ["img", "artworkThumbImg"], ["div", "imgVibeText", { hidden: true }],
   ["div", "artworkModal", { hidden: true }], ["button", "btnCloseArtworkModal"], ["div", "artworkFullStage"], ["img", "artworkFullImg"],
@@ -1953,12 +1958,31 @@ vm.runInNewContext(appJsCode, sandbox);
   // Confirm AI action did NOT reset manual artwork crop!
   assert.strictEqual(thumbImg.style.transform, fullStageTf);
 
+  // While cropped in normal view, Export modal must offer BOTH 1:1 Cropped AND Original Uncropped options!
+  await byId["btnExportTxt"].dispatch("click");
+  assert.strictEqual(byId["exportModal"].classList.contains("hidden"), false);
+  const croppedExportNames = byId["exportItemsList"].querySelectorAll(".export-item-filename").map((n) => n.value);
+  const croppedExportLabels = byId["exportItemsList"].querySelectorAll(".export-item-kind").map((n) => n.textContent);
+  assert.ok(croppedExportNames.includes("midnight_crimson_sky (Cropped).png"));
+  assert.ok(croppedExportNames.includes("midnight_crimson_sky.heic"));
+  assert.ok(croppedExportLabels.some((lbl) => lbl.includes("Album Artwork (1:1 Cropped)")));
+  assert.ok(croppedExportLabels.some((lbl) => lbl.includes("Album Artwork (Original Uncropped)")));
+  await byId["btnCancelExport"].dispatch("click");
+
   // Wheel zoom all the way out resets crop to default uncropped view, and Remove restores Upload Artwork
   for (let i = 0; i < 8; i++) {
     await thumbBtn.dispatch("wheel", { deltaY: 240 });
   }
   assert.strictEqual(thumbImg.style.transform, "");
   assert.strictEqual(fullImg.style.transform, "");
+
+  // When uncropped, Export modal must show ONLY the original Album Artwork item
+  await byId["btnExportTxt"].dispatch("click");
+  const uncroppedNames = byId["exportItemsList"].querySelectorAll(".export-item-filename").map((n) => n.value);
+  assert.ok(!uncroppedNames.includes("midnight_crimson_sky (Cropped).png"));
+  assert.ok(uncroppedNames.includes("midnight_crimson_sky.heic"));
+  await byId["btnCancelExport"].dispatch("click");
+
   await byId["btnRemoveImg"].dispatch("click");
   assert.strictEqual(imgLabel.classList.contains("hidden"), false);
   assert.strictEqual(byId["artworkThumbStage"].classList.contains("hidden"), true);
@@ -2000,9 +2024,9 @@ vm.runInNewContext(appJsCode, sandbox);
     await new Promise((r) => setTimeout(r, 25));
   }
   assert.strictEqual(byId["refList"].children.length, 3);
-  assert.strictEqual(byId["refUploadLabel"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["refUploadLabel"].classList.contains("hidden"), false);
   assert.strictEqual(byId["refCountBadge"].classList.contains("hidden"), false);
-  assert.strictEqual(byId["refCountBadge"].textContent, "3/3");
+  assert.strictEqual(byId["refCountBadge"].textContent, "3/8");
   assert.strictEqual(byId["refStatus"].classList.contains("hidden"), true);
   assert.strictEqual(byId["refStatus"].textContent, "");
   assert.ok(!byId["refStatus"].textContent.includes("analyzed"));
@@ -2108,8 +2132,22 @@ vm.runInNewContext(appJsCode, sandbox);
   }
   assert.strictEqual(byId["refList"].children.length, 2);
   assert.strictEqual(byId["refUploadLabel"].classList.contains("hidden"), false);
-  assert.strictEqual(byId["refCountBadge"].textContent, "2/3");
+  assert.strictEqual(byId["refCountBadge"].textContent, "2/8");
   assert.strictEqual(byId["refStatus"].classList.contains("hidden"), true);
+
+  // Clicking #refUploadLabel opens chooser -> Record Audio opens #refRecorderCard -> Screen Audio button toggles glowing red circle -> × closes cleanly
+  await byId["refUploadLabel"].dispatch("click", { target: byId["refUploadLabel"] });
+  assert.strictEqual(byId["refActionChooser"].classList.contains("hidden"), false);
+  await byId["btnRefChooseRecord"].dispatch("click");
+  assert.strictEqual(byId["refActionChooser"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["refRecScreenCircle"].getAttribute("fill"), "#52525b");
+  await byId["btnRefRecScreenAudio"].dispatch("click");
+  assert.strictEqual(byId["btnRefRecScreenAudio"].getAttribute("aria-pressed"), "true");
+  assert.strictEqual(byId["refRecScreenCircle"].getAttribute("fill"), "#ef4444");
+  await byId["btnRefRecClose"].dispatch("click");
+  assert.strictEqual(byId["refRecorderCard"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["refUploadLabel"].classList.contains("hidden"), false);
 
   // Unapply ALL Lyricists, enter a rewrite prompt, and click ↑ (#btnDockSend) -> edits lyrics directly WITHOUT opening popup!
   await btnOpenLyricist.dispatch("click");
@@ -2488,7 +2526,7 @@ vm.runInNewContext(appJsCode, sandbox);
   await byId["btnLyricsPreview"].dispatch("click");
   assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), true);
 
-  // Open Export modal from Fullscreen Preview -> verify .zip default + The Dark Knight-1..3.txt + ALL checked -> Cancel preserves Fullscreen!
+  // Open Export modal from Fullscreen Preview -> verify .zip default + The Dark Knight-1..3.txt + Cancel preserves Fullscreen!
   await byId["btnExportTxt"].dispatch("click");
   assert.strictEqual(byId["exportModal"].classList.contains("hidden"), false);
   assert.strictEqual(byId["inputExportArchiveName"].value, "The Dark Knight.zip");
@@ -2511,6 +2549,28 @@ vm.runInNewContext(appJsCode, sandbox);
   assert.ok(downloadedRecords.some((r) => r.download === "The Dark Knight.zip"));
   assert.strictEqual(byId["audioPlayer"].playbackRate, 1);
   assert.strictEqual(byId["audioPlayer"].defaultPlaybackRate, 1);
+
+  // Re-upload artwork, crop it, and verify Export modal in Fullscreen Preview shows BOTH Cropped & Original options!
+  const pngSample = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  pngSample.name = "cover_hq.png";
+  pngSample.type = "image/png";
+  await byId["imgFileInput"].dispatch("change", {
+    target: { value: "cover_hq.png", files: [pngSample] },
+  });
+  for (let i = 0; i < 40; i++) {
+    if (!byId["artworkThumbStage"].classList.contains("hidden")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await thumbBtn.dispatch("wheel", { deltaY: -240 });
+  await byId["btnExportTxt"].dispatch("click");
+  const fsCroppedNames = byId["exportItemsList"].querySelectorAll(".export-item-filename").map((n) => n.value);
+  const fsCroppedLabels = byId["exportItemsList"].querySelectorAll(".export-item-kind").map((n) => n.textContent);
+  assert.ok(fsCroppedNames.includes("cover_hq (Cropped).png"));
+  assert.ok(fsCroppedNames.includes("cover_hq.png"));
+  assert.ok(fsCroppedLabels.some((lbl) => lbl.includes("Album Artwork (1:1 Cropped)")));
+  assert.ok(fsCroppedLabels.some((lbl) => lbl.includes("Album Artwork (Original Uncropped)")));
+  await byId["btnCancelExport"].dispatch("click");
+  assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), true);
 
   await byId["btnLyricsPreview"].dispatch("click");
   assert.strictEqual(fakeDocument.body.classList.contains("is-lyrics-fullscreen"), false);
@@ -2782,6 +2842,13 @@ vm.runInNewContext(appJsCode, sandbox);
         self.assertIn("sharedSheetHeight", app_js)
         self.assertIn("fullscreenSheetWidths", app_js)
         self.assertIn("fullscreenSheetHeight", app_js)
+        self.assertIn("encodeLosslessWav24Js", app_js)
+        self.assertIn("MAX_AUDIO_REFERENCES = 8", (Path(__file__).resolve().parents[1] / "app" / "project_store.py").read_text(encoding="utf-8"))
+        self.assertIn("userClearedVibe", app_js)
+        if tsx_path.is_file():
+            self.assertIn("AudioRefRecorderPlayer", tsx)
+            self.assertIn("MAX_AUDIO_REFERENCES", tsx)
+            self.assertIn("/api/preview/analyze-audio", (Path(__file__).resolve().parents[2] / "server.ts").read_text(encoding="utf-8"))
         self.assertIn("autoResizeVibeTextarea", app_js)
         self.assertIn("applyResponsiveSheetLayout", app_js)
 
@@ -2813,15 +2880,41 @@ vm.runInNewContext(appJsCode, sandbox);
         self.assertLess(html.index('id="inputManualBpm"'), html.index('id="refDetails"'))
         self.assertIn("makeDefaultSheetsList", app_js)
         self.assertIn("mainInstOpen: true, refOpen: true, imgOpen: true", app_js)
-        self.assertIn('id="btnExportTxt" class="btn btn-secondary btn-compact" type="button">Export</button>', html)
+        self.assertIn('id="btnExportTxt" class="btn btn-player-gray btn-compact" type="button">Export</button>', html)
         self.assertNotIn("Export .txt", html)
         self.assertIn('id="exportModal"', html)
+        self.assertIn("Choose .zip archive (default) or separate files, rename any, click OK to export.", html)
+        self.assertIn('id="btnExportModeZip" class="export-mode-btn active" data-mode="zip" type="button">.zip (Default)</button>', html)
+        self.assertIn('<label for="inputExportArchiveName" class="lyricist-field-label">File Name (.zip)</label>', html)
+        self.assertIn('<option value="txt">.txt (Plain Text)</option>', html)
+        self.assertNotIn(".txt (Plain Text — Default)", html)
+        self.assertIn('id="btnConfirmExport" class="btn btn-done btn-player-gray" type="button">Ok</button>', html)
+        self.assertIn("#btnMainCardPlayPause.playing", css)
+        self.assertIn(".ref-play-btn.playing {\n  background: #6e6e70;\n  color: #101012;\n  border-color: #6e6e70;\n}", css)
+        self.assertIn("#btnToggleLoop.btn-player-gray", css)
+        self.assertIn('<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>', app_js)
         self.assertIn("resolveSheetExportFilenameJS", app_js)
         self.assertIn("applyBitTransparentAudioProps", app_js)
+        self.assertIn("renderLosslessCroppedArtworkPngBase64", app_js)
+        self.assertIn("Album Artwork (1:1 Cropped)", app_js)
+        self.assertIn("Album Artwork (Original Uncropped)", app_js)
         if tsx_path.is_file():
             self.assertIn("buildStandardZip", tsx)
             self.assertIn("applyBitTransparentAudio", tsx)
             self.assertIn("commitPreviewSheetTitle", tsx)
+            self.assertIn("renderLosslessCroppedArtworkPngBytes", tsx)
+            self.assertIn("Choose .zip archive (default) or separate files, rename any, click OK to export.", tsx)
+            self.assertIn(".zip (Default)", tsx)
+            self.assertIn("File Name (.zip)", tsx)
+            self.assertIn('<option value="txt">.txt (Plain Text)</option>', tsx)
+            self.assertNotIn(".txt (Plain Text — Default)", tsx)
+            self.assertIn("Album Artwork (1:1 Cropped)", tsx)
+            self.assertIn("Album Artwork (Original Uncropped)", tsx)
+            self.assertNotIn("'bg-zinc-100 text-zinc-950 border-zinc-100'", tsx)
+            self.assertEqual(tsx.count("bg-[#6e6e70] text-[#101012] border-[#6e6e70]"), 2)
+            self.assertIn("text-xs font-bold bg-[#6e6e70] border-[#6e6e70] text-[#101012]", tsx)
+            self.assertIn("bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer whitespace-nowrap shrink-0", tsx)
+            self.assertEqual(tsx.count('<rect x="6" y="4" width="4" height="16" />'), 2)
 
     def test_export_bundle_zip_naming_sheet_titles_and_binary_fidelity(self) -> None:
         win_root = Path(__file__).resolve().parents[1]
@@ -2971,6 +3064,109 @@ vm.runInNewContext(appJsCode, sandbox);
                     md_body = m_resp.read().decode("utf-8")
                     self.assertIn("# The Dark Knight", md_body)
                     self.assertIn("Markdown verse line", md_body)
+
+                # 3) Crop artwork in session -> export BOTH lossless 1:1 cropped PNG AND original uncropped PNG + WAV audio with zero quality loss
+                import base64 as _b64
+
+                cropped_png = (
+                    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+                    b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x00IEND\xaeB`\x82"
+                )
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/image",
+                        data=json.dumps({"crop": {"zoom": 2.25, "panX": 0.12, "panY": -0.08}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    ),
+                    timeout=5,
+                ).read()
+                both_zip_payload = {
+                    "exportMode": "zip",
+                    "archiveName": "The Dark Knight Both Artwork.zip",
+                    "defaultTextFormat": "txt",
+                    "songTitle": "The Dark Knight",
+                    "croppedArtworkPngBase64": _b64.b64encode(cropped_png).decode("ascii"),
+                    "items": [
+                        {"id": "image:artwork_cropped", "include": True, "filename": "Gotham Cover (Cropped).png"},
+                        {"id": "image:artwork", "include": True, "filename": "Gotham Cover.png"},
+                        {"id": "instrumental:audio", "include": True, "filename": "Knight Beat.wav"},
+                        {"id": f"ref:{ref_id}", "include": True, "filename": "Ref One.wav"},
+                    ],
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/export-bundle",
+                        data=json.dumps(both_zip_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as bz_resp:
+                    self.assertEqual(bz_resp.status, 200)
+                    both_zip = bz_resp.read()
+
+                with zipfile.ZipFile(io.BytesIO(both_zip), "r") as zf:
+                    self.assertIsNone(zf.testzip())
+                    for info in zf.infolist():
+                        self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Gotham Cover (Cropped).png")).hexdigest(),
+                        hashlib.sha256(cropped_png).hexdigest(),
+                    )
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Gotham Cover.png")).hexdigest(),
+                        hashlib.sha256(raw_png).hexdigest(),
+                    )
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Knight Beat.wav")).hexdigest(),
+                        hashlib.sha256(raw_wav).hexdigest(),
+                    )
+                    self.assertEqual(
+                        hashlib.sha256(zf.read("Ref One.wav")).hexdigest(),
+                        hashlib.sha256(raw_ref_wav).hexdigest(),
+                    )
+
+                # Separate single-file exports for either option remain 100% bit-exact
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/export-bundle",
+                        data=json.dumps(
+                            {
+                                "exportMode": "separate",
+                                "items": [{"id": "image:artwork", "include": True, "filename": "Gotham Cover.png"}],
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as orig_resp:
+                    self.assertEqual(
+                        hashlib.sha256(orig_resp.read()).hexdigest(),
+                        hashlib.sha256(raw_png).hexdigest(),
+                    )
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/projects/{pid}/export-bundle",
+                        data=json.dumps(
+                            {
+                                "exportMode": "separate",
+                                "croppedArtworkPngBase64": _b64.b64encode(cropped_png).decode("ascii"),
+                                "items": [
+                                    {"id": "image:artwork_cropped", "include": True, "filename": "Gotham Cover (Cropped).png"}
+                                ],
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as crop_resp:
+                    self.assertEqual(
+                        hashlib.sha256(crop_resp.read()).hexdigest(),
+                        hashlib.sha256(cropped_png).hexdigest(),
+                    )
             finally:
                 server.shutdown()
                 server.server_close()

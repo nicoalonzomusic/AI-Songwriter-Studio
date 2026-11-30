@@ -90,6 +90,36 @@
     },
     editingMainVibe: false,
     editingRefVibeId: null,
+    refRecorder: {
+      chooserOpen: false,
+      open: false,
+      phase: "idle",
+      isPlaying: false,
+      screenAudioArmed: false,
+      activeCaptureMode: "mic",
+      sampleRate: 48000,
+      channels: [],
+      totalSamples: 0,
+      insertSample: 0,
+      lastTakeStartSample: 0,
+      trimStartSec: 0,
+      trimEndSec: 0,
+      playheadSec: 0,
+      draggingTrim: null,
+      rafId: null,
+      recCtx: null,
+      recSource: null,
+      recProcessor: null,
+      recSilenceGain: null,
+      micStream: null,
+      screenStream: null,
+      playCtx: null,
+      playSource: null,
+      playGain: null,
+      playStartOffsetSec: 0,
+      playStartedAtCtxTime: 0,
+      playStopBoundSec: 0,
+    },
     artworkCrop: { zoom: 1, panX: 0, panY: 0 },
     artworkHoverTarget: null,
     artworkModalEditingField: null,
@@ -1065,9 +1095,9 @@
 
   function createPlaySvg(isPlaying) {
     if (isPlaying) {
-      return '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+      return '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
     }
-    return '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"/></svg>';
   }
 
   function pauseAllReferenceAudio(exceptRefId = null) {
@@ -1104,14 +1134,19 @@
     const badge = el("refCountBadge");
     if (badge) {
       if (refs.length > 0) {
-        badge.textContent = `${refs.length}/3`;
+        badge.textContent = `${refs.length}/8`;
         badge.classList.remove("hidden");
       } else {
         badge.textContent = "";
         badge.classList.add("hidden");
       }
     }
-    uploadLabel.classList.toggle("hidden", refs.length >= 3);
+    const recBusy = Boolean(state.refRecorder?.chooserOpen || state.refRecorder?.open);
+    uploadLabel.classList.toggle("hidden", refs.length >= 8 || recBusy);
+    if (refs.length >= 8 && state.refRecorder) {
+      state.refRecorder.chooserOpen = false;
+      el("refActionChooser")?.classList.add("hidden");
+    }
     if (status) {
       if (refs.length === 0) {
         status.textContent = "No audio references uploaded.";
@@ -1280,24 +1315,34 @@
 
       playBtn.addEventListener("click", () => toggleReferencePlay(ref));
 
+      const hasExplicitVibe =
+        ref.analysis && Object.prototype.hasOwnProperty.call(ref.analysis, "vibeSummary");
+      const rawVibeSummary = hasExplicitVibe ? String(ref.analysis.vibeSummary || "") : "";
+      const isBlankVibe =
+        ref.status === "ready" && (Boolean(ref.userClearedVibe) || (hasExplicitVibe && !rawVibeSummary.trim()));
       const vibeText =
         ref.status === "ready"
-          ? (ref.analysis && ref.analysis.vibeSummary) || "Analyzed reference"
+          ? isBlankVibe
+            ? ""
+            : rawVibeSummary || "Analyzed reference"
           : `Status: ${ref.status || "unavailable"}`;
       const vibeBtn = document.createElement("button");
       vibeBtn.type = "button";
       vibeBtn.className = "ref-vibe-btn";
       if (ref.userLockedVibe) vibeBtn.classList.add("is-locked-vibe");
+      if (isBlankVibe) vibeBtn.classList.add("is-blank-vibe");
       vibeBtn.setAttribute("data-ref-vibe-id", ref.id);
       vibeBtn.textContent = vibeText;
-      vibeBtn.title = `${vibeText} — Click to edit vibe, BPM, or Key`;
+      vibeBtn.title = isBlankVibe
+        ? "Blank description (AI uses audio file directly) — Click to add text"
+        : `${vibeText} — Click to edit or delete description`;
 
       const vibeInput = document.createElement("textarea");
       vibeInput.rows = 1;
       vibeInput.className = "ref-vibe-input hidden";
       vibeInput.setAttribute("data-ref-vibe-input-id", ref.id);
       vibeInput.setAttribute("aria-label", `Edit description for ${ref.displayName || "Audio Reference"}`);
-      vibeInput.placeholder = "Describe reference vibe, BPM, and Key...";
+      vibeInput.placeholder = "Describe reference vibe, BPM, and Key (or leave blank to use audio directly)...";
       vibeInput.value = vibeText;
 
       let committingRefVibe = false;
@@ -1305,21 +1350,21 @@
         if (committingRefVibe || state.editingRefVibeId !== ref.id) return;
         committingRefVibe = true;
         const nextVal = String(vibeInput.value || "").trim().slice(0, 300);
+        const cleared = nextVal === "";
         state.editingRefVibeId = null;
-        if (!nextVal) {
-          vibeInput.classList.add("hidden");
-          if (vibeInput.style) vibeInput.style.height = "";
-          vibeBtn.classList.remove("hidden");
-          committingRefVibe = false;
-          return;
-        }
         const liveRef = (state.project?.audioReferences || []).find((r) => r.id === ref.id) || ref;
         liveRef.userLockedVibe = true;
+        liveRef.userClearedVibe = cleared;
         liveRef.analysis = { ...(liveRef.analysis || {}), vibeSummary: nextVal };
         ref.userLockedVibe = true;
+        ref.userClearedVibe = cleared;
         ref.analysis = liveRef.analysis;
         vibeBtn.textContent = nextVal;
         vibeBtn.classList.add("is-locked-vibe");
+        vibeBtn.classList.toggle("is-blank-vibe", cleared);
+        vibeBtn.title = cleared
+          ? "Blank description (AI uses audio file directly) — Click to add text"
+          : `${nextVal} — Click to edit or delete description`;
         vibeInput.classList.add("hidden");
         if (vibeInput.style) vibeInput.style.height = "";
         vibeBtn.classList.remove("hidden");
@@ -1328,7 +1373,7 @@
             const updatedProj = await apiJson(`/api/projects/${state.project.id}/references/${ref.id}`, {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ vibeSummary: nextVal, userLockedVibe: true }),
+              body: JSON.stringify({ vibeSummary: nextVal, userLockedVibe: true, userClearedVibe: cleared }),
             });
             if (updatedProj && Array.isArray(updatedProj.audioReferences) && state.project) {
               state.project.audioReferences = updatedProj.audioReferences;
@@ -2276,6 +2321,29 @@
       const bestBpm = detectBpmJs(mono, sr);
       const bestKey = detectKeyJs(mono, sr);
 
+      // Estimate envelope modulation depth for speech/vocal cadence vs steady noise vs instrumentation
+      const envHop = Math.max(1, Math.floor(sr * 0.02));
+      let envSum = 0;
+      let envCount = 0;
+      const envArr = [];
+      for (let pos = 0; pos < totalSamples; pos += envHop) {
+        const endP = Math.min(totalSamples, pos + envHop);
+        let sq = 0;
+        for (let k = pos; k < endP; k++) sq += mono[k] * mono[k];
+        const eVal = Math.sqrt(sq / Math.max(1, endP - pos));
+        envArr.push(eVal);
+        envSum += eVal;
+        envCount++;
+      }
+      const envMean = envSum / Math.max(1, envCount);
+      let envVar = 0;
+      for (let i = 0; i < envArr.length; i++) {
+        const d = envArr[i] - envMean;
+        envVar += d * d;
+      }
+      const modDepth = Math.sqrt(envVar / Math.max(1, envCount)) / Math.max(envMean, 1e-6);
+      const midRatio = midE / totE;
+
       let energyLabel = "balanced mid-energy";
       if (rms < 0.045) energyLabel = "intimate / soft dynamics";
       else if (rms >= 0.14) energyLabel = "punchy / high-energy";
@@ -2287,7 +2355,11 @@
       else if (highRatio > 0.22) toneLabel = "bright / crisp top-end";
 
       let paceLabel = "steady groove";
-      if (bestBpm !== null) {
+      if (modDepth > 0.75 && midRatio > 0.48 && bestBpm === null) {
+        paceLabel = "speech / vocal cadence";
+      } else if (modDepth < 0.18 && highRatio > 0.35 && !bestKey) {
+        paceLabel = "broadband / ambient texture";
+      } else if (bestBpm !== null) {
         if (bestBpm < 84) paceLabel = "slow / atmospheric";
         else if (bestBpm <= 116) paceLabel = "mid-tempo groove";
         else paceLabel = "driving / upbeat pulse";
@@ -5163,6 +5235,97 @@
       }
     }
 
+    function renderLosslessCroppedArtworkPngBase64(imageUrl, crop) {
+      if (!imageUrl || !crop || Number(crop.zoom || 1) <= 1.001) return Promise.resolve(null);
+      if (typeof Image !== "function" || typeof document?.createElement !== "function") {
+        return Promise.resolve(null);
+      }
+      return new Promise((resolve) => {
+        try {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const nw = img.naturalWidth || img.width || 1024;
+              const nh = img.naturalHeight || img.height || 1024;
+              const side = Math.min(8192, Math.max(64, nw, nh));
+              const canvas = document.createElement("canvas");
+              if (!canvas || typeof canvas.getContext !== "function") {
+                resolve(null);
+                return;
+              }
+              canvas.width = side;
+              canvas.height = side;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                resolve(null);
+                return;
+              }
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = "high";
+              ctx.fillStyle = "#09090b";
+              ctx.fillRect(0, 0, side, side);
+              const fitScale = Math.min(side / nw, side / nh);
+              const dw = nw * fitScale;
+              const dh = nh * fitScale;
+              ctx.save();
+              ctx.translate(side / 2 + (Number(crop.panX) || 0) * side, side / 2 + (Number(crop.panY) || 0) * side);
+              ctx.scale(Number(crop.zoom) || 1, Number(crop.zoom) || 1);
+              ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+              ctx.restore();
+              if (typeof canvas.toBlob === "function") {
+                canvas.toBlob(
+                  async (blob) => {
+                    if (!blob) {
+                      try {
+                        const dataUrl = canvas.toDataURL("image/png");
+                        resolve((dataUrl && dataUrl.split(",")[1]) || null);
+                      } catch {
+                        resolve(null);
+                      }
+                      return;
+                    }
+                    try {
+                      if (typeof FileReader === "function") {
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          const res = String(reader.result || "");
+                          resolve(res.split(",")[1] || null);
+                        };
+                        reader.onerror = () => resolve(null);
+                        reader.readAsDataURL(blob);
+                        return;
+                      }
+                      const ab = await blob.arrayBuffer();
+                      const bytes = new Uint8Array(ab);
+                      let bin = "";
+                      for (let i = 0; i < bytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                      }
+                      resolve(typeof btoa === "function" ? btoa(bin) : null);
+                    } catch {
+                      resolve(null);
+                    }
+                  },
+                  "image/png"
+                );
+              } else if (typeof canvas.toDataURL === "function") {
+                const dataUrl = canvas.toDataURL("image/png");
+                resolve((dataUrl && dataUrl.split(",")[1]) || null);
+              } else {
+                resolve(null);
+              }
+            } catch {
+              resolve(null);
+            }
+          };
+          img.onerror = () => resolve(null);
+          img.src = imageUrl;
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
     function openExportModal() {
       if (!state.project) return;
       hideContextMenu();
@@ -5261,16 +5424,48 @@
       const img = p.imageReference;
       if (img && img.status === "ready") {
         const imgName = sanitizeExportFilenameJS(img.displayName || img.filename || "Artwork.png", "Artwork.png");
-        items.push({
-          id: "image:artwork",
-          label: `Album Artwork — ${imgName}`,
-          isText: false,
-          include: true,
-          format: "",
-          filename: imgName,
-          nameEdited: false,
-          sizeLabel: formatBytesLabelJS(img.sizeBytes),
-        });
+        const activeCrop =
+          state.artworkCrop && Number(state.artworkCrop.zoom || 1) > 1.001
+            ? state.artworkCrop
+            : img.crop && Number(img.crop.zoom || 1) > 1.001
+            ? img.crop
+            : null;
+        if (activeCrop) {
+          const dotIdx = imgName.lastIndexOf(".");
+          const imgStem = dotIdx > 0 ? imgName.slice(0, dotIdx) : imgName;
+          const croppedName = sanitizeExportFilenameJS(`${imgStem} (Cropped).png`, "Artwork (Cropped).png");
+          items.push({
+            id: "image:artwork_cropped",
+            label: `Album Artwork (1:1 Cropped) — ${croppedName}`,
+            isText: false,
+            include: true,
+            format: "",
+            filename: croppedName,
+            nameEdited: false,
+            sizeLabel: "1:1 PNG Lossless",
+          });
+          items.push({
+            id: "image:artwork",
+            label: `Album Artwork (Original Uncropped) — ${imgName}`,
+            isText: false,
+            include: false,
+            format: "",
+            filename: imgName,
+            nameEdited: false,
+            sizeLabel: formatBytesLabelJS(img.sizeBytes),
+          });
+        } else {
+          items.push({
+            id: "image:artwork",
+            label: `Album Artwork — ${imgName}`,
+            isText: false,
+            include: true,
+            format: "",
+            filename: imgName,
+            nameEdited: false,
+            sizeLabel: formatBytesLabelJS(img.sizeBytes),
+          });
+        }
       }
 
       state.exportModal = {
@@ -5365,6 +5560,16 @@
       const mainNotes = String(state.project.instrumental?.lyricsText || "");
 
       try {
+        let croppedArtworkPngBase64 = null;
+        if (chosen.some((it) => it.id === "image:artwork_cropped") && state.project.imageReference?.status === "ready") {
+          const liveImgUrl = `/api/projects/${state.project.id}/image?t=${Date.now()}`;
+          const activeCrop =
+            state.artworkCrop && Number(state.artworkCrop.zoom || 1) > 1.001
+              ? state.artworkCrop
+              : state.project.imageReference.crop;
+          croppedArtworkPngBase64 = await renderLosslessCroppedArtworkPngBase64(liveImgUrl, activeCrop);
+        }
+
         if (em.mode === "separate" && chosen.length > 1) {
           for (const item of chosen) {
             const resp = await fetch(`/api/projects/${state.project.id}/export-bundle`, {
@@ -5376,6 +5581,7 @@
                 songTitle: liveTitle,
                 mainInstNotes: mainNotes,
                 sheets: sheetsPayload,
+                ...(item.id === "image:artwork_cropped" && croppedArtworkPngBase64 ? { croppedArtworkPngBase64 } : {}),
                 items: [
                   {
                     id: item.id,
@@ -5410,6 +5616,7 @@
             songTitle: liveTitle,
             mainInstNotes: mainNotes,
             sheets: sheetsPayload,
+            ...(croppedArtworkPngBase64 ? { croppedArtworkPngBase64 } : {}),
             items: chosen.map((it) => ({
               id: it.id,
               include: true,
@@ -6477,20 +6684,557 @@
       commitMainInstrumentalVibe();
     });
 
-    // Audio References upload (supports selecting 1, 2, or up to all 3 files at once)
-    el("refFileInput").addEventListener("change", async (e) => {
-      const files = Array.from(e.target.files || []);
-      if (!files.length || !state.project) {
-        e.target.value = "";
+    // Audio References upload & Audacity/ProTools style Recording Player (up to 8 references)
+    const MAX_REFS_COUNT = 8;
+    const MAX_REC_SEC = 600;
+
+    function fmtRecClock(sec) {
+      const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      const whole = Math.floor(rem);
+      const tenths = Math.floor((rem - whole) * 10);
+      return `${String(m).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+    }
+
+    function encodeLosslessWav24Js(channelData, sampleRate, startSample, endSample) {
+      const numChannels = Math.max(1, Math.min(2, channelData.length));
+      const sr = Math.max(8000, Math.round(Number(sampleRate) || 48000));
+      const totalLen = channelData[0]?.length || 0;
+      const cStart = Math.max(0, Math.min(totalLen, Math.floor(startSample || 0)));
+      const cEnd = Math.max(cStart, Math.min(totalLen, endSample === undefined ? totalLen : Math.floor(endSample)));
+      const frames = Math.max(0, cEnd - cStart);
+
+      let peak = 0;
+      for (let ch = 0; ch < numChannels; ch++) {
+        const src = channelData[ch];
+        if (!src) continue;
+        for (let i = cStart; i < cEnd; i++) {
+          const av = Math.abs(src[i]);
+          if (av > peak) peak = av;
+        }
+      }
+      const gain = peak > 0.985 ? 0.985 / peak : 1.0;
+      const bytesPerSample = 3;
+      const blockAlign = numChannels * bytesPerSample;
+      const byteRate = sr * blockAlign;
+      const dataBytes = frames * blockAlign;
+      const buf = new ArrayBuffer(44 + dataBytes);
+      const dv = new DataView(buf);
+      const u8 = new Uint8Array(buf);
+      const writeAscii = (off, str) => {
+        for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i));
+      };
+      writeAscii(0, "RIFF");
+      dv.setUint32(4, 36 + dataBytes, true);
+      writeAscii(8, "WAVE");
+      writeAscii(12, "fmt ");
+      dv.setUint32(16, 16, true);
+      dv.setUint16(20, 1, true);
+      dv.setUint16(22, numChannels, true);
+      dv.setUint32(24, sr, true);
+      dv.setUint32(28, byteRate, true);
+      dv.setUint16(32, blockAlign, true);
+      dv.setUint16(34, 24, true);
+      writeAscii(36, "data");
+      dv.setUint32(40, dataBytes, true);
+
+      let off = 44;
+      const maxI24 = 8388607;
+      const minI24 = -8388608;
+      for (let i = cStart; i < cEnd; i++) {
+        for (let ch = 0; ch < numChannels; ch++) {
+          let scaled = (channelData[ch]?.[i] ?? 0) * gain;
+          if (scaled > 1) scaled = 1;
+          else if (scaled < -1) scaled = -1;
+          let iv = Math.round(scaled * maxI24);
+          if (iv > maxI24) iv = maxI24;
+          else if (iv < minI24) iv = minI24;
+          const uval = iv < 0 ? iv + 0x1000000 : iv;
+          u8[off] = uval & 0xff;
+          u8[off + 1] = (uval >> 8) & 0xff;
+          u8[off + 2] = (uval >> 16) & 0xff;
+          off += 3;
+        }
+      }
+      return new Blob([u8], { type: "audio/wav" });
+    }
+
+    function stopRefRecPlayback(seekSec) {
+      const rec = state.refRecorder;
+      if (rec.playSource) {
+        try {
+          rec.playSource.onended = null;
+          rec.playSource.stop();
+        } catch {}
+        try {
+          rec.playSource.disconnect();
+        } catch {}
+        rec.playSource = null;
+      }
+      rec.isPlaying = false;
+      if (typeof seekSec === "number" && Number.isFinite(seekSec)) {
+        rec.playheadSec = Math.max(0, Math.min(rec.totalSamples / (rec.sampleRate || 48000), seekSec));
+      }
+      syncRefRecorderUi();
+    }
+
+    function disconnectRefRecNodes() {
+      const rec = state.refRecorder;
+      if (rec.recProcessor) {
+        try {
+          rec.recProcessor.onaudioprocess = null;
+          rec.recProcessor.disconnect();
+        } catch {}
+        rec.recProcessor = null;
+      }
+      if (rec.recSource) {
+        try {
+          rec.recSource.disconnect();
+        } catch {}
+        rec.recSource = null;
+      }
+      if (rec.recSilenceGain) {
+        try {
+          rec.recSilenceGain.disconnect();
+        } catch {}
+        rec.recSilenceGain = null;
+      }
+    }
+
+    function cleanupRefRecorderStreamsAndReset(closeCard) {
+      const rec = state.refRecorder;
+      if (rec.rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rec.rafId);
+        rec.rafId = null;
+      }
+      stopRefRecPlayback();
+      disconnectRefRecNodes();
+      if (rec.micStream) {
+        rec.micStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        rec.micStream = null;
+      }
+      if (rec.screenStream) {
+        rec.screenStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        rec.screenStream = null;
+      }
+      if (rec.recCtx) {
+        rec.recCtx.close?.().catch(() => {});
+        rec.recCtx = null;
+      }
+      if (rec.playCtx) {
+        rec.playCtx.close?.().catch(() => {});
+        rec.playCtx = null;
+      }
+      rec.phase = "idle";
+      rec.isPlaying = false;
+      rec.screenAudioArmed = false;
+      rec.activeCaptureMode = "mic";
+      rec.channels = [];
+      rec.totalSamples = 0;
+      rec.insertSample = 0;
+      rec.lastTakeStartSample = 0;
+      rec.trimStartSec = 0;
+      rec.trimEndSec = 0;
+      rec.playheadSec = 0;
+      rec.draggingTrim = null;
+      if (closeCard) {
+        rec.open = false;
+        rec.chooserOpen = false;
+        el("refRecorderCard")?.classList.add("hidden");
+        el("refActionChooser")?.classList.add("hidden");
+        const refs = state.project?.audioReferences || [];
+        el("refUploadLabel")?.classList.toggle("hidden", refs.length >= MAX_REFS_COUNT);
+      }
+      syncRefRecorderUi();
+    }
+
+    function drawRefRecorderWaveform() {
+      const canvas = el("refRecCanvas");
+      if (!canvas || typeof canvas.getContext !== "function") return;
+      const rec = state.refRecorder;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = Math.max(160, canvas.clientWidth || 240);
+      const cssH = Math.max(48, canvas.clientHeight || 64);
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = "#09090b";
+      ctx.fillRect(0, 0, cssW, cssH);
+      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      ctx.lineWidth = 1;
+      for (let i = 1; i < 4; i++) {
+        const y = (cssH * i) / 4;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(cssW, y);
+        ctx.stroke();
+      }
+      const midY = cssH / 2;
+      ctx.strokeStyle = "rgba(255,255,255,0.16)";
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(cssW, midY);
+      ctx.stroke();
+
+      const total = rec.totalSamples || 0;
+      const sr = rec.sampleRate || 48000;
+      const dur = total / sr;
+      if (total > 0 && rec.channels.length > 0 && dur > 0) {
+        const cols = Math.max(40, Math.floor(cssW));
+        const c0 = rec.channels[0];
+        const c1 = rec.channels.length > 1 ? rec.channels[1] : null;
+        const sPerCol = total / cols;
+        const tStartX = (rec.trimStartSec / dur) * cssW;
+        const tEndX = (rec.trimEndSec / dur) * cssW;
+        for (let b = 0; b < cols; b++) {
+          const s0 = Math.floor(b * sPerCol);
+          const s1 = Math.min(total, Math.max(s0 + 1, Math.floor((b + 1) * sPerCol)));
+          const stride = Math.max(1, Math.floor((s1 - s0) / 64));
+          let pk = 0;
+          for (let i = s0; i < s1; i += stride) {
+            const v0 = c0 ? Math.abs(c0[i]) : 0;
+            const v1 = c1 ? Math.abs(c1[i]) : 0;
+            if (v0 > pk) pk = v0;
+            if (v1 > pk) pk = v1;
+          }
+          const px = (b / cols) * cssW;
+          const barH = Math.max(1.5, Math.min(1, pk) * (cssH - 10));
+          ctx.fillStyle = px >= tStartX - 0.5 && px <= tEndX + 0.5 ? "#93c5fd" : "#3f3f46";
+          ctx.fillRect(px, midY - barH / 2, Math.max(1, cssW / cols - 0.3), barH);
+        }
+        if (tStartX > 0.5) {
+          ctx.fillStyle = "rgba(0,0,0,0.52)";
+          ctx.fillRect(0, 0, tStartX, cssH);
+        }
+        if (tEndX < cssW - 0.5) {
+          ctx.fillStyle = "rgba(0,0,0,0.52)";
+          ctx.fillRect(tEndX, 0, cssW - tEndX, cssH);
+        }
+        const playX = Math.max(0, Math.min(cssW - 1, (rec.playheadSec / dur) * cssW));
+        ctx.strokeStyle = rec.phase === "recording" ? "#ef4444" : "#f4f3ef";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(playX, 0);
+        ctx.lineTo(playX, cssH);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function syncRefRecorderUi() {
+      const rec = state.refRecorder;
+      const sr = rec.sampleRate || 48000;
+      const dur = rec.totalSamples / sr;
+      const hasAudio = dur > 0.02;
+
+      const dot = el("refRecDot");
+      if (dot) {
+        dot.classList.toggle("recording", rec.phase === "recording");
+        dot.classList.toggle("ready", rec.phase !== "recording" && hasAudio);
+      }
+      const clock = el("refRecClock");
+      if (clock) {
+        clock.textContent = `${fmtRecClock(rec.phase === "recording" ? dur : rec.playheadSec)} / ${fmtRecClock(dur)}`;
+      }
+      el("refRecScreenTag")?.classList.toggle("hidden", !rec.screenAudioArmed);
+      el("refRecEmptyHint")?.classList.toggle("hidden", hasAudio || rec.phase === "recording");
+      el("refRecWaveWrap")?.classList.toggle("clickable", hasAudio && rec.phase !== "recording");
+
+      const trimStartEl = el("refRecTrimStartHandle");
+      const trimEndEl = el("refRecTrimEndHandle");
+      const trimMeta = el("refRecTrimMeta");
+      const showTrim = hasAudio && rec.phase !== "recording";
+      trimStartEl?.classList.toggle("hidden", !showTrim);
+      trimEndEl?.classList.toggle("hidden", !showTrim);
+      trimMeta?.classList.toggle("hidden", !hasAudio);
+      if (hasAudio && trimStartEl && trimEndEl) {
+        const lp = Math.max(0, Math.min(100, (rec.trimStartSec / dur) * 100));
+        const rp = Math.max(lp, Math.min(100, ((rec.trimEndSec || dur) / dur) * 100));
+        trimStartEl.style.left = `${lp}%`;
+        trimEndEl.style.left = `${rp}%`;
+        const kept = Math.max(0, (rec.trimEndSec || dur) - rec.trimStartSec);
+        if (el("refRecTrimKept")) el("refRecTrimKept").textContent = `Kept: ${fmtRecClock(kept)}`;
+        if (el("refRecTrimRange")) el("refRecTrimRange").textContent = `${fmtRecClock(rec.trimStartSec)}–${fmtRecClock(rec.trimEndSec || dur)}`;
+      }
+
+      const punchBtn = el("btnRefRecPunch");
+      if (punchBtn) punchBtn.classList.toggle("hidden", rec.phase !== "paused");
+
+      const screenBtn = el("btnRefRecScreenAudio");
+      const screenCircle = el("refRecScreenCircle");
+      if (screenBtn) {
+        screenBtn.classList.toggle("is-armed", rec.screenAudioArmed);
+        screenBtn.setAttribute("aria-pressed", String(rec.screenAudioArmed));
+      }
+      if (screenCircle) {
+        screenCircle.setAttribute("fill", rec.screenAudioArmed ? "#ef4444" : "#52525b");
+      }
+
+      const centerBtn = el("btnRefRecCenter");
+      if (centerBtn) {
+        centerBtn.classList.toggle("is-active", rec.phase === "recording" || (rec.phase === "paused" && rec.isPlaying));
+        if (rec.phase === "idle") {
+          centerBtn.setAttribute("aria-label", "Record Audio");
+          centerBtn.title = "Start recording (Spacebar or Ctrl+Spacebar)";
+          centerBtn.innerHTML = '<span class="ref-rec-red-dot-lg"></span>';
+        } else if (rec.phase === "recording") {
+          centerBtn.setAttribute("aria-label", "Stop Recording");
+          centerBtn.title = "Stop recording temporarily (Spacebar)";
+          centerBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
+        } else {
+          centerBtn.setAttribute("aria-label", rec.isPlaying ? "Stop Playback" : "Play Recorded Audio");
+          centerBtn.title = rec.isPlaying ? "Stop playback (Spacebar)" : "Play recorded audio (Spacebar)";
+          centerBtn.innerHTML = rec.isPlaying
+            ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
+            : '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"/></svg>';
+        }
+      }
+
+      const doneBtn = el("btnRefRecDone");
+      if (doneBtn) doneBtn.disabled = !hasAudio;
+      drawRefRecorderWaveform();
+    }
+
+    function setRefRecError(msg) {
+      const box = el("refRecError");
+      if (!box) return;
+      if (msg) {
+        box.textContent = msg;
+        box.classList.remove("hidden");
+      } else {
+        box.textContent = "";
+        box.classList.add("hidden");
+      }
+    }
+
+    function stopRefRecRecordingTemporarily() {
+      const rec = state.refRecorder;
+      if (rec.phase !== "recording") return;
+      if (rec.rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rec.rafId);
+        rec.rafId = null;
+      }
+      disconnectRefRecNodes();
+      if (rec.micStream) {
+        rec.micStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        rec.micStream = null;
+      }
+      rec.phase = "paused";
+      const sr = rec.sampleRate || 48000;
+      const totalDur = rec.totalSamples / sr;
+      rec.playheadSec = Math.max(0, Math.min(totalDur, rec.lastTakeStartSample / sr));
+      if (rec.trimEndSec <= 0 || rec.trimEndSec > totalDur) {
+        rec.trimEndSec = totalDur;
+      }
+      syncRefRecorderUi();
+    }
+
+    async function startRefRecRecording() {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording") return;
+      setRefRecError("");
+      stopRefRecPlayback();
+
+      const srInit = rec.sampleRate || 48000;
+      if (rec.insertSample >= srInit * MAX_REC_SEC) {
+        setRefRecError("Maximum 10:00 recording length reached.");
         return;
       }
+
+      try {
+        let stream = null;
+        if (rec.screenAudioArmed) {
+          const liveScreen = (rec.screenStream?.getAudioTracks() || []).some((t) => t.readyState === "live");
+          if (liveScreen && rec.screenStream) {
+            stream = rec.screenStream;
+          } else {
+            if (!navigator.mediaDevices?.getDisplayMedia) {
+              throw new Error("Screen audio capture is not supported.");
+            }
+            const dStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+            });
+            dStream.getVideoTracks().forEach((vt) => { try { vt.stop(); } catch {} });
+            if (dStream.getAudioTracks().length === 0) {
+              throw new Error('No screen audio shared. Enable "Share audio" when picking screen/tab.');
+            }
+            dStream.getAudioTracks().forEach((at) => {
+              at.onended = () => {
+                if (rec.phase === "recording" && rec.activeCaptureMode === "screen") {
+                  stopRefRecRecordingTemporarily();
+                }
+              };
+            });
+            rec.screenStream = dStream;
+            stream = dStream;
+          }
+          rec.activeCaptureMode = "screen";
+        } else {
+          if (!navigator.mediaDevices?.getUserMedia) {
+            throw new Error("Microphone recording is unavailable.");
+          }
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              channelCount: { ideal: 2 },
+              sampleRate: { ideal: 48000 },
+            },
+          });
+          rec.micStream = stream;
+          rec.activeCaptureMode = "mic";
+        }
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) throw new Error("Web Audio API unavailable.");
+        if (!rec.recCtx || rec.recCtx.state === "closed") {
+          rec.recCtx = new AudioCtx({ latencyHint: "interactive" });
+        }
+        if (rec.recCtx.state === "suspended") await rec.recCtx.resume().catch(() => {});
+        if (rec.totalSamples === 0) rec.sampleRate = rec.recCtx.sampleRate || 48000;
+
+        const sr = rec.sampleRate || 48000;
+        const maxSamples = sr * MAX_REC_SEC;
+        const audioOnly = new MediaStream(stream.getAudioTracks());
+        const chNum = Math.min(2, Math.max(1, stream.getAudioTracks()[0]?.getSettings?.().channelCount || 2));
+
+        disconnectRefRecNodes();
+        const src = rec.recCtx.createMediaStreamSource(audioOnly);
+        const proc = rec.recCtx.createScriptProcessor(2048, chNum, chNum);
+        const zeroGain = rec.recCtx.createGain();
+        zeroGain.gain.value = 0;
+
+        rec.lastTakeStartSample = rec.insertSample;
+        const prevAtEnd = rec.totalSamples === 0 || Math.abs(rec.trimEndSec - rec.totalSamples / sr) < 0.08;
+
+        proc.onaudioprocess = (ev) => {
+          if (rec.phase !== "recording") return;
+          const inBuf = ev.inputBuffer;
+          const nCh = Math.max(1, Math.min(2, inBuf.numberOfChannels || 1));
+          const chunkLen = inBuf.length;
+          const safeIns = Math.max(0, Math.min(maxSamples, rec.insertSample));
+          const copyLen = Math.min(chunkLen, Math.max(0, maxSamples - safeIns));
+          const newTotal = Math.max(rec.totalSamples, safeIns + copyLen);
+          const nextChannels = [];
+          for (let c = 0; c < nCh; c++) {
+            const dst = new Float32Array(newTotal);
+            const oldCh = rec.channels[c] || rec.channels[0];
+            if (oldCh && rec.totalSamples > 0) dst.set(oldCh.subarray(0, rec.totalSamples), 0);
+            dst.set(inBuf.getChannelData(c).subarray(0, copyLen), safeIns);
+            nextChannels.push(dst);
+          }
+          rec.channels = nextChannels;
+          rec.insertSample = safeIns + copyLen;
+          rec.totalSamples = newTotal;
+          rec.playheadSec = rec.insertSample / sr;
+          if (prevAtEnd) rec.trimEndSec = newTotal / sr;
+          if (rec.insertSample >= maxSamples) stopRefRecRecordingTemporarily();
+        };
+
+        src.connect(proc);
+        proc.connect(zeroGain);
+        zeroGain.connect(rec.recCtx.destination);
+        rec.recSource = src;
+        rec.recProcessor = proc;
+        rec.recSilenceGain = zeroGain;
+        rec.phase = "recording";
+        syncRefRecorderUi();
+
+        const tick = () => {
+          if (rec.phase !== "recording") return;
+          syncRefRecorderUi();
+          rec.rafId = requestAnimationFrame(tick);
+        };
+        rec.rafId = requestAnimationFrame(tick);
+      } catch (err) {
+        setRefRecError(err.message || String(err));
+        rec.phase = rec.totalSamples > 0 ? "paused" : "idle";
+        syncRefRecorderUi();
+      }
+    }
+
+    async function startRefRecPlayback() {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording" || rec.totalSamples === 0 || !rec.channels.length) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      try {
+        stopRefRecPlayback();
+        if (!rec.playCtx || rec.playCtx.state === "closed") rec.playCtx = new AudioCtx();
+        if (rec.playCtx.state === "suspended") await rec.playCtx.resume().catch(() => {});
+        const sr = rec.sampleRate || 48000;
+        const nCh = Math.max(1, Math.min(2, rec.channels.length));
+        const aBuf = rec.playCtx.createBuffer(nCh, rec.totalSamples, sr);
+        for (let c = 0; c < nCh; c++) aBuf.getChannelData(c).set(rec.channels[c].subarray(0, rec.totalSamples));
+        if (!rec.playGain) {
+          rec.playGain = rec.playCtx.createGain();
+          rec.playGain.connect(rec.playCtx.destination);
+        }
+        const volVal = Number(el("volumeBar")?.value);
+        rec.playGain.gain.value = Number.isFinite(volVal) ? volVal : 1;
+
+        const dur = rec.totalSamples / sr;
+        const tStart = Math.max(0, Math.min(dur, rec.trimStartSec));
+        const tEnd = Math.max(tStart + 0.02, Math.min(dur, rec.trimEndSec || dur));
+        let startAt = rec.playheadSec;
+        if (!Number.isFinite(startAt) || startAt < tStart || startAt >= tEnd - 0.02) startAt = tStart;
+
+        const srcNode = rec.playCtx.createBufferSource();
+        srcNode.buffer = aBuf;
+        srcNode.connect(rec.playGain);
+        rec.playStartOffsetSec = startAt;
+        rec.playStartedAtCtxTime = rec.playCtx.currentTime;
+        rec.playStopBoundSec = tEnd;
+        rec.playSource = srcNode;
+        rec.isPlaying = true;
+        syncRefRecorderUi();
+
+        srcNode.onended = () => {
+          if (rec.playSource !== srcNode) return;
+          rec.playSource = null;
+          rec.isPlaying = false;
+          const rst = Math.max(tStart, rec.lastTakeStartSample / sr);
+          rec.playheadSec = rst <= tEnd - 0.05 ? rst : tStart;
+          syncRefRecorderUi();
+        };
+        srcNode.start(0, startAt, Math.max(0.01, tEnd - startAt));
+
+        const tickPlay = () => {
+          if (!rec.isPlaying || !rec.playCtx) return;
+          const pos = Math.min(rec.playStopBoundSec, rec.playStartOffsetSec + Math.max(0, rec.playCtx.currentTime - rec.playStartedAtCtxTime));
+          rec.playheadSec = pos;
+          syncRefRecorderUi();
+          if (pos < rec.playStopBoundSec) rec.rafId = requestAnimationFrame(tickPlay);
+        };
+        rec.rafId = requestAnimationFrame(tickPlay);
+      } catch (err) {
+        setRefRecError(err.message || String(err));
+        rec.isPlaying = false;
+        syncRefRecorderUi();
+      }
+    }
+
+    async function uploadAudioReferenceFiles(files) {
+      if (!files.length || !state.project) return;
       const existingCount = Array.isArray(state.project.audioReferences)
         ? state.project.audioReferences.length
         : 0;
-      const remainingSlots = Math.max(0, 3 - existingCount);
+      const remainingSlots = Math.max(0, MAX_REFS_COUNT - existingCount);
       if (remainingSlots <= 0) {
-        el("refStatus").textContent = "Maximum 3 audio references allowed per project.";
-        e.target.value = "";
+        const statusEl = el("refStatus");
+        if (statusEl) {
+          statusEl.textContent = `Maximum ${MAX_REFS_COUNT} audio references allowed per project.`;
+          statusEl.classList.remove("hidden");
+        }
         return;
       }
       const filesToUpload = files.slice(0, remainingSlots);
@@ -6521,9 +7265,170 @@
           statusEl.textContent = `Reference error: ${err.message}`;
           statusEl.classList.remove("hidden");
         }
-      } finally {
-        e.target.value = "";
       }
+    }
+
+    el("refUploadLabel")?.addEventListener("click", (e) => {
+      if (e.target === el("refFileInput")) return;
+      e.preventDefault();
+      if (!state.project) return;
+      const refs = state.project.audioReferences || [];
+      if (refs.length >= MAX_REFS_COUNT) return;
+      state.refRecorder.chooserOpen = true;
+      state.refRecorder.open = false;
+      el("refUploadLabel")?.classList.add("hidden");
+      el("refActionChooser")?.classList.remove("hidden");
+    });
+
+    el("btnRefChooserClose")?.addEventListener("click", () => {
+      state.refRecorder.chooserOpen = false;
+      el("refActionChooser")?.classList.add("hidden");
+      const refs = state.project?.audioReferences || [];
+      el("refUploadLabel")?.classList.toggle("hidden", refs.length >= MAX_REFS_COUNT);
+    });
+
+    el("btnRefChooseUpload")?.addEventListener("click", () => {
+      state.refRecorder.chooserOpen = false;
+      el("refActionChooser")?.classList.add("hidden");
+      const refs = state.project?.audioReferences || [];
+      el("refUploadLabel")?.classList.toggle("hidden", refs.length >= MAX_REFS_COUNT);
+      el("refFileInput")?.click();
+    });
+
+    el("btnRefChooseRecord")?.addEventListener("click", () => {
+      cleanupRefRecorderStreamsAndReset(false);
+      state.refRecorder.chooserOpen = false;
+      state.refRecorder.open = true;
+      setRefRecError("");
+      el("refActionChooser")?.classList.add("hidden");
+      el("refUploadLabel")?.classList.add("hidden");
+      el("refRecorderCard")?.classList.remove("hidden");
+      syncRefRecorderUi();
+    });
+
+    el("btnRefRecClose")?.addEventListener("click", () => {
+      cleanupRefRecorderStreamsAndReset(true);
+    });
+
+    el("btnRefRecScreenAudio")?.addEventListener("click", () => {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording" && rec.activeCaptureMode === "screen") {
+        stopRefRecRecordingTemporarily();
+        return;
+      }
+      rec.screenAudioArmed = !rec.screenAudioArmed;
+      if (!rec.screenAudioArmed && rec.screenStream && rec.phase !== "recording") {
+        rec.screenStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        rec.screenStream = null;
+      }
+      syncRefRecorderUi();
+    });
+
+    el("btnRefRecPunch")?.addEventListener("click", () => {
+      startRefRecRecording();
+    });
+
+    el("btnRefRecCenter")?.addEventListener("click", () => {
+      const rec = state.refRecorder;
+      if (rec.phase === "idle") startRefRecRecording();
+      else if (rec.phase === "recording") stopRefRecRecordingTemporarily();
+      else if (rec.isPlaying) stopRefRecPlayback();
+      else startRefRecPlayback();
+    });
+
+    el("btnRefRecDone")?.addEventListener("click", async () => {
+      const rec = state.refRecorder;
+      if (rec.phase === "recording") stopRefRecRecordingTemporarily();
+      stopRefRecPlayback();
+      const total = rec.totalSamples || 0;
+      const sr = rec.sampleRate || 48000;
+      if (total <= 0 || !rec.channels.length) return;
+      const startSample = Math.max(0, Math.min(total - 1, Math.floor(rec.trimStartSec * sr)));
+      const endSample = Math.max(startSample + 1, Math.min(total, Math.ceil((rec.trimEndSec || total / sr) * sr)));
+      const wavBlob = encodeLosslessWav24Js(rec.channels, sr, startSample, endSample);
+      const nextIdx = (state.project?.audioReferences?.length || 0) + 1;
+      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+      const wavFile = new File([wavBlob], `Recording_${nextIdx}_${stamp}.wav`, { type: "audio/wav" });
+      cleanupRefRecorderStreamsAndReset(true);
+      await uploadAudioReferenceFiles([wavFile]);
+    });
+
+    el("refRecWaveWrap")?.addEventListener("click", (e) => {
+      const rec = state.refRecorder;
+      if (rec.draggingTrim || rec.phase === "recording") return;
+      const sr = rec.sampleRate || 48000;
+      const totalDur = rec.totalSamples / sr;
+      if (totalDur <= 0) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const clickedSec = ratio * totalDur;
+      const samplePos = Math.max(0, Math.min(rec.totalSamples, Math.round(clickedSec * sr)));
+      rec.insertSample = samplePos;
+      rec.lastTakeStartSample = samplePos;
+      rec.playheadSec = clickedSec;
+      if (rec.isPlaying) startRefRecPlayback();
+      else syncRefRecorderUi();
+    });
+
+    el("refRecTrimStartHandle")?.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      state.refRecorder.draggingTrim = "start";
+    });
+    el("refRecTrimEndHandle")?.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      state.refRecorder.draggingTrim = "end";
+    });
+    window.addEventListener("pointermove", (ev) => {
+      const rec = state.refRecorder;
+      if (!rec.draggingTrim) return;
+      const box = el("refRecWaveWrap");
+      const totalDur = rec.totalSamples / (rec.sampleRate || 48000);
+      if (!box || totalDur <= 0) return;
+      const rect = box.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      const sec = ratio * totalDur;
+      if (rec.draggingTrim === "start") {
+        rec.trimStartSec = Math.max(0, Math.min((rec.trimEndSec || totalDur) - 0.05, sec));
+        if (rec.playheadSec < rec.trimStartSec) rec.playheadSec = rec.trimStartSec;
+      } else {
+        rec.trimEndSec = Math.max(rec.trimStartSec + 0.05, Math.min(totalDur, sec));
+        if (rec.playheadSec > rec.trimEndSec) rec.playheadSec = rec.trimEndSec;
+      }
+      syncRefRecorderUi();
+    });
+    window.addEventListener("pointerup", () => {
+      if (state.refRecorder) state.refRecorder.draggingTrim = null;
+    });
+
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        const rec = state.refRecorder;
+        if (!rec?.open) return;
+        if (e.code !== "Space" && e.key !== " ") return;
+        const target = e.target;
+        const tag = target?.tagName?.toUpperCase() || "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.ctrlKey || e.metaKey) {
+          if (rec.phase !== "recording") startRefRecRecording();
+          return;
+        }
+        if (rec.phase === "idle") startRefRecRecording();
+        else if (rec.phase === "recording") stopRefRecRecordingTemporarily();
+        else if (rec.isPlaying) stopRefRecPlayback();
+        else startRefRecPlayback();
+      },
+      true
+    );
+
+    el("refFileInput").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      state.refRecorder.chooserOpen = false;
+      el("refActionChooser")?.classList.add("hidden");
+      await uploadAudioReferenceFiles(files);
     });
 
     // Image Reference (Album Artwork) upload, remove in header, 2D omnidirectional crop + hover arrow pan + fullscreen metadata editing & reorder
