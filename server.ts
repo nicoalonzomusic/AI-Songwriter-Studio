@@ -7,8 +7,8 @@ import { createServer as createViteServer } from 'vite';
 import zlib from 'zlib';
 
 const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
-const GEMINI_MODEL = 'gemini-4-hydrogen';
-const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_MODEL = (process.env.SONGWRITER_GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
+const GEMINI_FALLBACK_MODEL = (process.env.SONGWRITER_FALLBACK_MODEL || 'gemini-3.1-flash-lite').trim();
 let hydrogenQuotaExhaustedUntil = 0;
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -29,42 +29,77 @@ interface GenerateResultWithModel {
   modelUsed: string;
 }
 
+function extractResponseTextSafe(resp: any): string {
+  const direct = typeof resp?.text === 'string' ? resp.text.trim() : '';
+  if (direct) return direct;
+  const parts = resp?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    const joined = parts
+      .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+    if (joined) return joined;
+  }
+  return '';
+}
+
 async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string }
 ): Promise<GenerateResultWithModel> {
   const preferFallback = Date.now() < hydrogenQuotaExhaustedUntil;
-  const modelsToTry = preferFallback
-    ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL]
-    : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL];
+  const modelsToTry = Array.from(
+    new Set(
+      (preferFallback ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL] : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]).filter(Boolean)
+    )
+  );
 
   let lastErr: unknown;
   for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     const currentModel = modelsToTry[mIdx];
     const isPrimary = currentModel === GEMINI_MODEL;
     const maxAttempts = isPrimary ? 1 : 2;
+    let stripThinkingConfig = false;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const modelParams = { ...params, model: currentModel };
-        if (currentModel === GEMINI_FALLBACK_MODEL && modelParams.config?.thinkingConfig) {
+        if (stripThinkingConfig && modelParams.config?.thinkingConfig) {
+          const { thinkingConfig: _drop, ...restCfg } = modelParams.config as Record<string, any>;
+          modelParams.config = restCfg;
+        } else if (currentModel === GEMINI_FALLBACK_MODEL && modelParams.config?.thinkingConfig) {
           modelParams.config = {
             ...modelParams.config,
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           };
         }
         const resp = await ai.models.generateContent(modelParams);
+        if (!extractResponseTextSafe(resp)) {
+          throw new Error(`Empty response from ${currentModel}`);
+        }
         return { response: resp, modelUsed: currentModel };
       } catch (err: any) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        // If a future or custom-configured model does not support thinkingConfig, retry cleanly without it
+        if (/thinking/i.test(msg) && !stripThinkingConfig && params.config?.thinkingConfig) {
+          stripThinkingConfig = true;
+          try {
+            const { thinkingConfig: _drop, ...restCfg } = (params.config || {}) as Record<string, any>;
+            const respNoThink = await ai.models.generateContent({ ...params, model: currentModel, config: restCfg });
+            if (extractResponseTextSafe(respNoThink)) {
+              return { response: respNoThink, modelUsed: currentModel };
+            }
+          } catch (retryErr) {
+            lastErr = retryErr;
+          }
+        }
         const isQuota = /\b(429|RESOURCE_EXHAUSTED|quota exceeded|limit exceeded)\b/i.test(msg);
         if (isQuota && isPrimary) {
           hydrogenQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
-          break; // Immediately try fallback model without sleeping
+          break;
         }
-        const isTransient = /\b(500|502|503|504|UNAVAILABLE|high demand|overloaded|ETIMEDOUT|ECONNRESET)\b/i.test(msg);
-        if (isTransient && isPrimary) {
-          break; // Try fallback model
+        if (isPrimary && mIdx + 1 < modelsToTry.length) {
+          break;
         }
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 600));
@@ -250,6 +285,24 @@ async function startServer() {
     });
   });
 
+  app.get('/api/capture-environment', (req, res) => {
+    const ua = String(req.headers['user-agent'] || '');
+    const isAndroidUa = /Android|SamsungBrowser/i.test(ua);
+    const isWindowsUa = /Windows NT|Win64|Win32/i.test(ua);
+    const isDeX = /DeX/i.test(ua);
+    res.json({
+      platform: isAndroidUa ? (isDeX ? 'samsung-dex-phone' : 'android-phone') : isWindowsUa ? 'windows-pc-desktop' : 'web-desktop',
+      permissionsPolicyHeader: 'microphone=*, display-capture=*, autoplay=*',
+      recordAudioPriority: isAndroidUa
+        ? ['Phone Microphone (Galaxy S9 / Android HAL)', 'Uncompressed mono/raw fallback', 'Internal audio bus fallback']
+        : ['Pro USB Interface (Apollo Twin USB / UAD / Focusrite, +48V unrestricted sample rate)', 'Uncompressed raw PC stereo/mono mic', 'Internal audio bus fallback'],
+      screenAudioPriority: isAndroidUa
+        ? ['MediaProjection Screen/App Audio (keep paired video track alive via headless muted sink)', 'Android Remote Submix / System Loopback', 'In-app WebAudio/Media bus']
+        : ['PC Display/Tab System Audio (with video paused on desktop)', 'Windows WASAPI Loopback / Stereo Mix (excluding phone mics)', 'In-app WebAudio/Media bus'],
+      targetRoot: 'D:\\SongwriterAI',
+    });
+  });
+
   app.post('/api/preview/analyze-image', async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
@@ -336,6 +389,8 @@ async function startServer() {
       const mimeType = rawMime.startsWith('audio/') ? rawMime.split(';')[0] : 'audio/wav';
       const fileName = String(body.fileName || 'audio').trim();
       const localTelemetry = String(body.localTelemetry || '').trim();
+      const isMainInstrumental = Boolean(body.isMainInstrumental);
+      const fnHints = body.filenameHints && typeof body.filenameHints === 'object' ? (body.filenameHints as Record<string, any>) : null;
       if (!audioBase64) {
         res.status(400).json({ error: 'audioBase64 is required.' });
         return;
@@ -344,6 +399,17 @@ async function startServer() {
         res.status(413).json({ error: 'Audio payload too large for direct analysis.' });
         return;
       }
+
+      const fnHintText = fnHints
+        ? [
+            fnHints.title ? `Title="${String(fnHints.title)}"` : '',
+            fnHints.bpm ? `ExplicitBPM=${fnHints.bpm}` : '',
+            fnHints.key ? `ExplicitKey="${String(fnHints.key)}"` : '',
+            fnHints.mainProducer ? `Producer="${String(fnHints.mainProducer)}"` : '',
+          ]
+            .filter(Boolean)
+            .join(', ')
+        : '';
 
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
         contents: {
@@ -356,30 +422,36 @@ async function startServer() {
             },
             {
               text:
-                `Listen carefully to and analyze this uploaded/recorded Audio Reference ("${fileName}").${localTelemetry ? ` Client acoustic measurement: ${localTelemetry}.` : ''} ` +
-                'It may be speech, spoken word, rapping, singing, melody/vocals, any instrumentation, a beat, sound effects, room/ambient noise, or a full mix. ' +
+                `Listen carefully to and analyze this uploaded${isMainInstrumental ? ' Main Instrumental' : '/recorded Audio Reference'} ("${fileName}").` +
+                `${localTelemetry ? ` Client acoustic DSP measurement: ${localTelemetry}.` : ''}` +
+                `${fnHintText ? ` Parsed filename metadata hints: ${fnHintText}.` : ''} ` +
+                (isMainInstrumental
+                  ? 'Count the true musical downbeats and backbeats (snare/clap on beats 2 and 4) carefully to avoid half-time or double-time BPM errors, and identify the exact harmonic tonal center and mode (major vs minor). '
+                  : 'It may be speech, spoken word, rapping, singing, melody/vocals, any instrumentation, a beat, sound effects, room/ambient noise, or a full mix. ') +
                 'Identify accurately what is ACTUALLY heard in the audio: ' +
-                '1) If speech, rapping, or singing is heard, state the vocal delivery/cadence/flow/emotion and summarize or quote key intelligible words/topic; ' +
-                '2) If instrumentation or beat is heard, name the instruments, groove, and mood; ' +
+                '1) If speech, rapping, or singing is heard anywhere in the audio, transcribe or faithfully capture those spoken/rapped/sung words into `detectedLyrics` AND note vocal delivery/flow/emotion in `vibeSummary`; if purely instrumental/SFX with zero vocals or speech, return `detectedLyrics: ""`; ' +
+                '2) If instrumentation or beat is heard, name the instruments, groove, and mood accurately; ' +
                 '3) If noise/SFX/ambient audio, describe the exact sound character honestly; ' +
-                '4) Provide estimatedBpm (integer or null if non-rhythmic/free speech/noise) and estimatedKey (e.g. "A minor" or "" if non-tonal). ' +
-                'Return concise vibeSummary (max 220 characters, NO filename/bytes clutter) in JSON.',
+                '4) Provide estimatedBpm (exact integer BPM 40-240 matching primary musical pulse — honor filename explicit BPM if acoustic pulse aligns — or null ONLY if non-rhythmic/free speech/noise), downbeatOffsetSec (timestamp in seconds of the first true Bar 1 Beat 1 kick/downbeat between 0 and 12 seconds), and estimatedKey (concise standard tonic+mode e.g. "C maj", "Am", "Bbm", "F#m", "Eb maj", or "" if purely non-tonal percussion/noise). ' +
+                'Return concise vibeSummary (max 220 characters, NO clutter), estimatedBpm, downbeatOffsetSec, estimatedKey, and detectedLyrics in JSON.',
             },
           ],
         },
         config: {
           systemInstruction:
-            'You are a world-class audio engineer and songwriting analyst. Accurately identify whatever is heard in the audio—speech, rapping, singing, instruments, percussion, ambient noise, tempo, and key—without inventing unheard elements.',
+            'You are a world-class audio engineer, lyric transcriber, music theorist, and songwriting analyst. Accurately identify whatever is heard in the audio—speech, rapping, singing, verbatim/audible lyrics, instruments, percussion, ambient noise, exact BPM, exact Bar-1 Beat-1 downbeat offset, and exact musical Key—without inventing unheard elements.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
               estimatedBpm: { type: Type.INTEGER, nullable: true },
+              downbeatOffsetSec: { type: Type.NUMBER, nullable: true },
               estimatedKey: { type: Type.STRING },
               vibeSummary: { type: Type.STRING },
+              detectedLyrics: { type: Type.STRING },
             },
-            required: ['estimatedKey', 'vibeSummary'],
+            required: ['estimatedKey', 'vibeSummary', 'detectedLyrics'],
           },
         },
       });
@@ -394,21 +466,142 @@ async function startServer() {
         const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
         parsed = JSON.parse(cleaned);
       } catch {
-        parsed = { vibeSummary: rawText.slice(0, 220), estimatedKey: '' };
+        parsed = { vibeSummary: rawText.slice(0, 220), estimatedKey: '', detectedLyrics: '' };
       }
       const vibeSummary = String(parsed.vibeSummary || '').trim().replace(/\s+/g, ' ').slice(0, 240);
       const bpmNum = Number(parsed.estimatedBpm);
       const estimatedBpm = Number.isFinite(bpmNum) && bpmNum >= 40 && bpmNum <= 240 ? Math.round(bpmNum) : null;
+      const dbNum = Number(parsed.downbeatOffsetSec);
+      const downbeatOffsetSec = Number.isFinite(dbNum) && dbNum >= 0 && dbNum <= 20 ? Number(dbNum.toFixed(4)) : null;
       const estimatedKey = String(parsed.estimatedKey || '').trim().slice(0, 32);
+      const detectedLyrics = String(parsed.detectedLyrics || '').trim().slice(0, 4000);
       res.json({
         vibeSummary,
         estimatedBpm,
+        downbeatOffsetSec,
         estimatedKey,
+        detectedLyrics,
         model: modelUsed,
       });
     } catch (err) {
       res.status(502).json({
         error: `Audio analysis failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/grid-bpm', async (req, res) => {
+    const ai = getGeminiClient();
+    const body = req.body || {};
+    const enteredBpmRaw = Number(body.enteredBpm);
+    const localBpmRaw = Number(body.localBpm);
+    const localGridOriginRaw = Number(body.localGridOriginSec);
+    const hasEnteredBpm = Number.isFinite(enteredBpmRaw) && enteredBpmRaw >= 30 && enteredBpmRaw <= 260;
+    const fallbackBpm = hasEnteredBpm
+      ? enteredBpmRaw
+      : Number.isFinite(localBpmRaw) && localBpmRaw >= 30 && localBpmRaw <= 260
+      ? Math.round(localBpmRaw)
+      : 120;
+    const fallbackOrigin =
+      Number.isFinite(localGridOriginRaw) && localGridOriginRaw >= 0 && localGridOriginRaw <= 20
+        ? Number(localGridOriginRaw.toFixed(4))
+        : 0;
+
+    if (!ai) {
+      res.json({
+        gridBpm: fallbackBpm,
+        downbeatOffsetSec: fallbackOrigin,
+        timeSignature: '4/4',
+        drumFeel: '4/4 beat grid',
+        source: 'dsp',
+      });
+      return;
+    }
+
+    try {
+      const audioBase64 = String(body.audioBase64 || '').trim();
+      const mimeType = String(body.mimeType || 'audio/wav').trim();
+      const fileName = String(body.fileName || 'instrumental').trim();
+      const onsetSummary = String(body.onsetSummary || '').trim();
+      if (!audioBase64) {
+        res.json({
+          gridBpm: fallbackBpm,
+          downbeatOffsetSec: fallbackOrigin,
+          timeSignature: '4/4',
+          drumFeel: '4/4 beat grid',
+          source: 'dsp',
+        });
+        return;
+      }
+
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: audioBase64,
+              },
+            },
+            {
+              text:
+                `Perform precision Pro Tools 2021 Bars|Beats Grid-to-BPM alignment on "${fileName}". ` +
+                `${hasEnteredBpm ? `Session entered BPM is ${enteredBpmRaw} (honor this exact tempo for the grid unless obviously double/half? NO—keep gridBpm = ${enteredBpmRaw} when user entered it, and find the exact Bar-1 Beat-1 downbeat phase offset!). ` : ''}` +
+                `${onsetSummary ? `DSP kick/snare onset telemetry: ${onsetSummary}. ` : ''}` +
+                `Listen carefully to where the Kick drums (beats 1 & 3), Snare/Clap backbeats (beats 2 & 4), and Hi-hats hit. ` +
+                `Return JSON with gridBpm (number 40-240), downbeatOffsetSec (exact seconds 0.0-12.0 of the primary Bar 1 Beat 1 kick/transient anchor), timeSignature ("4/4"), and brief drumFeel (e.g. "Trap kick 1&3, snappy snare 2&4, 1/16 hats").`,
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a precision DAW beat-grid and drum transient synchronization engine. Pinpoint exact BPM, Bar-1 Beat-1 downbeat timestamp, kick/snare pocket, and hi-hat subdivision cleanly.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              gridBpm: { type: Type.NUMBER },
+              downbeatOffsetSec: { type: Type.NUMBER },
+              timeSignature: { type: Type.STRING },
+              drumFeel: { type: Type.STRING },
+            },
+            required: ['gridBpm', 'downbeatOffsetSec', 'timeSignature'],
+          },
+        },
+      });
+
+      const rawText = (response?.text || '').trim();
+      let parsed: Record<string, any> = {};
+      try {
+        parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
+      } catch {
+        parsed = {};
+      }
+      const aiBpm = Number(parsed.gridBpm);
+      const gridBpm = hasEnteredBpm
+        ? enteredBpmRaw
+        : Number.isFinite(aiBpm) && aiBpm >= 40 && aiBpm <= 240
+        ? Math.round(aiBpm)
+        : fallbackBpm;
+      const aiOff = Number(parsed.downbeatOffsetSec);
+      const downbeatOffsetSec =
+        Number.isFinite(aiOff) && aiOff >= 0 && aiOff <= 16 ? Number(aiOff.toFixed(4)) : fallbackOrigin;
+      res.json({
+        gridBpm,
+        downbeatOffsetSec,
+        timeSignature: String(parsed.timeSignature || '4/4').trim() || '4/4',
+        drumFeel: String(parsed.drumFeel || '').trim().slice(0, 120),
+        model: modelUsed,
+        source: 'ai',
+      });
+    } catch {
+      res.json({
+        gridBpm: fallbackBpm,
+        downbeatOffsetSec: fallbackOrigin,
+        timeSignature: '4/4',
+        drumFeel: '4/4 beat grid',
+        source: 'dsp',
       });
     }
   });
@@ -525,6 +718,7 @@ async function startServer() {
       const inst = (body.instrumental && typeof body.instrumental === 'object' ? body.instrumental : {}) as Record<string, any>;
       const audioRefs: Array<Record<string, any>> = Array.isArray(body.audioReferences) ? body.audioReferences : [];
       const imageRef = body.imageReference && typeof body.imageReference === 'object' ? (body.imageReference as Record<string, any>) : null;
+      const allImages: Array<Record<string, any>> = Array.isArray(body.allImages) ? body.allImages.slice(0, 24) : [];
       const visibleSheetsRaw: Array<Record<string, any>> = Array.isArray(body.visibleSheets) ? body.visibleSheets : [];
       const visibleSheets = visibleSheetsRaw
         .filter((s) => s && typeof s === 'object' && !s.minimized && String(s.id || '').trim())
@@ -535,18 +729,49 @@ async function startServer() {
         : Array.isArray(body.activeLyricists)
         ? body.activeLyricists
         : [];
+      const allSavedLyricists: Array<Record<string, any>> = Array.isArray(body.allSavedLyricists)
+        ? body.allSavedLyricists
+        : lyricists;
 
       const lockedTitle = String(brief.title || '').trim();
       const manualBpm = String(inst.manualBpm || '').trim();
       const manualKey = String(inst.manualKey || '').trim();
       const detectedBpm = inst.estimatedBpm ? String(inst.estimatedBpm) : '';
       const detectedKey = String(inst.estimatedKey || '').trim();
-      const effBpm = manualBpm || detectedBpm || 'Not set';
-      const effKey = manualKey || detectedKey || 'Not set';
+      const effBpm = String(inst.effectiveBpm || manualBpm || detectedBpm || 'Not set').trim();
+      const effKey = String(inst.effectiveKey || manualKey || detectedKey || 'Not set').trim();
       const instName = String(inst.displayName || 'None uploaded').trim();
+      const instFnTitle = String(inst.filenameTitle || '').trim();
+      const instFnProducer = String(inst.filenameProducer || '').trim();
+      const instFnCollabs = Array.isArray(inst.filenameCollaborators)
+        ? inst.filenameCollaborators.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const instDetectedLyrics = String(inst.detectedLyrics || '').trim().slice(0, 4000);
       const instVibe = String(inst.vibeSummary || inst.analysis?.vibeSummary || '').trim();
       const instLockedVibe = Boolean(inst.userLockedVibe);
       const instNotes = String(inst.lyricsText || '').trim().slice(0, 4000);
+      const instMarkersRaw: Array<Record<string, any>> = Array.isArray(inst.markers) ? inst.markers : [];
+      const instMarkers = [...instMarkersRaw]
+        .filter((m) => m && typeof m === 'object' && Number.isFinite(Number(m.timeSec)))
+        .sort((a, b) => Number(a.timeSec) - Number(b.timeSec));
+      const instCurrentTimeSec = Number.isFinite(Number(inst.currentTimeSec)) ? Number(inst.currentTimeSec) : 0;
+      const instDurationSec = Number.isFinite(Number(inst.durationSec)) ? Number(inst.durationSec) : 0;
+
+      const bpmNumVal = Number(effBpm);
+      const tempoFeelNote =
+        Number.isFinite(bpmNumVal) && bpmNumVal > 0
+          ? bpmNumVal < 84
+            ? `Slow, spacious pocket (${bpmNumVal} BPM) — favor unhurried phrasing, sustained vowel space, and room to breathe between bars.`
+            : bpmNumVal <= 116
+            ? `Mid-tempo locked groove (${bpmNumVal} BPM) — favor balanced conversational phrasing, clear downbeat stresses, and steady 4/4 pocket.`
+            : `Upbeat/driving or half-time adaptable pulse (${bpmNumVal} BPM) — favor crisp rhythmic punch, tight syncopated syllables, and momentum.`
+          : '';
+      const bpmKeyMandate =
+        effBpm !== 'Not set' || effKey !== 'Not set'
+          ? `\nTEMPO & HARMONIC KEY MANDATE (APPLY ACROSS EVERY LINE, BUTTON & LYRICIST):` +
+            (effBpm !== 'Not set' ? `\n- BPM (${effBpm}): ${tempoFeelNote || `Shape syllable density, bar cadence, and rhythmic flow specifically for ${effBpm} BPM.`}` : '') +
+            (effKey !== 'Not set' ? `\n- Musical Key (${effKey}): Shape tonal mood, harmonic tension/lift, emotional register, and vocal imagery to suit ${effKey}.` : '')
+          : '';
 
       const contextLabel = priorContext.trim() && ['next_line', 'continue', 'custom', 'prompt'].includes(mode)
         ? 'PRIOR LYRICS BEFORE CURSOR'
@@ -569,7 +794,7 @@ async function startServer() {
                 .map((r: Record<string, any>) => `[${r.title || 'Ref'}]\n${String(r.text || '').slice(0, 500)}`)
                 .join('\n\n');
               return [
-                `--- Lyricist ${idx + 1} of ${lyricists.length}: ${l.name || 'Lyricist'} ---`,
+                `--- Active Lyricist ${idx + 1} of ${lyricists.length}: ${l.name || 'Lyricist'} ---`,
                 l.personality ? `MANDATORY PERSONALITY & RULES: ${l.personality}` : '',
                 l.voiceProfile ? `Voice Profile: ${l.voiceProfile}` : '',
                 refStr ? `Style & Song Influence References:\n${refStr}` : '',
@@ -578,12 +803,27 @@ async function startServer() {
                 .join('\n');
             })
             .join('\n\n')
-        : '(none applied)';
+        : '(none globally applied)';
+
+      const inactiveLyricists = allSavedLyricists.filter((l) => !l.isActive);
+      const inactiveLyricistsBlock = inactiveLyricists.length
+        ? `\nAVAILABLE LIBRARY LYRICISTS (ONLY APPLY IF EXPLICITLY REFERENCED BY NAME IN PROMPT OR A SECTION MARKER):\n` +
+          inactiveLyricists
+            .map((l) => {
+              const refs = Array.isArray(l.referenceLyrics) ? l.referenceLyrics : [];
+              const refStr = refs
+                .slice(0, 3)
+                .map((r: Record<string, any>) => `[${r.title || 'Ref'}] ${String(r.text || '').slice(0, 260)}`)
+                .join(' | ');
+              return `- ${l.name}: Personality=${l.personality || '(none)'}${l.voiceProfile ? ` | Voice=${l.voiceProfile}` : ''}${refStr ? ` | Samples=${refStr}` : ''}`;
+            })
+            .join('\n')
+        : '';
 
       const refTextEntries: Array<{ idx: number; name: string }> = [];
       const audioParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
       let totalAudioB64Chars = 0;
-      const cappedAudioRefs = audioRefs.slice(0, 8);
+      const cappedAudioRefs = audioRefs.slice(0, 12);
       const refsBlock = cappedAudioRefs.length
         ? cappedAudioRefs
             .map((r, i) => {
@@ -601,6 +841,7 @@ async function startServer() {
               const extraNote = extraBits.length ? ` (${extraBits.join(', ')})` : '';
               const rawAttached = String(r.lyricsText || r.attachedLyrics || '');
               const attached = rawAttached.trim() ? rawAttached.slice(0, 4000) : '';
+              const rDetectedLyrics = String(r.detectedLyrics || '').trim().slice(0, 2000);
               if (attached) {
                 refTextEntries.push({ idx, name: rName });
               }
@@ -624,28 +865,51 @@ async function startServer() {
               return [
                 `Audio Reference #${idx} — File: "${rName}"${attachedAudioTag}`,
                 vibeLine,
+                rDetectedLyrics
+                  ? `   Auto-Detected Spoken/Sung Lyrics in Audio #${idx}:\n   <<<\n${rDetectedLyrics}\n   >>>`
+                  : '',
                 attached
-                  ? `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}" ONLY — LOCKED IN SESSION):\n   <<<\n${attached}\n   >>>`
-                  : `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}"): (none attached)`,
-              ].join('\n');
+                  ? `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}" ONLY — Paper-with-Pencil box; AUTO-CLASSIFY whether this text is actual song lyrics vs mood/personality/AI instructions & obey accurately):\n   <<<\n${attached}\n   >>>`
+                  : `   Attached Reference Lyrics/Text for Audio Reference #${idx} ("${rName}"): (none)`,
+              ]
+                .filter(Boolean)
+                .join('\n');
             })
             .join('\n\n')
         : '(none uploaded)';
 
       const lyricistAudioBridge =
         lyricists.length && cappedAudioRefs.length
-          ? `\n\nAUDIO REFERENCE AWARENESS FOR ALL ACTIVE LYRICISTS:\nActive Lyricist(s) also know all ${cappedAudioRefs.length} uploaded Audio Reference file(s) and each file's exact locked Attached Reference Lyrics/Text (${refTextEntries.length ? refTextEntries.map((e) => `#${e.idx} "${e.name}"`).join(', ') : 'none with attached text'}) shown under AUDIO REFERENCES below. Distinguish each Audio Reference cleanly 1-to-1 and apply them together or individually.`
+          ? `\n\nAUDIO REFERENCE AWARENESS FOR ALL ACTIVE LYRICISTS:\nActive Lyricist(s) know all ${cappedAudioRefs.length} uploaded Audio Reference file(s), auto-detected vocals/lyrics in them, and each file's exact Paper-with-Pencil text (${refTextEntries.length ? refTextEntries.map((e) => `#${e.idx} "${e.name}"`).join(', ') : 'none with entered text'}).`
           : '';
+
+      // Determine which images are explicitly named in prompt/button/markers so we attach their pixels alongside currently displayed image
+      const combinedInstructionCorpus = [
+        userInstruction,
+        buttonInstruction,
+        ...instMarkers.map((m) => `${m.title || ''} ${m.promptText || ''}`),
+      ].join('\n');
+      const explicitImageIndices = new Set<number>();
+      for (const m of combinedInstructionCorpus.matchAll(/\bimages?\s*#?\s*(\d+)\b/gi)) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n >= 1 && n <= 24) explicitImageIndices.add(n);
+      }
+      const wantsAllImages = /\b(all\s+(uploaded\s+)?images|every\s+image|all\s+\d+\s+images)\b/i.test(
+        combinedInstructionCorpus
+      );
 
       let imgBlock = '(none uploaded)';
       const imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
       if (imageRef) {
+        const curIdx = Number(imageRef.index1Based || 1);
+        const totalImgs = Number(imageRef.totalUploadedImages || allImages.length || 1);
         const desc = String(imageRef.description || imageRef.vibeSummary || '').trim();
         const lockFlag = imageRef.userLockedDescription
           ? 'USER-LOCKED DESCRIPTION (STRICTLY AUTHORITATIVE)'
           : 'AI VISUAL DESCRIPTION';
         const cropSummary = String(imageRef.cropSummary || imageRef.crop?.summary || '').trim();
         imgBlock = [
+          `CURRENTLY DISPLAYED 1:1 ALBUM ARTWORK (Image #${curIdx} of ${totalImgs} uploaded) — APPLY AS PRIMARY VISUAL INSPIRATION:`,
           `File: ${imageRef.name || 'Album Artwork'} ${imageRef.dimensionsText || ''}`.trim(),
           desc ? `${lockFlag}: ${desc}` : '',
           cropSummary ? `Active Cropped View: ${cropSummary}` : '',
@@ -669,6 +933,72 @@ async function startServer() {
             },
           });
         }
+
+        if (allImages.length > 1) {
+          const otherImgLines: string[] = [];
+          for (const extra of allImages) {
+            const eIdx = Number(extra.index1Based || 0);
+            if (!eIdx || extra.isCurrentlyDisplayed) continue;
+            const eDesc = String(extra.description || extra.vibeSummary || '').trim();
+            otherImgLines.push(
+              `- Image #${eIdx} ("${extra.name || 'Artwork'}"): ${eDesc || '(uploaded)'}`
+            );
+            if ((explicitImageIndices.has(eIdx) || wantsAllImages) && extra.imageBase64 && imageParts.length < 10) {
+              imageParts.push({
+                inlineData: {
+                  mimeType: String(extra.mimeType || 'image/jpeg'),
+                  data: String(extra.imageBase64),
+                },
+              });
+            }
+          }
+          if (otherImgLines.length > 0) {
+            imgBlock +=
+              `\n\nOTHER UPLOADED IMAGES IN CAROUSEL (DO NOT USE UNLESS CURRENTLY DISPLAYED ABOVE OR EXPLICITLY REQUESTED BY IMAGE # / PROMPT / MARKER):\n` +
+              otherImgLines.join('\n');
+          }
+        }
+      }
+
+      // Format chronological Markers Timeline & active section scoping
+      const fmtClock = (sec: number) => {
+        const s = Math.max(0, Math.floor(sec));
+        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      };
+      let markersBlock = '';
+      if (instMarkers.length === 1) {
+        const m0 = instMarkers[0];
+        markersBlock =
+          `MAIN INSTRUMENTAL SECTION MARKERS (1 MARKER PRESENT — APPLIES ACROSS THE ENTIRE INSTRUMENTAL 0:00 TO END):\n` +
+          `- Marker #1 @ ${fmtClock(Number(m0.timeSec))}` +
+          (m0.title ? ` | Title: "${String(m0.title).trim()}"` : ' | (Untitled)') +
+          (m0.promptText
+            ? `\n  MANDATORY INSTRUCTIONS FOR ENTIRE INSTRUMENTAL:\n  <<<\n${String(m0.promptText).trim()}\n  >>>`
+            : ' | (No extra instructions entered)');
+      } else if (instMarkers.length > 1) {
+        let activeMarkerIdx = 0;
+        for (let i = 0; i < instMarkers.length; i++) {
+          if (Number(instMarkers[i].timeSec) <= instCurrentTimeSec + 0.05) {
+            activeMarkerIdx = i;
+          }
+        }
+        const markerLines = instMarkers.map((m, i) => {
+          const startS = Number(m.timeSec);
+          const nextS = i + 1 < instMarkers.length ? Number(instMarkers[i + 1].timeSec) : instDurationSec || null;
+          const rangeLabel = nextS !== null ? `${fmtClock(startS)} -> ${fmtClock(nextS)}` : `${fmtClock(startS)} -> end`;
+          const isPlayheadHere = i === activeMarkerIdx;
+          return (
+            `- Marker #${i + 1} [${rangeLabel}]${isPlayheadHere ? ' [CURRENT PLAYHEAD POSITION]' : ''}` +
+            (m.title ? ` | Title: "${String(m.title).trim()}"` : ' | (Untitled)') +
+            (m.promptText
+              ? `\n  SECTION INSTRUCTIONS (STRICTLY APPLIES ONLY TO THIS TIMESTAMP RANGE ${rangeLabel}):\n  <<<\n${String(m.promptText).trim()}\n  >>>`
+              : '')
+          );
+        });
+        markersBlock =
+          `MAIN INSTRUMENTAL SECTION MARKERS (${instMarkers.length} MARKERS — EACH MARKER STRICTLY GOVERNS ITS OWN TIMESTAMP RANGE UP TO THE NEXT MARKER):\n` +
+          `Current Playhead Position: ${fmtClock(instCurrentTimeSec)}. Apply every section marker faithfully in its exact musical section (e.g. Verse 1, Hook/Chorus, Verse 2) without leaking a marker's instructions outside its section:\n` +
+          markerLines.join('\n');
       }
 
       const rhymeHint = lastLine && anchorWord
@@ -739,7 +1069,7 @@ async function startServer() {
           `  * Use applyMode = "replace_selection" ONLY when SELECTED TEXT is non-empty AND the prompt asks to edit, change, rewrite, fix, or replace that highlighted text.\n` +
           `  * Use applyMode = "replace_all" ONLY when the prompt explicitly commands changing, editing, rewriting, revising, removing, fixing, adjusting, reformatting, or restructuring existing lyrics already written on the page (output the COMPLETE updated song text cleanly while keeping unchanged verses and locked lines intact).\n` +
           `- Follow EVERY instruction, length, structure, style, formatting, target lines/section, or creative request literally with ZERO arbitrary line-count caps or refusals.\n` +
-          `- Full awareness of ALL Song Setup & session context is active at all times: Song Title, Main Instrumental (audio file/vibe), BPM & Key (manual locked overrides take priority over auto-detected), ALL Audio References (#1-#8) plus every Audio Reference's exact 1-to-1 locked Attached Reference Lyrics/Text and actual attached audio bytes, Image Reference / Album Artwork (description, locked description, cropped view, and attached visual image bytes), Current/Prior Lyrics, Locked Lines, and Selected Text. Use ALL of them together OR any specific one(s) individually however prompted.\n` +
+          `- Full awareness of ALL Song Setup & session context is active at all times: Song Title, Main Instrumental (audio file/vibe, parsed filename Title/BPM/Key/Producer, any auto-detected vocals/lyrics in the track, plus section Markers), BPM & Key (filename-locked or manual overrides take priority over auto-detected), ALL Audio References (#1-#12) plus every Audio Reference's exact 1-to-1 Paper-with-Pencil text (auto-differentiating lyrics vs AI instructions) and attached audio bytes, Currently Displayed 1:1 Album Artwork (and all uploaded images #1-#24 when explicitly referenced), Current/Prior Lyrics, Locked Lines, and Selected Text.` +
           `- ${lyrNote}`;
       } else {
         const label = buttonLabel || 'Custom AI Button';
@@ -759,7 +1089,7 @@ async function startServer() {
           `  * Use applyMode = "replace_selection" ONLY when SELECTED TEXT is non-empty and the button directions ask to rewrite, change, edit, or replace the selected passage.\n` +
           `  * Use applyMode = "replace_all" ONLY when the button directions ask to edit, rewrite, adjust, revise, remove, or restructure the existing song lyrics already written on the page (output the complete updated song text cleanly keeping unchanged lines & locked lines intact unless commanded otherwise).\n` +
           `- ${lyrNote}\n` +
-          `- Use ALL Song Setup & session context (Audio References & 1-to-1 attached text, Image Reference, BPM & Key, Main Instrumental, Song Title) naturally as appropriate.`;
+          `- Use ALL Song Setup & session context (Audio References & 1-to-1 Paper-with-Pencil text, Currently Displayed Album Artwork & any explicitly referenced Images, Section Markers, BPM & Key, Main Instrumental, Song Title) naturally as appropriate.`;
       }
 
       const multiSheetContextBlock = visibleSheets.length > 1
@@ -807,9 +1137,18 @@ async function startServer() {
 
       const instSummaryLine = [
         `Instrumental: ${instName}`,
+        instFnTitle ? `Parsed Instrumental Title: "${instFnTitle}"` : '',
+        instFnProducer
+          ? `Main Producer (from filename): "${instFnProducer}"${instFnCollabs.length ? ` (Collaborators: ${instFnCollabs.join(', ')})` : ''}`
+          : '',
         instVibe ? `Acoustic Vibe${instLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${instVibe}` : '',
-        `Effective BPM: ${effBpm}${manualBpm ? ' (Manual Override Locked)' : detectedBpm ? ' (Auto-detected)' : ''} | Effective Key: ${effKey}${manualKey ? ' (Manual Override Locked)' : detectedKey ? ' (Auto-detected)' : ''}`,
-        instNotes ? `Attached Instrumental Reference Notes/Lyrics (LOCKED IN SESSION):\n<<<\n${instNotes}\n>>>` : '',
+        `Effective BPM: ${effBpm}${manualBpm ? ' (Locked)' : detectedBpm ? ' (Auto-detected)' : ''} | Effective Key: ${effKey}${manualKey ? ' (Locked)' : detectedKey ? ' (Auto-detected)' : ''}`,
+        instDetectedLyrics
+          ? `Auto-Detected Lyrics/Vocals Heard Inside Main Instrumental:\n<<<\n${instDetectedLyrics}\n>>>`
+          : '',
+        instNotes
+          ? `Main Instrumental Paper-with-Pencil Text (AUTO-CLASSIFY whether this text represents actual lyrics/vocals in the instrumental OR AI mood/vibe/direction instructions):\n<<<\n${instNotes}\n>>>`
+          : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -824,16 +1163,17 @@ async function startServer() {
 
       const userPrompt = [
         `SONG BRIEF:\nTitle: ${lockedTitle ? `${lockedTitle} (Locked)` : 'Untitled'}\nSubject: ${brief.subject || 'Not specified'}\nPerspective: ${brief.perspective || 'First person (I)'}\nEmotional Direction: ${brief.emotionalDirection || 'Not specified'}\nIntensity: ${emotionalIntensity}\nSyllables/line: ${syllableTarget || 'Flexible'}`,
-        `ACTIVE LYRICIST PERSONA(S):\n${lyricistBlock}${lyricistAudioBridge}`,
+        `ACTIVE LYRICIST PERSONA(S):\n${lyricistBlock}${inactiveLyricistsBlock}${lyricistAudioBridge}`,
         `INSTRUMENTAL CONTEXT:\n${instSummaryLine}`,
-        `AUDIO REFERENCES (1-TO-1 PER-FILE ATTRIBUTION & LOCKED TEXT):\n${refsBlock}`,
-        `ALBUM ARTWORK / IMAGE REFERENCE (APPLY AS VISUAL & VIBE INSPIRATION — NOTE CROPPED VIEW${imageParts.length > 1 ? '; image #1 is full upload, image #2 is active zoomed/cropped frame' : ''}):\n${imgBlock}`,
+        markersBlock,
+        `AUDIO REFERENCES (1-TO-1 PER-FILE ATTRIBUTION & PAPER-WITH-PENCIL CLASSIFICATION):\n${refsBlock}`,
+        `ALBUM ARTWORK / IMAGE REFERENCE (APPLY ONLY CURRENTLY DISPLAYED IMAGE BY DEFAULT UNLESS OTHER IMAGE NUMBERS EXPLICITLY REQUESTED):\n${imgBlock}`,
         `LOCKED LINES FOR ACTIVE SHEET (DO NOT ALTER UNLESS PROMPT EXPLICITLY COMMANDS):\n${lockedLines.length ? lockedLines.join('\n') : '(none)'}`,
         multiSheetContextBlock,
         `${contextLabel} (ACTIVE SHEET "${activeSheetId}"):\n${contextBody || '(empty)'}`,
         `SELECTED TEXT:\n${selectedText.trim() || '(none selected)'}`,
         userCommandBlock,
-        `TASK:\n${taskPrompt}${multiSheetPromptRules}`,
+        `TASK:\n${taskPrompt}${bpmKeyMandate}${multiSheetPromptRules}`,
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -844,7 +1184,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental audio/vibe, BPM & Key, ALL Audio References (#1-#8, every attached multimodal audio clip, and every Audio Reference\'s exact 1-to-1 locked Attached Reference Lyrics/Text without ever mixing text or audio between different Audio References), Album Artwork / Image Reference (visual image, description, user-locked description, and crop view), ALL Active Lyricist Personalities & References (when applied), All Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. When any Audio Reference has a blank description, listen directly to its attached audio clip and use it accurately. When any AI button is clicked or prompt submitted, follow those exact button titles/directions literally with zero meta-commentary, returning clean lyrics directly for the lyrics sheet(s).',
+            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental (parsed filename Title/BPM/Key/Producer, acoustic audio/vibe, auto-detected vocals/lyrics, and Paper-with-Pencil notes), Effective BPM & Musical Key (always lock syllable cadence, rhythmic pocket, tempo feel, and harmonic mood to the active BPM and Key across EVERY default/custom button, prompt, and active Lyricist), Section Markers (if 1 marker exists, apply across the whole song; if multiple markers exist, strictly scope each marker to its timestamp span up to the next marker and follow unrestricted marker directions including named Lyricists, numbered Images #1-#24, or numbered Audio References #1-#12), ALL Audio References (#1-#12, auto-detected lyrics, and Paper-with-Pencil text where you automatically distinguish actual song lyrics vs AI vibe/prompt directions), Album Artwork (use ONLY the currently displayed 1:1 artwork by default whenever images are uploaded unless explicit image numbers or all images are requested), ALL Active Lyricists & Library Lyricists (when requested), Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. Output clean lyrics directly with zero meta-commentary.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           ...(isDirectMode
             ? {

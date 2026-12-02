@@ -19,3 +19,32 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+button:not(.no-btn-box-hover),
+[role="button"]:not(.no-btn-box-hover) {
+  transition:
+    filter 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+button:not(:disabled):not(.no-btn-box-hover):hover,
+[role="button"]:not([aria-disabled="true"]):not(.no-btn-box-hover):hover {
+  filter: brightness(1.16);
+  box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
+}
+
+.no-btn-box-hover {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.no-btn-box-hover:hover {
+  color: #ffffff;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+

@@ -7098,8 +7098,21 @@
         }
         return null;
       };
+      const proRx = /apollo|universal audio|uad|twin|usb audio|focusrite|scarlett|steinberg|motu|rme|audient|ssl|presonus|behringer|m-audio|preamp|interface|line in/i;
+      const loopRx = /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal/i;
+      try {
+        const devs = await navigator.mediaDevices?.enumerateDevices?.();
+        const inputs = (devs || []).filter((d) => d.kind === "audioinput" && d.deviceId && !loopRx.test(d.label || ""));
+        const proDev = inputs.find((d) => proRx.test(d.label || ""));
+        if (proDev) {
+          let proStream = await tryGum({ audio: { deviceId: { ideal: proDev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } } });
+          if (proStream && proStream.getAudioTracks().length > 0) return { stream: proStream, sourceLabel: proDev.label || "Audio Interface" };
+          proStream = await tryGum({ audio: { deviceId: { ideal: proDev.deviceId } } });
+          if (proStream && proStream.getAudioTracks().length > 0) return { stream: proStream, sourceLabel: proDev.label || "Audio Interface" };
+        }
+      } catch {}
       let stream = await tryGum({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 } },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
       });
       if (stream && stream.getAudioTracks().length > 0) return { stream };
       stream = await tryGum({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
@@ -7118,7 +7131,14 @@
     }
 
     async function acquirePermissiveScreenAudioStreamJs() {
-      const stopVid = (s) => s.getVideoTracks?.().forEach((vt) => { try { vt.stop(); } catch {} });
+      const pauseVid = (s) => s.getVideoTracks?.().forEach((vt) => {
+        try {
+          vt.enabled = false;
+          if (!/Android|SamsungBrowser/i.test(navigator.userAgent || "") && s.getAudioTracks?.().length > 0) {
+            vt.stop();
+          }
+        } catch {}
+      });
       if (navigator.mediaDevices?.getDisplayMedia) {
         const tries = [
           { video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: "include", surfaceSwitching: "include" },
@@ -7128,7 +7148,7 @@
         for (const opts of tries) {
           try {
             const ds = await navigator.mediaDevices.getDisplayMedia(opts);
-            stopVid(ds);
+            pauseVid(ds);
             if (ds.getAudioTracks().length > 0) return { stream: ds };
           } catch {}
         }

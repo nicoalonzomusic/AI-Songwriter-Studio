@@ -1,0 +1,1541 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Flag, Grid, Minus, Pause, Play, Plus, RotateCcw, Trash2, Volume2, X } from 'lucide-react';
+import {
+  BPM_GRID_DIVISIONS,
+  BpmGridDivision,
+  DetailedWaveformData,
+  computeBpmGridLines,
+  snapTimeToBpmGrid,
+} from './audioAnalysis';
+
+export interface MainInstrumentalMarker {
+  id: string;
+  timeSec: number;
+  title: string;
+  promptText: string;
+}
+
+export function formatInstrumentalClock(sec: number, showMs = false): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const mins = Math.floor(safe / 60);
+  const rem = safe - mins * 60;
+  const secs = Math.floor(rem);
+  const base = `${mins}:${secs.toString().padStart(2, '0')}`;
+  if (!showMs) return base;
+  const ms = Math.floor((rem - secs) * 1000);
+  return `${base}.${ms.toString().padStart(3, '0')}`;
+}
+
+export function computeProToolsMaxZoom(durationSec: number, sampleRate = 44100): number {
+  const safeDur = Math.max(0.01, Number(durationSec) || 0);
+  const sr = Math.max(8000, Number(sampleRate) || 44100);
+  // Allow zooming all the way down to ~36 individual audio samples across the viewport
+  const bySamples = Math.round((safeDur * sr) / 36);
+  return Math.max(4096, Math.min(262144, bySamples));
+}
+
+export function formatZoomBadge(z: number): string {
+  if (!Number.isFinite(z) || z <= 1.01) return '1x';
+  if (z >= 1000) return `${(z / 1000).toFixed(1)}kx`;
+  if (z >= 100) return `${Math.round(z)}x`;
+  return `${z.toFixed(1)}x`;
+}
+
+const MagicWandIcon: React.FC<{ className?: string }> = ({ className = 'w-3.5 h-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    {/* Sparkle stars at tip */}
+    <path
+      d="M19 3L19.65 4.85L21.5 5.5L19.65 6.15L19 8L18.35 6.15L16.5 5.5L18.35 4.85L19 3Z"
+      fill="currentColor"
+    />
+    <path
+      d="M14 2L14.35 3.15L15.5 3.5L14.35 3.85L14 5L13.65 3.85L12.5 3.5L13.65 3.15L14 2Z"
+      fill="currentColor"
+    />
+    <path
+      d="M20.5 9.5L20.85 10.65L22 11L20.85 11.35L20.5 12.5L20.15 11.35L19 11L20.15 10.65L20.5 9.5Z"
+      fill="currentColor"
+    />
+    {/* Classic Magic Wand Shaft + Tip */}
+    <path
+      d="M3.3 18.7L15.2 6.8C15.6 6.4 16.2 6.4 16.6 6.8L17.2 7.4C17.6 7.8 17.6 8.4 17.2 8.8L5.3 20.7C4.9 21.1 4.3 21.1 3.9 20.7L3.3 20.1C2.9 19.7 2.9 19.1 3.3 18.7Z"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinejoin="round"
+      fill="currentColor"
+      fillOpacity="0.22"
+    />
+    <path d="M12.7 9.3L14.7 11.3" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+  </svg>
+);
+
+const ProToolsMarkerSvg: React.FC<{ compact?: boolean; active?: boolean }> = ({ compact = false, active = false }) => {
+  const fill = active ? '#ffffff' : '#a1a1aa';
+  const stroke = active ? '#ffffff' : '#d4d4d8';
+  return compact ? (
+    <svg
+      width="8"
+      height="11"
+      viewBox="0 0 8 11"
+      fill="none"
+      aria-hidden="true"
+      className="block shrink-0"
+    >
+      <path d="M0.5 0.5H5.2L7.3 3.2L5.2 6H1.5V10.5H0.5V0.5Z" fill={fill} stroke={stroke} strokeWidth="0.6" />
+    </svg>
+  ) : (
+    <svg
+      width="11"
+      height="17"
+      viewBox="0 0 11 17"
+      fill="none"
+      aria-hidden="true"
+      className="block shrink-0"
+    >
+      <path d="M0.6 0.6H7.2L10.2 4.5L7.2 8.4H2.1V16.4H0.6V0.6Z" fill={fill} stroke={stroke} strokeWidth="0.8" />
+    </svg>
+  );
+};
+
+interface BeatStarsWaveformBarProps {
+  peaks: number[];
+  waveformData?: DetailedWaveformData | null;
+  duration: number;
+  currentTime: number;
+  getLivePlaybackTime?: () => number;
+  isPlaying?: boolean;
+  disabled: boolean;
+  markers: MainInstrumentalMarker[];
+  compact?: boolean;
+  hideMarkers?: boolean;
+  compactHeightPx?: number;
+  bpm?: number | null;
+  gridActive?: boolean;
+  gridDivision?: BpmGridDivision;
+  gridOriginSec?: number;
+  zoom?: number;
+  viewStartSec?: number;
+  maxZoom?: number;
+  onZoomChange?: (nextZoom: number, nextViewStartSec: number) => void;
+  onSeek: (timeSec: number) => void;
+  onUpdateMarkerTime: (markerId: string, nextTimeSec: number) => void;
+  onOpenMarkerModal: (markerId: string) => void;
+  onUpdateMarkerTitle?: (markerId: string, nextTitle: string) => void;
+}
+
+export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
+  peaks,
+  waveformData = null,
+  duration,
+  currentTime,
+  getLivePlaybackTime,
+  isPlaying = false,
+  disabled,
+  markers,
+  compact = true,
+  hideMarkers = false,
+  compactHeightPx = 22,
+  bpm = null,
+  gridActive = false,
+  gridDivision = '1/4',
+  gridOriginSec = 0,
+  zoom = 1,
+  viewStartSec = 0,
+  maxZoom: maxZoomProp,
+  onZoomChange,
+  onSeek,
+  onUpdateMarkerTime,
+  onOpenMarkerModal,
+  onUpdateMarkerTitle,
+}) => {
+  const trackWrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
+    width: compact ? 320 : 920,
+    height: compact ? compactHeightPx : 170,
+  });
+  const [inlineEditingId, setInlineEditingId] = useState<string | null>(null);
+  const [inlineTitleDraft, setInlineTitleDraft] = useState<string>('');
+  const [draggingMarkerId, setDraggingMarkerId] = useState<string | null>(null);
+  const clickRenameTimerRef = useRef<number | null>(null);
+  const dragStateRef = useRef<{
+    type: 'none' | 'seek' | 'marker';
+    markerId?: string;
+    startX: number;
+    moved: boolean;
+  }>({ type: 'none', startX: 0, moved: false });
+
+  const sortedMarkers = useMemo(
+    () => [...markers].sort((a, b) => a.timeSec - b.timeSec),
+    [markers]
+  );
+
+  const safeDur = Math.max(0.001, Number(duration) || 0);
+  const computedMaxZoom = maxZoomProp ?? computeProToolsMaxZoom(safeDur, waveformData?.sampleRate || 44100);
+  const effBpm = bpm && bpm > 0 ? bpm : null;
+  const effZoom = !compact && Number.isFinite(zoom) && zoom > 1 ? Math.min(computedMaxZoom, zoom) : 1;
+  const viewSpanSec = safeDur / effZoom;
+  const clampedViewStart =
+    effZoom > 1 ? Math.max(0, Math.min(Math.max(0, safeDur - viewSpanSec), Number(viewStartSec) || 0)) : 0;
+  const viewEndSec = clampedViewStart + viewSpanSec;
+
+  const zoomStateRef = useRef({
+    effZoom,
+    computedMaxZoom,
+    clampedViewStart,
+    viewSpanSec,
+    safeDur,
+    duration,
+    disabled,
+    compact,
+    onZoomChange,
+  });
+  zoomStateRef.current = {
+    effZoom,
+    computedMaxZoom,
+    clampedViewStart,
+    viewSpanSec,
+    safeDur,
+    duration,
+    disabled,
+    compact,
+    onZoomChange,
+  };
+
+  useEffect(() => {
+    return () => {
+      if (clickRenameTimerRef.current !== null) {
+        window.clearTimeout(clickRenameTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = trackWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(80, Math.round(rect.width));
+      const h = compact ? Math.max(14, Math.round(compactHeightPx)) : Math.max(120, Math.round(rect.height));
+      setCanvasSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [compact, compactHeightPx]);
+
+  // Non-passive mouse scroll wheel zoom anchored to cursor down to sample-level detail (Grid ON or OFF)
+  useEffect(() => {
+    const el = trackWrapRef.current;
+    if (!el || compact) return;
+    const handleWheel = (e: WheelEvent) => {
+      const st = zoomStateRef.current;
+      if (st.compact || st.disabled || st.duration <= 0 || !st.onZoomChange) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(1, rect.width);
+
+      // Horizontal pan with Shift+Wheel or trackpad horizontal scroll
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        if (st.effZoom <= 1) return;
+        const panDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        const shiftSec = (panDelta / w) * st.viewSpanSec;
+        const maxStart = Math.max(0, st.safeDur - st.viewSpanSec);
+        const nextStart = Math.max(0, Math.min(maxStart, st.clampedViewStart + shiftSec));
+        st.onZoomChange(st.effZoom, nextStart);
+        return;
+      }
+
+      if (Math.abs(e.deltaY) < 0.01) return;
+      const cursorRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / w));
+      const cursorTime = st.clampedViewStart + cursorRatio * st.viewSpanSec;
+
+      const factor = Math.exp(-e.deltaY * 0.0028);
+      let nextZoom = Math.max(1, Math.min(st.computedMaxZoom, st.effZoom * factor));
+      if (nextZoom < 1.04) nextZoom = 1;
+      const nextSpan = st.safeDur / nextZoom;
+      const maxStart = Math.max(0, st.safeDur - nextSpan);
+      const nextStart = nextZoom <= 1 ? 0 : Math.max(0, Math.min(maxStart, cursorTime - cursorRatio * nextSpan));
+      st.onZoomChange(Number(nextZoom.toFixed(4)), nextStart);
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [compact]);
+
+  const timeFromClientX = (clientX: number, allowGridSnap: boolean): number => {
+    const el = trackWrapRef.current;
+    if (!el || duration <= 0) return 0;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const rawTime = Math.max(0, Math.min(duration, clampedViewStart + ratio * viewSpanSec));
+    if (allowGridSnap && gridActive && effBpm) {
+      return snapTimeToBpmGrid(rawTime, duration, effBpm, gridDivision, gridOriginSec);
+    }
+    return rawTime;
+  };
+
+  useEffect(() => {
+    const onMove = (ev: MouseEvent | TouchEvent) => {
+      const st = dragStateRef.current;
+      if (st.type === 'none') return;
+      const clientX = 'touches' in ev && ev.touches.length ? ev.touches[0].clientX : (ev as MouseEvent).clientX;
+      if (Math.abs(clientX - st.startX) > 2) {
+        st.moved = true;
+      }
+      if (st.type === 'seek' && !disabled && duration > 0) {
+        const nextT = timeFromClientX(clientX, false);
+        onSeek(nextT);
+      } else if (st.type === 'marker' && st.markerId && duration > 0 && st.moved) {
+        const nextT = timeFromClientX(clientX, true);
+        onUpdateMarkerTime(st.markerId, nextT);
+      }
+    };
+
+    const onUp = () => {
+      if (dragStateRef.current.type === 'marker') {
+        setDraggingMarkerId(null);
+      }
+      dragStateRef.current = { type: 'none', startX: 0, moved: false };
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('touchmove', onMove, { passive: true });
+    window.addEventListener('touchend', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('touchmove', onMove);
+      window.removeEventListener('touchend', onUp);
+    };
+  });
+
+  // Pass 1: Render static Grid + Waveform layers onto offscreen cache ONLY when zoom/grid/waveform changes
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!staticCanvasRef.current) {
+      staticCanvasRef.current = document.createElement('canvas');
+    }
+    const off = staticCanvasRef.current;
+    const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    const w = canvasSize.width;
+    const h = canvasSize.height;
+    off.width = Math.round(w * dpr);
+    off.height = Math.round(h * dpr);
+    const ctx = off.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    // Draw Pro Tools 2021 Bars/Beats grid in fullscreen when Grid ON
+    if (!compact && gridActive && effBpm && duration > 0) {
+      const gridLines = computeBpmGridLines(
+        duration,
+        effBpm,
+        gridDivision,
+        720,
+        clampedViewStart,
+        viewEndSec,
+        gridOriginSec
+      );
+      let lastBarLabelX = -100;
+      let lastBeatLabelX = -100;
+      for (const gl of gridLines) {
+        const x = ((gl.timeSec - clampedViewStart) / viewSpanSec) * w;
+        if (x < -1 || x > w + 1) continue;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        if (gl.isBar) {
+          ctx.strokeStyle = 'rgba(244, 243, 239, 0.32)';
+          ctx.lineWidth = 1;
+        } else if (gl.isBeat) {
+          ctx.strokeStyle = 'rgba(244, 243, 239, 0.14)';
+          ctx.lineWidth = 1;
+        } else {
+          ctx.strokeStyle = 'rgba(244, 243, 239, 0.06)';
+          ctx.lineWidth = 0.75;
+        }
+        ctx.stroke();
+
+        if (w > 220) {
+          if (gl.isBar && x - lastBarLabelX >= 26) {
+            ctx.fillStyle = 'rgba(244, 244, 245, 0.72)';
+            ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.fillText(String(gl.barNumber), x + 3, 10);
+            lastBarLabelX = x;
+            lastBeatLabelX = x;
+          } else if (gl.isBeat && x - lastBeatLabelX >= 34 && x - lastBarLabelX >= 28) {
+            ctx.fillStyle = 'rgba(161, 161, 170, 0.5)';
+            ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.fillText(`${gl.barNumber}|${gl.beatNumber}`, x + 3, 10);
+            lastBeatLabelX = x;
+          }
+        }
+      }
+    }
+
+    if (disabled || (!peaks.length && !waveformData?.channels.length)) {
+      const cy = Math.floor(h / 2);
+      ctx.fillStyle = '#27272c';
+      ctx.fillRect(0, cy - 1, w, 2);
+      ctx.restore();
+      return;
+    }
+
+    const hasSampleData = Boolean(
+      waveformData && waveformData.channels.length > 0 && waveformData.channels[0].length > 0 && waveformData.durationSec > 0
+    );
+    const isStereo = Boolean(waveformData?.isStereo && (waveformData?.channels.length ?? 0) >= 2);
+
+    if (!compact) {
+      if (isStereo) {
+        const midSplit = Math.round(h / 2);
+        const cyL = midSplit / 2;
+        const cyR = midSplit + (h - midSplit) / 2;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+        ctx.fillRect(0, midSplit, w, 1);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+        ctx.fillRect(0, cyL, w, 1);
+        ctx.fillRect(0, cyR, w, 1);
+
+        ctx.fillStyle = 'rgba(161, 161, 170, 0.5)';
+        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText('L', 4, cyL - Math.max(8, h * 0.14));
+        ctx.fillText('R', 4, cyR - Math.max(8, h * 0.14));
+      } else {
+        const cy = h / 2;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+        ctx.fillRect(0, cy, w, 1);
+        ctx.fillStyle = 'rgba(161, 161, 170, 0.45)';
+        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText('MONO', 4, h - 5);
+      }
+    } else if (isStereo) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.fillRect(0, Math.floor(h / 2), w, 1);
+    }
+
+    if (hasSampleData && waveformData) {
+      const chL = waveformData.channels[0];
+      const chR = isStereo ? waveformData.channels[1] : null;
+      const totalSamples = chL.length;
+      const startSampleF = Math.max(0, Math.min(totalSamples - 1, (clampedViewStart / safeDur) * totalSamples));
+      const endSampleF = Math.min(totalSamples, Math.max(startSampleF + 1, (viewEndSec / safeDur) * totalSamples));
+      const startSample = Math.floor(startSampleF);
+      const endSample = Math.min(totalSamples, Math.ceil(endSampleF));
+      const visibleSamples = Math.max(1, endSampleF - startSampleF);
+
+      let rawMax = 1e-4;
+      const strideCheck = Math.max(1, Math.floor(totalSamples / 16000));
+      for (let i = 0; i < totalSamples; i += strideCheck) {
+        const a0 = Math.abs(chL[i]);
+        if (a0 > rawMax) rawMax = a0;
+        if (chR) {
+          const a1 = Math.abs(chR[i]);
+          if (a1 > rawMax) rawMax = a1;
+        }
+      }
+      const normGain = 1 / Math.max(0.05, rawMax);
+
+      if (compact) {
+        const barWidth = 2;
+        const barGap = 1;
+        const stepPx = barWidth + barGap;
+        const barCount = Math.max(8, Math.floor(w / stepPx));
+
+        const renderCompactLane = (samples: Float32Array, laneTop: number, laneHeight: number) => {
+          const cy = laneTop + laneHeight / 2;
+          const maxHalf = Math.max(2, laneHeight / 2 - 1);
+          for (let b = 0; b < barCount; b++) {
+            const s0 = startSample + Math.floor((b / barCount) * (endSample - startSample));
+            const s1 = Math.min(
+              endSample,
+              Math.max(s0 + 1, startSample + Math.floor(((b + 1) / barCount) * (endSample - startSample)))
+            );
+            const innerStride = Math.max(1, Math.floor((s1 - s0) / 36));
+            let pk = 0;
+            let sq = 0;
+            let cnt = 0;
+            for (let s = s0; s < s1; s += innerStride) {
+              const v = Math.abs(samples[s]) * normGain;
+              if (v > pk) pk = v;
+              sq += v * v;
+              cnt++;
+            }
+            const rms = Math.sqrt(sq / Math.max(1, cnt));
+            const peakNorm = Math.min(1, pk);
+            const rmsNorm = Math.min(1, rms * 1.15);
+            const x = b * stepPx;
+            const pkH = Math.max(2, peakNorm * maxHalf * 2);
+            const rmsH = Math.max(1, rmsNorm * maxHalf * 2);
+
+            ctx.fillStyle = 'rgba(108, 108, 120, 0.88)';
+            ctx.fillRect(x, cy - pkH / 2, barWidth, pkH);
+            if (rmsH > 1.5) {
+              ctx.fillStyle = '#a8a8b5';
+              ctx.fillRect(x, cy - rmsH / 2, barWidth, rmsH);
+            }
+          }
+        };
+
+        if (isStereo && chR) {
+          const splitY = Math.floor(h / 2);
+          renderCompactLane(chL, 0, splitY);
+          renderCompactLane(chR, splitY + 1, h - splitY - 1);
+        } else {
+          renderCompactLane(chL, 0, h);
+        }
+      } else {
+        const topPad = gridActive ? 14 : 6;
+        const bottomPad = 6;
+        const usableH = Math.max(40, h - topPad - bottomPad);
+        const samplesPerPx = visibleSamples / Math.max(1, w);
+
+        const renderDetailedLane = (samples: Float32Array, laneTop: number, laneHeight: number) => {
+          const cy = laneTop + laneHeight / 2;
+          const halfH = Math.max(8, laneHeight / 2 - 3);
+
+          if (samplesPerPx < 4.5) {
+            // Pro Tools 2021 extreme sample-level continuous curve + individual sample points when zoomed far in
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, laneTop, w, laneHeight);
+            ctx.clip();
+
+            ctx.beginPath();
+            ctx.moveTo(0, cy);
+            for (let px = 0; px <= w; px += 1) {
+              const sFloat = startSampleF + (px / w) * visibleSamples;
+              const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(sFloat)));
+              const s1 = Math.max(0, Math.min(totalSamples - 1, s0 + 1));
+              const frac = sFloat - s0;
+              const val = samples[s0] * (1 - frac) + samples[s1] * frac;
+              const y = cy - Math.max(-1, Math.min(1, val * normGain)) * halfH;
+              ctx.lineTo(px, y);
+            }
+            ctx.lineTo(w, cy);
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(130, 130, 145, 0.30)';
+            ctx.fill();
+
+            ctx.beginPath();
+            for (let px = 0; px <= w; px += 1) {
+              const sFloat = startSampleF + (px / w) * visibleSamples;
+              const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(sFloat)));
+              const s1 = Math.max(0, Math.min(totalSamples - 1, s0 + 1));
+              const frac = sFloat - s0;
+              const val = samples[s0] * (1 - frac) + samples[s1] * frac;
+              const y = cy - Math.max(-1, Math.min(1, val * normGain)) * halfH;
+              if (px === 0) ctx.moveTo(px, y);
+              else ctx.lineTo(px, y);
+            }
+            ctx.strokeStyle = '#c4c4cc';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+
+            // Render Pro Tools individual PCM sample nodes when zoomed into finest sample detail
+            if (samplesPerPx <= 0.42) {
+              const sFirst = Math.max(0, Math.floor(startSampleF));
+              const sLast = Math.min(totalSamples - 1, Math.ceil(endSampleF));
+              const dotR = samplesPerPx <= 0.14 ? 2.4 : 1.7;
+              ctx.fillStyle = '#e4e4e7';
+              for (let idx = sFirst; idx <= sLast; idx++) {
+                const x = ((idx - startSampleF) / visibleSamples) * w;
+                const y = cy - Math.max(-1, Math.min(1, samples[idx] * normGain)) * halfH;
+                ctx.beginPath();
+                ctx.arc(x, y, dotR, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+            ctx.restore();
+          } else {
+            const stepPx = samplesPerPx > 120 ? 1.5 : 1;
+            const colWidth = stepPx > 1 ? 1.25 : 1;
+
+            for (let px = 0; px < w; px += stepPx) {
+              const s0 = startSample + Math.floor((px / w) * (endSample - startSample));
+              const s1 = Math.min(
+                endSample,
+                Math.max(s0 + 1, startSample + Math.floor(((px + stepPx) / w) * (endSample - startSample)))
+              );
+              const stride = Math.max(1, Math.floor((s1 - s0) / 64));
+              let posPeak = 0;
+              let negPeak = 0;
+              let sq = 0;
+              let cnt = 0;
+              for (let s = s0; s < s1; s += stride) {
+                const v = samples[s] * normGain;
+                if (v > posPeak) posPeak = v;
+                if (v < negPeak) negPeak = v;
+                sq += v * v;
+                cnt++;
+              }
+              const posClamped = Math.min(1, posPeak);
+              const negClamped = Math.min(1, Math.abs(negPeak));
+              const rmsNorm = Math.min(1, Math.sqrt(sq / Math.max(1, cnt)) * 1.15);
+
+              const timeAtPx = clampedViewStart + (px / w) * viewSpanSec;
+              const ovIdx = Math.max(
+                0,
+                Math.min(waveformData.overviewBars - 1, Math.floor((timeAtPx / safeDur) * waveformData.overviewBars))
+              );
+              const transientEnergy = Math.max(
+                waveformData.lowBand[ovIdx] * 0.9,
+                waveformData.highBand[ovIdx] * 0.85
+              );
+
+              const yTop = cy - Math.max(1, posClamped * halfH);
+              const yBot = cy + Math.max(1, negClamped * halfH);
+
+              ctx.fillStyle =
+                transientEnergy > 0.65 ? 'rgba(116, 116, 128, 0.96)' : 'rgba(88, 88, 98, 0.92)';
+              ctx.fillRect(px, yTop, colWidth, Math.max(1.5, yBot - yTop));
+
+              const rmsH = Math.max(1, rmsNorm * halfH);
+              ctx.fillStyle = '#a4a4b2';
+              ctx.fillRect(px, cy - rmsH, colWidth, Math.max(1.5, rmsH * 2));
+            }
+          }
+        };
+
+        if (isStereo && chR) {
+          const halfUsable = Math.floor(usableH / 2);
+          renderDetailedLane(chL, topPad, halfUsable - 1);
+          renderDetailedLane(chR, topPad + halfUsable + 1, usableH - halfUsable - 1);
+        } else {
+          renderDetailedLane(chL, topPad, usableH);
+        }
+      }
+    } else {
+      const barGap = compact ? 1 : 1.25;
+      const barWidth = compact ? 2 : 2.5;
+      const stepPx = barWidth + barGap;
+      const barCount = Math.max(8, Math.floor(w / stepPx));
+      const maxAmpH = compact ? h - 4 : h - 22;
+      const centerY = h / 2;
+      const startBarRatio = Math.max(0, Math.min(1, clampedViewStart / safeDur));
+      const endBarRatio = Math.max(startBarRatio + 1e-6, Math.min(1, viewEndSec / safeDur));
+
+      for (let i = 0; i < barCount; i++) {
+        const f0 = startBarRatio + (i / barCount) * (endBarRatio - startBarRatio);
+        const f1 = startBarRatio + ((i + 1) / barCount) * (endBarRatio - startBarRatio);
+        const startIdx = Math.floor(f0 * peaks.length);
+        const endIdx = Math.max(startIdx + 1, Math.floor(f1 * peaks.length));
+        let peakVal = 0;
+        for (let j = startIdx; j < endIdx && j < peaks.length; j++) {
+          if (peaks[j] > peakVal) peakVal = peaks[j];
+        }
+        const barH = Math.max(compact ? 2 : 4, peakVal * maxAmpH);
+        const x = i * stepPx;
+        const y = centerY - barH / 2;
+        ctx.fillStyle = '#686874';
+        ctx.fillRect(x, y, barWidth, barH);
+      }
+    }
+
+    ctx.restore();
+  }, [
+    peaks,
+    waveformData,
+    duration,
+    safeDur,
+    disabled,
+    canvasSize,
+    compact,
+    gridActive,
+    effBpm,
+    gridDivision,
+    gridOriginSec,
+    clampedViewStart,
+    viewEndSec,
+    viewSpanSec,
+  ]);
+
+  // Pass 2: Lightweight zero-latency 60fps overlay loop reading hardware live playback clock directly
+  const overlayStateRef = useRef({
+    currentTime,
+    getLivePlaybackTime,
+    isPlaying,
+    duration,
+    clampedViewStart,
+    viewEndSec,
+    viewSpanSec,
+    sortedMarkers,
+    hideMarkers,
+    draggingMarkerId,
+    compact,
+    canvasSize,
+  });
+  overlayStateRef.current = {
+    currentTime,
+    getLivePlaybackTime,
+    isPlaying,
+    duration,
+    clampedViewStart,
+    viewEndSec,
+    viewSpanSec,
+    sortedMarkers,
+    hideMarkers,
+    draggingMarkerId,
+    compact,
+    canvasSize,
+  };
+
+  useEffect(() => {
+    const drawOverlay = () => {
+      const canvas = canvasRef.current;
+      const off = staticCanvasRef.current;
+      if (!canvas) return;
+      const st = overlayStateRef.current;
+      const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      const w = st.canvasSize.width;
+      const h = st.canvasSize.height;
+      const targetW = Math.round(w * dpr);
+      const targetH = Math.round(h * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const liveTime = st.getLivePlaybackTime ? st.getLivePlaybackTime() : st.currentTime;
+      const progressX =
+        st.duration > 0 ? ((liveTime - st.clampedViewStart) / st.viewSpanSec) * w : -10;
+
+      ctx.save();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (off && off.width > 0 && off.height > 0) {
+        ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+      }
+
+      ctx.scale(dpr, dpr);
+
+      // Highlight played waveform portion up to exact live playhead X
+      if (st.duration > 0 && progressX > 0) {
+        const clampedX = Math.min(w, progressX);
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
+        ctx.fillRect(0, 0, clampedX, h);
+        ctx.restore();
+      }
+
+      // Vertical marker guide poles anchored directly at the marker bottom-left timestamp — turns pure White #ffffff while dragging
+      if (!st.hideMarkers) {
+        for (const m of st.sortedMarkers) {
+          if (m.timeSec < st.clampedViewStart - 1e-4 || m.timeSec > st.viewEndSec + 1e-4) continue;
+          const mx = Math.max(0, Math.min(w - 1, ((m.timeSec - st.clampedViewStart) / st.viewSpanSec) * w));
+          const isDraggingThis = st.draggingMarkerId === m.id;
+          ctx.beginPath();
+          ctx.moveTo(mx, 0);
+          ctx.lineTo(mx, h);
+          ctx.strokeStyle = isDraggingThis ? '#ffffff' : 'rgba(161, 161, 170, 0.78)';
+          ctx.lineWidth = isDraggingThis ? (st.compact ? 1.6 : 2) : st.compact ? 1 : 1.35;
+          ctx.stroke();
+        }
+      }
+
+      // Zero-latency crisp bright white playhead needle
+      if (st.duration > 0 && progressX >= -1 && progressX <= w + 1) {
+        ctx.beginPath();
+        ctx.moveTo(progressX, 0);
+        ctx.lineTo(progressX, h);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = st.compact ? 1.5 : 2;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    };
+
+    drawOverlay();
+    if (!isPlaying) return;
+
+    let rafId = 0;
+    const loop = () => {
+      drawOverlay();
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [
+    isPlaying,
+    currentTime,
+    peaks,
+    waveformData,
+    duration,
+    canvasSize,
+    compact,
+    hideMarkers,
+    gridActive,
+    effBpm,
+    gridDivision,
+    gridOriginSec,
+    clampedViewStart,
+    viewEndSec,
+    viewSpanSec,
+    sortedMarkers,
+    draggingMarkerId,
+  ]);
+
+  const commitInlineTitle = (markerId: string) => {
+    if (onUpdateMarkerTitle) {
+      onUpdateMarkerTitle(markerId, inlineTitleDraft.trim());
+    }
+    setInlineEditingId(null);
+  };
+
+  return (
+    <div
+      className={`flex-1 min-w-0 min-h-0 flex flex-col select-none ${compact ? 'justify-center' : 'justify-between'}`}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {/* Pro Tools 2021 Markers Strip right above the audio waveform */}
+      {!hideMarkers && (
+        <div
+          className={`relative w-full overflow-visible shrink-0 ${
+            compact ? 'h-[13px]' : 'h-[26px] border-b border-zinc-800/80 bg-[#121216]/90 rounded-t'
+          }`}
+        >
+          {sortedMarkers.map((m) => {
+            if (duration > 0 && (m.timeSec < clampedViewStart - 0.001 || m.timeSec > viewEndSec + 0.001)) {
+              return null;
+            }
+            const leftPct =
+              duration > 0
+                ? Math.max(0, Math.min(100, ((m.timeSec - clampedViewStart) / viewSpanSec) * 100))
+                : 0;
+            const isEditingThis = inlineEditingId === m.id;
+            const isDraggingThis = draggingMarkerId === m.id;
+            return (
+              <div
+                key={m.id}
+                style={{ left: `${leftPct}%`, bottom: 0 }}
+                className="absolute flex items-end z-20"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center">
+                  {/* Thin Pro Tools light-gray marker SVG anchored at its bottom-left corner directly on timestamp */}
+                  <button
+                    type="button"
+                    aria-label={
+                      m.title
+                        ? `Marker ${m.title} at ${formatInstrumentalClock(m.timeSec)}`
+                        : `Marker at ${formatInstrumentalClock(m.timeSec)}`
+                    }
+                    onMouseDown={(e) => {
+                      if (e.button !== 0 || disabled) return;
+                      e.stopPropagation();
+                      setDraggingMarkerId(m.id);
+                      dragStateRef.current = {
+                        type: 'marker',
+                        markerId: m.id,
+                        startX: e.clientX,
+                        moved: false,
+                      };
+                    }}
+                    onTouchStart={(e) => {
+                      if (!e.touches.length || disabled) return;
+                      e.stopPropagation();
+                      setDraggingMarkerId(m.id);
+                      dragStateRef.current = {
+                        type: 'marker',
+                        markerId: m.id,
+                        startX: e.touches[0].clientX,
+                        moved: false,
+                      };
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const moved = dragStateRef.current.moved;
+                      if (moved) return;
+                      if (clickRenameTimerRef.current !== null) {
+                        window.clearTimeout(clickRenameTimerRef.current);
+                      }
+                      clickRenameTimerRef.current = window.setTimeout(() => {
+                        clickRenameTimerRef.current = null;
+                        setInlineEditingId(m.id);
+                        setInlineTitleDraft(m.title);
+                      }, 210);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (clickRenameTimerRef.current !== null) {
+                        window.clearTimeout(clickRenameTimerRef.current);
+                        clickRenameTimerRef.current = null;
+                      }
+                      setDraggingMarkerId(null);
+                      setInlineEditingId(null);
+                      onOpenMarkerModal(m.id);
+                    }}
+                    title={`${m.title ? `${m.title} · ` : ''}${formatInstrumentalClock(
+                      m.timeSec,
+                      !compact
+                    )} — Click to rename, drag left/right to move, double-click for Marker details`}
+                    className="no-btn-box-hover p-0 m-0 flex items-end justify-start shrink-0 cursor-ew-resize"
+                  >
+                    <ProToolsMarkerSvg compact={compact} active={isDraggingThis} />
+                  </button>
+
+                  {/* Marker Title Text to the RIGHT of the marker: strictly plain borderless text (NO box/rectangle ever) */}
+                  {isEditingThis ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={inlineTitleDraft}
+                      onChange={(e) => setInlineTitleDraft(e.target.value)}
+                      onBlur={() => commitInlineTitle(m.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitInlineTitle(m.id);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setInlineEditingId(null);
+                        }
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      placeholder="Marker title"
+                      className={`ml-1.5 bg-transparent border-0 border-b border-zinc-400/70 rounded-none text-zinc-100 placeholder-zinc-500 focus:outline-none ${
+                        compact ? 'w-20 px-0 py-0 text-[9px] h-[13px]' : 'w-28 px-0 py-0 text-[11px] font-semibold'
+                      }`}
+                    />
+                  ) : m.title.trim() ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setInlineEditingId(m.id);
+                        setInlineTitleDraft(m.title);
+                      }}
+                      title="Click title to edit inline"
+                      className={`no-btn-box-hover ml-1.5 p-0 m-0 ${
+                        compact ? 'text-[9px] leading-none' : 'text-[11px] leading-tight'
+                      } font-semibold text-zinc-200 whitespace-nowrap max-w-[120px] truncate cursor-text`}
+                    >
+                      {m.title}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* BeatStars + Pro Tools 2021 real PCM audio waveform canvas */}
+      <div
+        ref={trackWrapRef}
+        role="slider"
+        aria-label="Main instrumental waveform scrubber"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(duration || 100)}
+        aria-valuenow={Math.round(currentTime)}
+        style={compact ? { height: `${compactHeightPx}px` } : undefined}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || disabled || duration <= 0) return;
+          e.stopPropagation();
+          dragStateRef.current = { type: 'seek', startX: e.clientX, moved: false };
+          onSeek(timeFromClientX(e.clientX, false));
+        }}
+        onTouchStart={(e) => {
+          if (!e.touches.length || disabled || duration <= 0) return;
+          e.stopPropagation();
+          dragStateRef.current = { type: 'seek', startX: e.touches[0].clientX, moved: false };
+          onSeek(timeFromClientX(e.touches[0].clientX, false));
+        }}
+        className={`relative w-full ${
+          compact ? 'rounded' : 'flex-1 min-h-[140px] bg-[#0f0f13] border border-zinc-800 rounded-b overflow-hidden'
+        } ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+      >
+        <canvas ref={canvasRef} className="w-full h-full block" />
+      </div>
+    </div>
+  );
+};
+
+interface MarkerEditorModalProps {
+  open: boolean;
+  marker: MainInstrumentalMarker | null;
+  onSave: (title: string, promptText: string) => void;
+  onDelete: (markerId: string) => void;
+  onCancel: () => void;
+}
+
+export const MarkerEditorModal: React.FC<MarkerEditorModalProps> = ({
+  open,
+  marker,
+  onSave,
+  onDelete,
+  onCancel,
+}) => {
+  const [titleDraft, setTitleDraft] = useState<string>('');
+  const [promptDraft, setPromptDraft] = useState<string>('');
+
+  useEffect(() => {
+    if (open && marker) {
+      setTitleDraft(marker.title || '');
+      setPromptDraft(marker.promptText || '');
+    }
+  }, [open, marker]);
+
+  if (!open || !marker) return null;
+
+  return (
+    <div
+      onClick={onCancel}
+      className="fixed inset-0 z-[125] bg-black/75 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Marker Details"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-[460px] bg-[#17171a] border border-[#2e2e34] rounded-2xl px-6 pt-5 pb-6 shadow-2xl flex flex-col gap-3.5"
+      >
+        <button
+          type="button"
+          aria-label="Close Marker dialog"
+          onClick={onCancel}
+          className="absolute top-3.5 right-3.5 w-7 h-7 rounded-full border border-zinc-700 text-zinc-200 hover:bg-zinc-800 hover:border-zinc-500 flex items-center justify-center cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+
+        <div className="flex items-center gap-2 pr-8">
+          <span
+            style={{ backgroundColor: '#6e6e70', color: '#101012' }}
+            className="w-6 h-6 rounded flex items-center justify-center shrink-0"
+          >
+            <Flag className="w-3.5 h-3.5 fill-current" />
+          </span>
+          <div>
+            <h2 className="text-[15px] font-bold text-zinc-50 leading-tight">Section Marker</h2>
+            <div className="text-[11px] font-mono tabular-nums text-zinc-400">
+              Timestamp: {formatInstrumentalClock(marker.timeSec, true)}
+            </div>
+          </div>
+        </div>
+
+        {/* Top Title Rectangle matching Song Setup 'Song title' style */}
+        <input
+          type="text"
+          value={titleDraft}
+          onChange={(e) => setTitleDraft(e.target.value)}
+          placeholder="Marker title"
+          aria-label="Marker title"
+          maxLength={64}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onSave(titleDraft.trim(), promptDraft);
+            }
+          }}
+          className="w-full bg-[#0e0e10] border border-zinc-700 focus:border-zinc-500 rounded px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none"
+        />
+
+        {/* Single text square styled like Main Instrumental paper-with-pencil box */}
+        <textarea
+          rows={8}
+          value={promptDraft}
+          onChange={(e) => setPromptDraft(e.target.value)}
+          placeholder="Write any AI directions, lyrics, Lyricists, Image # or Audio Reference # instructions for this section (optional)..."
+          aria-label="Marker AI instructions"
+          className="w-full bg-[#232328] border border-[#323238] focus:border-zinc-500 rounded-xl px-4 py-3 text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-400 resize-y min-h-[195px] focus:outline-none"
+        />
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => onDelete(marker.id)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-zinc-700 bg-zinc-900 hover:bg-red-950/70 hover:border-red-700 text-xs font-semibold text-zinc-300 hover:text-red-200 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Delete</span>
+          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="px-4 py-2 rounded-full border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => onSave(titleDraft.trim(), promptDraft)}
+              style={{ backgroundColor: '#6e6e70', color: '#101012', border: '1px solid #6e6e70' }}
+              className="px-6 py-2 rounded-full text-xs font-bold hover:brightness-110 cursor-pointer"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface MainInstrumentalFullscreenModalProps {
+  open: boolean;
+  audioName: string;
+  audioUrl: string | null;
+  isPlaying: boolean;
+  currentTime: number;
+  getLivePlaybackTime?: () => number;
+  duration: number;
+  volume: number;
+  loopActive: boolean;
+  peaks: number[];
+  waveformData?: DetailedWaveformData | null;
+  effectiveBpm: number | null;
+  effectiveKey: string;
+  producerName?: string;
+  markers: MainInstrumentalMarker[];
+  gridActive: boolean;
+  gridDivision: BpmGridDivision;
+  gridOriginSec?: number;
+  isSyncingGrid?: boolean;
+  onClose: () => void;
+  onTogglePlay: () => void;
+  onSeek: (timeSec: number) => void;
+  onChangeVolume: (nextVol: number) => void;
+  onToggleLoop: () => void;
+  onAddMarkerAtPlayhead: () => void;
+  onSnapGridToPlayhead: () => void;
+  onCommitBpm?: (nextBpm: string) => void;
+  onCommitKey?: (nextKey: string) => void;
+  onUpdateMarkerTime: (markerId: string, nextTimeSec: number) => void;
+  onUpdateMarkerTitle: (markerId: string, nextTitle: string) => void;
+  onOpenMarkerModal: (markerId: string) => void;
+  onToggleGrid: () => void;
+  onChangeGridDivision: (div: BpmGridDivision) => void;
+}
+
+export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscreenModalProps> = ({
+  open,
+  audioName,
+  audioUrl,
+  isPlaying,
+  currentTime,
+  getLivePlaybackTime,
+  duration,
+  volume,
+  loopActive,
+  peaks,
+  waveformData = null,
+  effectiveBpm,
+  effectiveKey,
+  producerName,
+  markers,
+  gridActive,
+  gridDivision,
+  gridOriginSec = 0,
+  isSyncingGrid = false,
+  onClose,
+  onTogglePlay,
+  onSeek,
+  onChangeVolume,
+  onToggleLoop,
+  onAddMarkerAtPlayhead,
+  onSnapGridToPlayhead,
+  onCommitBpm,
+  onCommitKey,
+  onUpdateMarkerTime,
+  onUpdateMarkerTitle,
+  onOpenMarkerModal,
+  onToggleGrid,
+  onChangeGridDivision,
+}) => {
+  const [zoom, setZoom] = useState<number>(1);
+  const [viewStartSec, setViewStartSec] = useState<number>(0);
+  const [editingBpm, setEditingBpm] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState('');
+  const [editingKey, setEditingKey] = useState(false);
+  const [keyDraft, setKeyDraft] = useState('');
+
+  useEffect(() => {
+    setZoom(1);
+    setViewStartSec(0);
+    setEditingBpm(false);
+    setEditingKey(false);
+  }, [audioUrl, open]);
+
+  if (!open) return null;
+  const gridBpm = effectiveBpm && effectiveBpm > 0 ? effectiveBpm : 120;
+  const safeDur = Math.max(0.001, Number(duration) || 0);
+  const maxZoom = computeProToolsMaxZoom(safeDur, waveformData?.sampleRate || 44100);
+  const effZoom = Math.max(1, Math.min(maxZoom, zoom));
+  const viewSpanSec = safeDur / effZoom;
+  const clampedStart = effZoom > 1 ? Math.max(0, Math.min(safeDur - viewSpanSec, viewStartSec)) : 0;
+  const viewEnd = clampedStart + viewSpanSec;
+  const showMs = effZoom > 1.02 && viewSpanSec < 12;
+
+  const applyButtonZoom = (multiplier: number) => {
+    if (!audioUrl || duration <= 0) return;
+    let nextZoom = Math.max(1, Math.min(maxZoom, effZoom * multiplier));
+    if (nextZoom < 1.05) nextZoom = 1;
+    const livePos = getLivePlaybackTime ? getLivePlaybackTime() : currentTime;
+    const anchor = livePos >= clampedStart && livePos <= viewEnd ? livePos : clampedStart + viewSpanSec * 0.5;
+    const nextSpan = safeDur / nextZoom;
+    const nextStart =
+      nextZoom <= 1 ? 0 : Math.max(0, Math.min(safeDur - nextSpan, anchor - nextSpan * 0.5));
+    setZoom(Number(nextZoom.toFixed(4)));
+    setViewStartSec(nextStart);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[105] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-4 sm:p-6 select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Main Instrumental Fullscreen Waveform Editor"
+    >
+      {/* Top Bar: Track Info (Editable BPM & Key) + Pro Tools 2021 Grid Controls + Magic Wand + Add Marker + Close */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-800">
+        <div className="flex flex-col gap-0.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-base sm:text-lg font-bold text-zinc-50 truncate">{audioName}</h2>
+
+            {/* Clickable BPM Badge inside Fullscreen Preview */}
+            {editingBpm ? (
+              <input
+                type="text"
+                autoFocus
+                aria-label="Edit BPM in fullscreen preview"
+                value={bpmDraft}
+                onChange={(e) => setBpmDraft(e.target.value)}
+                onBlur={() => {
+                  setEditingBpm(false);
+                  if (onCommitBpm) onCommitBpm(bpmDraft);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setEditingBpm(false);
+                    if (onCommitBpm) onCommitBpm(bpmDraft);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingBpm(false);
+                  }
+                }}
+                placeholder="BPM"
+                className="w-20 px-2 py-0.5 rounded bg-[#0e0e10] border border-zinc-400 font-mono text-[11px] font-semibold text-zinc-100 focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setBpmDraft(effectiveBpm ? String(effectiveBpm) : '');
+                  setEditingBpm(true);
+                }}
+                title="Click to edit & lock BPM (syncs waveform Grid & AI)"
+                className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 hover:border-zinc-400 font-mono text-[11px] font-semibold text-zinc-200 shrink-0 cursor-pointer"
+              >
+                {effectiveBpm ? `${effectiveBpm} BPM` : 'Set BPM'}
+              </button>
+            )}
+
+            {/* Clickable Key Badge inside Fullscreen Preview */}
+            {editingKey ? (
+              <input
+                type="text"
+                autoFocus
+                aria-label="Edit Key in fullscreen preview"
+                value={keyDraft}
+                onChange={(e) => setKeyDraft(e.target.value)}
+                onBlur={() => {
+                  setEditingKey(false);
+                  if (onCommitKey) onCommitKey(keyDraft);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setEditingKey(false);
+                    if (onCommitKey) onCommitKey(keyDraft);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingKey(false);
+                  }
+                }}
+                placeholder="Key"
+                className="w-20 px-2 py-0.5 rounded bg-[#0e0e10] border border-zinc-400 font-mono text-[11px] font-semibold text-zinc-100 focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setKeyDraft(effectiveKey || '');
+                  setEditingKey(true);
+                }}
+                title="Click to edit & lock Musical Key (syncs AI)"
+                className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 hover:border-zinc-400 font-mono text-[11px] font-semibold text-zinc-200 shrink-0 cursor-pointer"
+              >
+                {effectiveKey || 'Set Key'}
+              </button>
+            )}
+
+            {waveformData && (
+              <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] font-semibold text-zinc-400 shrink-0 uppercase">
+                {waveformData.isStereo ? 'Stereo' : 'Mono'}
+              </span>
+            )}
+            {producerName && (
+              <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-400 shrink-0">
+                prod. {producerName}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Scroll mouse wheel to zoom to samples · Click waveform + Magic Wand to snap Grid to white line · Click marker/title to rename · Double-click marker for details.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Mouse / Button Zoom Controls (Pro Tools 2021 sample-level depth) */}
+          <div className="flex items-center gap-1 bg-[#141418] border border-zinc-800 rounded-lg p-1">
+            <button
+              type="button"
+              disabled={!audioUrl || effZoom <= 1}
+              onClick={() => applyButtonZoom(0.5)}
+              title="Zoom Out Waveform"
+              aria-label="Zoom Out Waveform"
+              className="p-1 rounded text-zinc-300 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!audioUrl || effZoom <= 1}
+              onClick={() => {
+                setZoom(1);
+                setViewStartSec(0);
+              }}
+              title="Reset Zoom to 1x"
+              className="px-1.5 py-0.5 rounded font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-60 cursor-pointer"
+            >
+              {formatZoomBadge(effZoom)}
+            </button>
+            <button
+              type="button"
+              disabled={!audioUrl || effZoom >= maxZoom}
+              onClick={() => applyButtonZoom(2)}
+              title="Zoom In Waveform"
+              aria-label="Zoom In Waveform"
+              className="p-1 rounded text-zinc-300 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Pro Tools 2021 Bars/Beats Grid Toggle & Resolution Selector */}
+          <div className="flex items-center gap-1 bg-[#141418] border border-zinc-800 rounded-lg p-1">
+            <button
+              type="button"
+              aria-pressed={gridActive}
+              onClick={onToggleGrid}
+              title={`Toggle Pro Tools Bars/Beats Grid (${gridBpm} BPM)`}
+              style={gridActive ? { backgroundColor: '#6e6e70', color: '#101012' } : undefined}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-bold cursor-pointer ${
+                gridActive ? 'border border-zinc-500' : 'text-zinc-300 hover:bg-zinc-800 border border-transparent'
+              }`}
+            >
+              <Grid className="w-3.5 h-3.5" />
+              <span>Grid {gridActive ? 'On' : 'Off'}</span>
+            </button>
+            <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+            {BPM_GRID_DIVISIONS.map((div) => {
+              const selected = gridDivision === div;
+              return (
+                <button
+                  key={div}
+                  type="button"
+                  onClick={() => onChangeGridDivision(div)}
+                  title={`Snap markers to ${div} (${gridBpm} BPM)`}
+                  className={`px-1.5 py-1 rounded font-mono text-[11px] font-semibold cursor-pointer ${
+                    selected
+                      ? 'bg-zinc-200 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                  }`}
+                >
+                  {div}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* NEW Magic Wand Button directly to the LEFT of Add Marker: locks Grid Bar/Beat phase onto the exact white line */}
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={onSnapGridToPlayhead}
+            aria-label="Magic Wand Snap Grid to White Line"
+            title="Magic Wand: Lock Beat Grid directly onto the White Playhead Line"
+            className="inline-flex items-center justify-center w-8 h-8 rounded border border-zinc-600 bg-zinc-800 text-zinc-100 hover:bg-zinc-700 hover:border-zinc-400 disabled:opacity-40 cursor-pointer"
+          >
+            <MagicWandIcon className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={onAddMarkerAtPlayhead}
+            style={{ backgroundColor: '#6e6e70', color: '#101012' }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-zinc-500 text-xs font-bold hover:brightness-110 disabled:opacity-40 cursor-pointer"
+          >
+            <Flag className="w-3.5 h-3.5 fill-current" />
+            <span>Add Marker</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Exit Full Screen Instrumental"
+            title="Exit Full Screen Instrumental"
+            onClick={onClose}
+            className="w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Center High-Detail BeatStars + Pro Tools 2021 Waveform + Markers Lane + Bars/Beats Grid */}
+      <div className="flex-1 min-h-0 flex flex-col justify-center py-4">
+        <div className="w-full flex-1 min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col">
+            <BeatStarsWaveformBar
+              peaks={peaks}
+              waveformData={waveformData}
+              duration={duration}
+              currentTime={currentTime}
+              getLivePlaybackTime={getLivePlaybackTime}
+              isPlaying={isPlaying}
+              disabled={!audioUrl}
+              markers={markers}
+              compact={false}
+              bpm={gridBpm}
+              gridActive={gridActive}
+              gridDivision={gridDivision}
+              gridOriginSec={gridOriginSec}
+              zoom={effZoom}
+              maxZoom={maxZoom}
+              viewStartSec={clampedStart}
+              onZoomChange={(nextZoom, nextStart) => {
+                setZoom(nextZoom);
+                setViewStartSec(nextStart);
+              }}
+              onSeek={onSeek}
+              onUpdateMarkerTime={onUpdateMarkerTime}
+              onOpenMarkerModal={onOpenMarkerModal}
+              onUpdateMarkerTitle={onUpdateMarkerTitle}
+            />
+          </div>
+
+          {/* Dedicated separated bottom footer inside waveform card so Pan bar NEVER overlaps waveform */}
+          <div className="mt-4 pt-3 border-t border-zinc-800/80 shrink-0 flex flex-col gap-2">
+            {effZoom > 1.02 && duration > 0 && (
+              <div className="flex items-center gap-2.5">
+                <span className="text-[10px] font-mono text-zinc-400 shrink-0 uppercase tracking-wider">Pan</span>
+                <input
+                  type="range"
+                  aria-label="Horizontal waveform pan"
+                  min={0}
+                  max={Math.max(0, duration - viewSpanSec)}
+                  step={Math.max(1e-6, viewSpanSec / 800)}
+                  value={clampedStart}
+                  onChange={(e) => setViewStartSec(Number(e.target.value))}
+                  className="flex-1 h-1.5 accent-zinc-300 cursor-pointer"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-400">
+              <span>{effZoom > 1.02 ? formatInstrumentalClock(clampedStart, showMs) : formatInstrumentalClock(currentTime)}</span>
+              <span className="text-[11px] font-sans text-zinc-500">
+                {gridActive
+                  ? `${isSyncingGrid ? 'Locking beat grid...' : 'Grid locked'} at ${gridDivision} · ${gridBpm} BPM${
+                      gridOriginSec > 0 ? ` · Grid anchor ${gridOriginSec.toFixed(4)}s` : ''
+                    }`
+                  : 'Free timeline positioning (Grid Off)'}
+              </span>
+              <span>{effZoom > 1.02 ? formatInstrumentalClock(viewEnd, showMs) : formatInstrumentalClock(duration)}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Pro Tools Style Transport Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-800">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={() => onSeek(0)}
+            title="Return to Start (0:00)"
+            className="p-2 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={onTogglePlay}
+            style={{ backgroundColor: '#6e6e70', color: '#101012', border: '1px solid #6e6e70' }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded text-xs font-bold disabled:opacity-40 cursor-pointer"
+          >
+            {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+            <span>{isPlaying ? 'Pause' : 'Play'}</span>
+          </button>
+          <span className="font-mono tabular-nums text-xs text-zinc-300 ml-2">
+            {formatInstrumentalClock(currentTime)} / {formatInstrumentalClock(duration)}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <Volume2 className="w-4 h-4 text-zinc-400" />
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={volume}
+              onChange={(e) => onChangeVolume(Number(e.target.value))}
+              className="w-24 accent-zinc-200 cursor-pointer"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={!audioUrl}
+            aria-pressed={loopActive}
+            onClick={onToggleLoop}
+            style={loopActive ? { backgroundColor: '#6e6e70', color: '#101012', border: '1px solid #6e6e70' } : undefined}
+            className={`px-3 py-1.5 rounded border text-xs font-semibold disabled:opacity-40 cursor-pointer ${
+              loopActive ? 'font-bold' : 'bg-zinc-800 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            {loopActive ? 'Loop On' : 'Loop Off'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+

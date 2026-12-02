@@ -1,26 +1,41 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Check,
   ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
   FileCode2,
   FileText,
+  Flag,
   FolderOpen,
   Lock,
+  Maximize2,
   Mic,
   Minus,
   Pause,
   Play,
+  Plus,
   Redo2,
   Search,
   SquarePen,
   Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import { AudioRefRecorderPlayer } from './AudioRefRecorderPlayer';
+import {
+  AudioFilenameMetadata,
+  BpmGridDivision,
+  DetailedWaveformData,
+  analyzeMonoAudioDsp,
+  computeBpmGridOriginFromOnsets,
+  extractDetailedWaveformFromFile,
+  parseAudioFilenameMetadata,
+  snapTimeToBpmGrid,
+} from './audioAnalysis';
 import {
   MAX_AUDIO_REFERENCES,
   RecorderSessionState,
@@ -28,6 +43,14 @@ import {
   buildCompactAiAudioPayload,
   decodeAudioFileToTimelineClip,
 } from './audioRecorderUtils';
+import {
+  BeatStarsWaveformBar,
+  MainInstrumentalFullscreenModal,
+  MainInstrumentalMarker,
+  MarkerEditorModal,
+} from './MainInstrumentalPlayerModals';
+
+const MAX_IMAGE_REFERENCES = 24;
 
 type MainTab = 'preview' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
@@ -54,9 +77,12 @@ interface PreviewAudioRef {
   estimatedBpm?: number | null;
   estimatedKey?: string;
   lyricsText?: string;
+  detectedLyrics?: string;
   audioBase64?: string;
   audioMimeType?: string;
   aiAnalyzing?: boolean;
+  waveformPeaks?: number[];
+  waveformData?: DetailedWaveformData | null;
   currentTime: number;
   duration: number;
 }
@@ -382,6 +408,7 @@ function parseBpmAndKeyFromVibeText(text: string): { bpm: number | null; key: st
 }
 
 interface PreviewImageRef {
+  id: string;
   name: string;
   url: string;
   file?: File;
@@ -392,6 +419,7 @@ interface PreviewImageRef {
   regionNotes: Record<string, string>;
   vibeSummary: string;
   userLockedDescription: boolean;
+  crop: { zoom: number; panX: number; panY: number };
   imageBase64?: string;
   mimeType?: string;
   aiAnalyzing?: boolean;
@@ -618,241 +646,12 @@ function formatClock(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function previewFftMag(re: Float32Array, im: Float32Array): Float32Array {
-  const n = re.length;
-  let j = 0;
-  for (let i = 0; i < n; i++) {
-    if (i < j) {
-      [re[i], re[j]] = [re[j], re[i]];
-      [im[i], im[j]] = [im[j], im[i]];
-    }
-    let m = n >> 1;
-    while (m >= 1 && j >= m) {
-      j -= m;
-      m >>= 1;
-    }
-    j += m;
-  }
-  for (let size = 2; size <= n; size <<= 1) {
-    const half = size >> 1;
-    const step = (-2 * Math.PI) / size;
-    for (let i = 0; i < n; i += size) {
-      for (let k = 0; k < half; k++) {
-        const angle = k * step;
-        const wr = Math.cos(angle);
-        const wi = Math.sin(angle);
-        const idx = i + k + half;
-        const tr = wr * re[idx] - wi * im[idx];
-        const ti = wr * im[idx] + wi * re[idx];
-        re[idx] = re[i + k] - tr;
-        im[idx] = im[i + k] - ti;
-        re[i + k] += tr;
-        im[i + k] += ti;
-      }
-    }
-  }
-  const mag = new Float32Array(n >> 1);
-  for (let i = 0; i < mag.length; i++) {
-    mag[i] = Math.hypot(re[i], im[i]);
-  }
-  return mag;
-}
-
-const PREVIEW_KEY_MAJ = ['C maj', 'C# maj', 'D maj', 'Eb maj', 'E maj', 'F maj', 'F# maj', 'G maj', 'Ab maj', 'A maj', 'Bb maj', 'B maj'];
-const PREVIEW_KEY_MIN = ['Cm', 'C#m', 'Dm', 'Ebm', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am', 'Bbm', 'Bm'];
-const PREVIEW_KS_MAJ = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-const PREVIEW_KS_MIN = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
-
-function previewPearsonCorr(a: number[], b: number[]): number {
-  let ma = 0;
-  let mb = 0;
-  for (let i = 0; i < 12; i++) {
-    ma += a[i];
-    mb += b[i];
-  }
-  ma /= 12;
-  mb /= 12;
-  let num = 0;
-  let da = 0;
-  let db = 0;
-  for (let i = 0; i < 12; i++) {
-    const xa = a[i] - ma;
-    const xb = b[i] - mb;
-    num += xa * xb;
-    da += xa * xa;
-    db += xb * xb;
-  }
-  const den = Math.sqrt(da * db);
-  return den > 1e-12 ? num / den : 0;
-}
-
-function previewDetectKey(mono: Float32Array, sr: number): string {
-  if (mono.length < 2048 || sr <= 0) return '';
-  const ds = Math.max(1, Math.round(sr / 22050));
-  const workLen = Math.floor(mono.length / ds);
-  const workSr = sr / ds;
-  let fftSize = 4096;
-  if (workLen < fftSize) fftSize = workLen >= 2048 ? 2048 : 1024;
-  if (workLen < fftSize) return '';
-
-  const binHz = workSr / fftSize;
-  const minBin = Math.max(1, Math.floor(55 / binHz));
-  const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(2200 / binHz));
-  if (maxBin <= minBin) return '';
-
-  const re = new Float32Array(fftSize);
-  const im = new Float32Array(fftSize);
-  const hann = new Float32Array(fftSize);
-  for (let k = 0; k < fftSize; k++) hann[k] = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
-
-  const binIdx: number[] = [];
-  const binPc: number[] = [];
-  const binW: number[] = [];
-  for (let b = minBin; b <= maxBin; b++) {
-    const hz = b * binHz;
-    const midi = 69 + 12 * Math.log2(hz / 440);
-    const rounded = Math.round(midi);
-    const pc = ((rounded % 12) + 12) % 12;
-    const w = Math.max(0, 1 - Math.abs(midi - rounded) * 1.4);
-    if (w > 0) {
-      binIdx.push(b);
-      binPc.push(pc);
-      binW.push(w);
-    }
-  }
-
-  const maxFrames = 32;
-  const step = Math.max(fftSize >> 1, Math.floor((workLen - fftSize) / maxFrames));
-  const chroma = new Float64Array(12);
-  let used = 0;
-  for (let pos = 0; pos + fftSize <= workLen && used < maxFrames; pos += step) {
-    let frameE = 0;
-    for (let k = 0; k < fftSize; k++) {
-      const s = mono[(pos + k) * ds];
-      frameE += s * s;
-      re[k] = s * hann[k];
-      im[k] = 0;
-    }
-    if (frameE / fftSize < 1e-7) continue;
-    const mag = previewFftMag(re, im);
-    for (let i = 0; i < binIdx.length; i++) chroma[binPc[i]] += mag[binIdx[i]] * binW[i];
-    used++;
-  }
-
-  let tot = 0;
-  for (let i = 0; i < 12; i++) tot += chroma[i];
-  if (tot <= 1e-9) return '';
-  const chromaNorm = Array.from(chroma, (c) => c / tot);
-
-  let bestScore = -2;
-  let bestKey = '';
-  for (let tonic = 0; tonic < 12; tonic++) {
-    const rot: number[] = [];
-    for (let i = 0; i < 12; i++) rot.push(chromaNorm[(tonic + i) % 12]);
-    const sMaj = previewPearsonCorr(rot, PREVIEW_KS_MAJ);
-    if (sMaj > bestScore) { bestScore = sMaj; bestKey = PREVIEW_KEY_MAJ[tonic]; }
-    const sMin = previewPearsonCorr(rot, PREVIEW_KS_MIN);
-    if (sMin > bestScore) { bestScore = sMin; bestKey = PREVIEW_KEY_MIN[tonic]; }
-  }
-  return bestScore >= 0.25 ? bestKey : '';
-}
-
-function previewDetectBpm(mono: Float32Array, sr: number): number | null {
-  if (mono.length < sr || sr <= 0) return null;
-  const hop = Math.max(128, Math.round(sr * 0.01));
-  const envRate = sr / hop;
-  const alpha = Math.min(0.9, (2 * Math.PI * 240) / (sr + 2 * Math.PI * 240));
-  const betaEnv = Math.min(0.9, (2 * Math.PI * 22) / (sr + 2 * Math.PI * 22));
-  const limit = Math.min(mono.length, Math.round(sr * 60));
-  const lowLog: number[] = [];
-  const fullLog: number[] = [];
-  let lp = 0;
-  let eLow = 0;
-  let eFull = 0;
-  for (let i = 0; i < limit; i++) {
-    const v = mono[i];
-    lp += alpha * (v - lp);
-    eLow += betaEnv * (lp * lp - eLow);
-    eFull += betaEnv * (v * v - eFull);
-    if ((i + 1) % hop === 0) {
-      lowLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eLow))));
-      fullLog.push(Math.log1p(120 * Math.sqrt(Math.max(0, eFull))));
-    }
-  }
-  const nFrames = fullLog.length;
-  if (nFrames < 120) return null;
-
-  const odf = new Float64Array(nFrames);
-  for (let t = 1; t < nFrames; t++) {
-    const dl = Math.max(0, lowLog[t] - lowLog[t - 1]);
-    const df = Math.max(0, fullLog[t] - fullLog[t - 1]);
-    odf[t] = 1.6 * dl + df;
-  }
-
-  const win = 10;
-  const centered = new Float64Array(nFrames);
-  for (let t = 0; t < nFrames; t++) {
-    const lo = Math.max(0, t - win);
-    const hi = Math.min(nFrames, t + win + 1);
-    let m = 0;
-    for (let k = lo; k < hi; k++) m += odf[k];
-    centered[t] = Math.max(0, odf[t] - m / (hi - lo));
-  }
-
-  const minLag = Math.max(4, Math.round((envRate * 60) / 210));
-  const maxLag = Math.min(nFrames >> 1, Math.round((envRate * 60) / 35));
-  if (maxLag <= minLag) return null;
-
-  const acf = new Float64Array(maxLag + 2);
-  let meanAcf = 0;
-  let lagCount = 0;
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    let s = 0;
-    const limitI = nFrames - lag;
-    for (let i = 0; i < limitI; i++) s += centered[i] * centered[i + lag];
-    const val = s / Math.max(1, limitI);
-    acf[lag] = val;
-    meanAcf += val;
-    lagCount++;
-  }
-  meanAcf /= Math.max(1, lagCount);
-
-  const acfInterp = (lagF: number) => {
-    if (lagF < minLag || lagF >= maxLag) return 0;
-    const i0 = Math.floor(lagF);
-    const frac = lagF - i0;
-    return acf[i0] * (1 - frac) + acf[i0 + 1] * frac;
-  };
-
-  let bestBpm = 0;
-  let bestScore = 0;
-  for (let stepIdx = 60 * 2; stepIdx <= 175 * 2; stepIdx++) {
-    const bpm = stepIdx / 2;
-    const lag = (envRate * 60) / bpm;
-    const c1 = acfInterp(lag);
-    const c2 = acfInterp(lag * 2);
-    const c3 = acfInterp(lag * 3);
-    const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpm / 108) / 0.62, 2));
-    const score = (c1 + 0.5 * c2 + 0.25 * c3) * (0.85 + 0.15 * prior);
-    if (score > bestScore) {
-      bestScore = score;
-      bestBpm = bpm;
-    }
-  }
-  const directBest = acfInterp((envRate * 60) / Math.max(1, bestBpm));
-  if (bestBpm <= 0 || directBest < Math.max(1e-7, meanAcf * 1.35)) return null;
-
-  if (bestBpm < 82 && bestBpm * 2 <= 175) {
-    if (acfInterp((envRate * 60) / (bestBpm * 2)) > 0.72 * directBest) bestBpm *= 2;
-  } else if (bestBpm > 142) {
-    if (acfInterp((envRate * 60) / (bestBpm * 0.5)) > 1.12 * directBest) bestBpm *= 0.5;
-  }
-  return Math.round(bestBpm);
-}
-
 interface PreviewAudioAnalysis {
   estimatedBpm: number | null;
+  bpmConfidence: number;
+  bpmCandidates: number[];
   estimatedKey: string;
+  keyConfidence: number;
   vibeSummary: string;
 }
 
@@ -869,7 +668,16 @@ function isPreviewAudioFile(file: File): boolean {
 async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis> {
   const AudioCtx =
     window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded audio (${file.name})` };
+  if (!AudioCtx) {
+    return {
+      estimatedBpm: null,
+      bpmConfidence: 0,
+      bpmCandidates: [],
+      estimatedKey: '',
+      keyConfidence: 0,
+      vibeSummary: `Uploaded audio (${file.name})`,
+    };
+  }
   let ctx: AudioContext | null = null;
   try {
     const buf = await file.arrayBuffer();
@@ -879,86 +687,42 @@ async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis
     const channels = decoded.numberOfChannels || 1;
     const total = decoded.length;
     const dur = decoded.duration || 0;
-    if (total < 1024) return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)` };
+    if (total < 1024) {
+      return {
+        estimatedBpm: null,
+        bpmConfidence: 0,
+        bpmCandidates: [],
+        estimatedKey: '',
+        keyConfidence: 0,
+        vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)`,
+      };
+    }
 
     const c0 = decoded.getChannelData(0);
     const c1 = channels > 1 ? decoded.getChannelData(1) : null;
     const mono = new Float32Array(total);
-    let sumSq = 0;
-    let peak = 0;
     for (let i = 0; i < total; i++) {
-      const v = c1 ? (c0[i] + c1[i]) * 0.5 : c0[i];
-      mono[i] = v;
-      sumSq += v * v;
-      const av = Math.abs(v);
-      if (av > peak) peak = av;
-    }
-    const rms = Math.sqrt(sumSq / total);
-    const crest = peak / Math.max(rms, 1e-6);
-
-    const fftSize = 1024;
-    const frames = 24;
-    const step = Math.max(fftSize, Math.floor((total - fftSize) / frames));
-    let lowE = 0;
-    let midE = 0;
-    let highE = 0;
-    const re = new Float32Array(fftSize);
-    const im = new Float32Array(fftSize);
-    const binHz = sr / fftSize;
-    for (let f = 0; f < frames && f * step + fftSize <= total; f++) {
-      const offset = f * step;
-      for (let k = 0; k < fftSize; k++) {
-        const hann = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (fftSize - 1)));
-        re[k] = mono[offset + k] * hann;
-        im[k] = 0;
-      }
-      const mag = previewFftMag(re, im);
-      for (let b = 1; b < mag.length; b++) {
-        const hz = b * binHz;
-        const pwr = mag[b] * mag[b];
-        if (hz < 250) lowE += pwr;
-        else if (hz < 2500) midE += pwr;
-        else highE += pwr;
-      }
-    }
-    const totE = lowE + midE + highE || 1;
-    const lowRatio = lowE / totE;
-    const highRatio = highE / totE;
-
-    const bestBpm = previewDetectBpm(mono, sr);
-    const bestKey = previewDetectKey(mono, sr);
-
-    let energyLabel = 'balanced mid-energy';
-    if (rms < 0.045) energyLabel = 'intimate / soft dynamics';
-    else if (rms >= 0.14) energyLabel = 'punchy / high-energy';
-    if (crest > 6.8 && rms >= 0.03) energyLabel += ' (dynamic build)';
-
-    let toneLabel = 'midrange chord/vocal-forward';
-    if (lowRatio > 0.55 && highRatio < 0.08) toneLabel = 'deep / bass-heavy warm';
-    else if (lowRatio > 0.45) toneLabel = 'warm / low-mid rich';
-    else if (highRatio > 0.22) toneLabel = 'bright / crisp top-end';
-
-    let paceLabel = 'steady groove';
-    if (bestBpm !== null) {
-      if (bestBpm < 84) paceLabel = 'slow / atmospheric';
-      else if (bestBpm <= 116) paceLabel = 'mid-tempo groove';
-      else paceLabel = 'driving / upbeat pulse';
+      mono[i] = c1 ? (c0[i] + c1[i]) * 0.5 : c0[i];
     }
 
-    const parts = [
-      ...(bestBpm !== null ? [`${bestBpm} BPM`] : []),
-      ...(bestKey ? [bestKey] : []),
-      paceLabel,
-      toneLabel,
-      energyLabel,
-    ];
+    const res = analyzeMonoAudioDsp(mono, sr, channels, dur);
     return {
-      estimatedBpm: bestBpm,
-      estimatedKey: bestKey,
-      vibeSummary: `${parts.join(' · ')} (${dur.toFixed(1)}s ${channels > 1 ? 'stereo' : 'mono'})`,
+      estimatedBpm: res.estimatedBpm,
+      bpmConfidence: res.bpmConfidence,
+      bpmCandidates: res.bpmCandidates,
+      estimatedKey: res.estimatedKey,
+      keyConfidence: res.keyConfidence,
+      vibeSummary: res.vibeSummary,
     };
   } catch {
-    return { estimatedBpm: null, estimatedKey: '', vibeSummary: `Uploaded reference (${file.name})` };
+    return {
+      estimatedBpm: null,
+      bpmConfidence: 0,
+      bpmCandidates: [],
+      estimatedKey: '',
+      keyConfidence: 0,
+      vibeSummary: `Uploaded reference (${file.name})`,
+    };
   } finally {
     if (ctx && typeof ctx.close === 'function') {
       ctx.close().catch(() => {});
@@ -1511,7 +1275,9 @@ export default function App() {
   const [newRefTextDraft, setNewRefTextDraft] = useState<string>('');
   const [newLyricsError, setNewLyricsError] = useState<string | null>(null);
   const [lyricistFormError, setLyricistFormError] = useState<string | null>(null);
+  const [lyricistImportStatus, setLyricistImportStatus] = useState<string | null>(null);
   const browseFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lyricistImportInputRef = useRef<HTMLInputElement | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -1552,13 +1318,42 @@ export default function App() {
   const [audioError, setAudioError] = useState<string | null>(null);
   const [detectedBpm, setDetectedBpm] = useState<number | null>(null);
   const [detectedKey, setDetectedKey] = useState<string>('');
+  const [bpmSource, setBpmSource] = useState<'auto' | 'manual' | null>(null);
+  const [keySource, setKeySource] = useState<'auto' | 'manual' | null>(null);
+  const bpmSourceRef = useRef<'auto' | 'manual' | null>(null);
+  bpmSourceRef.current = bpmSource;
+  const keySourceRef = useRef<'auto' | 'manual' | null>(null);
+  keySourceRef.current = keySource;
+  const mainAudioSeqRef = useRef<number>(0);
   const [detectedInstVibe, setDetectedInstVibe] = useState<string>('');
   const [mainInstUserLockedVibe, setMainInstUserLockedVibe] = useState<boolean>(false);
   const [mainInstNotes, setMainInstNotes] = useState<string>('');
+  const [mainInstMeta, setMainInstMeta] = useState<AudioFilenameMetadata | null>(null);
+  const [mainInstDetectedLyrics, setMainInstDetectedLyrics] = useState<string>('');
+  const [mainInstWaveformPeaks, setMainInstWaveformPeaks] = useState<number[]>([]);
+  const [mainInstWaveformData, setMainInstWaveformData] = useState<DetailedWaveformData | null>(null);
+  const [mainInstGridOriginSec, setMainInstGridOriginSec] = useState<number>(0);
+  const isManualGridOriginRef = useRef<boolean>(false);
+  const lastUiTimeCommitMsRef = useRef<number>(0);
+  const [isSyncingGrid, setIsSyncingGrid] = useState<boolean>(false);
+  const mainAudioCompactRef = useRef<{ audioBase64: string; audioMimeType: string } | null>(null);
+  const footerPointerDownBlockedRef = useRef<boolean>(false);
+  const [pressedEditRefBtn, setPressedEditRefBtn] = useState<'lyrics' | 'audio' | null>(null);
+  const [mainMarkers, setMainMarkers] = useState<MainInstrumentalMarker[]>([]);
+  const mainMarkersRef = useRef<MainInstrumentalMarker[]>([]);
+  mainMarkersRef.current = mainMarkers;
+  const [editingMarkerId, setEditingMarkerId] = useState<string | null>(null);
+  const [mainInstFullscreenOpen, setMainInstFullscreenOpen] = useState<boolean>(false);
+  const mainInstFullscreenRef = useRef<boolean>(false);
+  mainInstFullscreenRef.current = mainInstFullscreenOpen;
+  const [bpmGridActive, setBpmGridActive] = useState<boolean>(false);
+  const [bpmGridDivision, setBpmGridDivision] = useState<BpmGridDivision>('1/4');
   const [manualBpmDraft, setManualBpmDraft] = useState<string>('');
   const [manualKeyDraft, setManualKeyDraft] = useState<string>('');
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
+  const currentTimeRef = useRef<number>(0);
+  currentTimeRef.current = currentTime;
   const [duration, setDuration] = useState<number>(0);
   const [volume, setVolume] = useState<number>(1);
   const [loopActive, setLoopActive] = useState<boolean>(false);
@@ -1568,6 +1363,7 @@ export default function App() {
     loadedUrl: string | null;
     source: AudioBufferSourceNode | null;
     gainNode: GainNode | null;
+    tapDest: MediaStreamAudioDestinationNode | null;
     playing: boolean;
     startOffset: number;
     startedAtCtxTime: number;
@@ -1578,6 +1374,7 @@ export default function App() {
     loadedUrl: null,
     source: null,
     gainNode: null,
+    tapDest: null,
     playing: false,
     startOffset: 0,
     startedAtCtxTime: 0,
@@ -1592,33 +1389,48 @@ export default function App() {
   const [editingRecorderRefId, setEditingRecorderRefId] = useState<string | null>(null);
   const [editingRecorderInitSession, setEditingRecorderInitSession] = useState<RecorderSessionState | null>(null);
   const [editingRecorderInitClip, setEditingRecorderInitClip] = useState<TimelineClip | null>(null);
-  const [openRefPencilMenuId, setOpenRefPencilMenuId] = useState<string | null>(null);
+  const [audioRefActionModalRefId, setAudioRefActionModalRefId] = useState<string | null>(null);
+  const audioRefActionModalRef = useRef<string | null>(null);
+  audioRefActionModalRef.current = audioRefActionModalRefId;
   const refRecorderSessionsRef = useRef<Record<string, RecorderSessionState>>({});
   const refUploadLabelContainerRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!openRefPencilMenuId) return;
-    const dismiss = () => setOpenRefPencilMenuId(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenRefPencilMenuId(null);
-    };
-    window.addEventListener('click', dismiss);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', dismiss);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [openRefPencilMenuId]);
   const [editingMainInstVibe, setEditingMainInstVibe] = useState<boolean>(false);
   const [mainInstVibeDraft, setMainInstVibeDraft] = useState<string>('');
   const [editingRefVibeId, setEditingRefVibeId] = useState<string | null>(null);
   const [refVibeDraft, setRefVibeDraft] = useState<string>('');
-  const [imageRef, setImageRef] = useState<PreviewImageRef | null>(null);
+  const [imageRefs, setImageRefs] = useState<PreviewImageRef[]>([]);
+  const [activeImageIndex, setActiveImageIndex] = useState<number>(0);
+  const [imageRefError, setImageRefError] = useState<string | null>(null);
+  const safeImageIndex = imageRefs.length > 0 ? Math.max(0, Math.min(imageRefs.length - 1, activeImageIndex)) : 0;
+  const activeImageIndexRef = useRef<number>(0);
+  activeImageIndexRef.current = safeImageIndex;
+  const imageRef: PreviewImageRef | null = imageRefs[safeImageIndex] || null;
+  const artworkCrop = imageRef?.crop ?? { zoom: 1, panX: 0, panY: 0 };
+  const setArtworkCrop = (
+    nextCrop:
+      | { zoom: number; panX: number; panY: number }
+      | ((prev: { zoom: number; panX: number; panY: number }) => { zoom: number; panX: number; panY: number })
+  ) => {
+    const targetIdx = activeImageIndexRef.current;
+    setImageRefs((prev) =>
+      prev.map((img, i) => {
+        if (i !== targetIdx) return img;
+        const resolved = typeof nextCrop === 'function' ? nextCrop(img.crop) : nextCrop;
+        artworkCropRef.current = resolved;
+        return { ...img, crop: resolved };
+      })
+    );
+  };
+  const cycleActiveImage = (delta: number) => {
+    const count = imageRefs.length;
+    if (count <= 1) return;
+    setActiveImageIndex((idx) => {
+      const clamped = Math.max(0, Math.min(count - 1, idx));
+      return (clamped + delta + count) % count;
+    });
+    setArtworkModalEditingField(null);
+  };
   const [artworkModalOpen, setArtworkModalOpen] = useState<boolean>(false);
-  const [artworkCrop, setArtworkCrop] = useState<{ zoom: number; panX: number; panY: number }>({
-    zoom: 1,
-    panX: 0,
-    panY: 0,
-  });
   const [isDraggingArtwork, setIsDraggingArtwork] = useState<boolean>(false);
   const [artworkModalEditingField, setArtworkModalEditingField] = useState<'title' | 'description' | null>(null);
   const [modalTitleDraft, setModalTitleDraft] = useState<string>('');
@@ -1673,13 +1485,15 @@ export default function App() {
     return { above: [], below: ['title', 'filename', 'description'] };
   });
   const [draggingMetaKey, setDraggingMetaKey] = useState<ArtworkMetaKey | null>(null);
-  const artworkThumbRef = useRef<HTMLButtonElement | null>(null);
+  const [sidebarImgHoverZone, setSidebarImgHoverZone] = useState<'none' | 'left' | 'right' | 'corner'>('none');
+  const [fullImgHoverZone, setFullImgHoverZone] = useState<'none' | 'left' | 'right' | 'corner'>('none');
+  const fullscreenImageInputRef = useRef<HTMLInputElement | null>(null);
+  const artworkThumbRef = useRef<HTMLDivElement | null>(null);
   const artworkFullStageRef = useRef<HTMLDivElement | null>(null);
   const metaRowRefs = useRef<Partial<Record<ArtworkMetaKey, HTMLDivElement | null>>>({});
   const artworkHoverTargetRef = useRef<'thumb' | 'full' | null>(null);
   const artworkBackdropDownRef = useRef<EventTarget | null>(null);
   const suppressModalMetaClickRef = useRef<boolean>(false);
-  const imageUploadSeqRef = useRef<number>(0);
   const artworkModalEditingRef = useRef<'title' | 'description' | null>(null);
   artworkModalEditingRef.current = artworkModalEditingField;
   const artworkModalLayoutRef = useRef<ArtworkModalLayout>(artworkModalLayout);
@@ -1786,6 +1600,49 @@ export default function App() {
   }, [audioUrl]);
 
   useEffect(() => {
+    if (!isPlaying || gaplessLoopRef.current.playing) return;
+    let rafId: number | null = null;
+    const syncFrame = () => {
+      const a = audioRef.current;
+      if (a && !a.paused) {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastUiTimeCommitMsRef.current >= 95) {
+          lastUiTimeCommitMsRef.current = now;
+          setCurrentTime(a.currentTime);
+        }
+      }
+      rafId = requestAnimationFrame(syncFrame);
+    };
+    rafId = requestAnimationFrame(syncFrame);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const winAny = window as unknown as {
+      __songwriterCaptureMix?: () => MediaStream | null;
+    };
+    winAny.__songwriterCaptureMix = () => {
+      const g = gaplessLoopRef.current;
+      if (!g.playing || !g.ctx || !g.gainNode) return null;
+      try {
+        if (!g.tapDest && typeof g.ctx.createMediaStreamDestination === 'function') {
+          g.tapDest = g.ctx.createMediaStreamDestination();
+          g.gainNode.connect(g.tapDest);
+        }
+        return g.tapDest?.stream || null;
+      } catch {
+        return null;
+      }
+    };
+    return () => {
+      delete winAny.__songwriterCaptureMix;
+    };
+  }, []);
+
+  useEffect(() => {
     try {
       window.localStorage.setItem('songwriter_custom_buttons', JSON.stringify(customButtons));
     } catch {}
@@ -1874,6 +1731,22 @@ export default function App() {
     const closeMenu = () => setContextMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (editingMarkerId) {
+          setEditingMarkerId(null);
+          return;
+        }
+        if (refActionChooserOpen && !refRecorderOpen) {
+          setRefActionChooserOpen(false);
+          return;
+        }
+        if (mainInstFullscreenRef.current) {
+          setMainInstFullscreenOpen(false);
+          return;
+        }
+        if (audioRefActionModalRef.current) {
+          setAudioRefActionModalRefId(null);
+          return;
+        }
         if (exportModalOpenRef.current) {
           setExportModalOpen(false);
           return;
@@ -2246,7 +2119,7 @@ export default function App() {
       if (thumb) thumb.removeEventListener('wheel', onWheel);
       if (full) full.removeEventListener('wheel', onWheel);
     };
-  }, [imageRef, artworkModalOpen, setupOpen, activeTab]);
+  }, [imageRefs.length, safeImageIndex, artworkModalOpen, setupOpen, activeTab]);
 
   const totalBundleKb = useMemo(() => {
     const sum = bundleFiles.reduce((acc, f) => acc + f.bytes, 0);
@@ -3021,21 +2894,150 @@ export default function App() {
     setLyricistModalView('list');
   };
 
-  const commitPreviewTempoKey = () => {
-    const cleanBpm = (manualBpmDraft || preview.manualBpm).trim().replace(/\s*bpm$/i, '');
-    const cleanKey = (manualKeyDraft || preview.manualKey).trim();
-    setManualBpmDraft(cleanBpm);
-    setManualKeyDraft(cleanKey);
-    setPreview((prev) => ({ ...prev, manualBpm: cleanBpm, manualKey: cleanKey }));
+  const handleExportPreviewLyricist = (lyr: PreviewLyricist) => {
+    const cleanName = sanitizeExportFilename(lyr.name || 'Lyricist', 'Lyricist');
+    const bundle = {
+      format: 'ai-songwriter-studio-lyricist-v1',
+      exportedAt: new Date().toISOString(),
+      lyricist: {
+        name: lyr.name,
+        personality: lyr.personality,
+        styleNotes: lyr.styleNotes,
+        voiceProfile: lyr.voiceProfile,
+        sampleLyrics: lyr.sampleLyrics,
+        referenceLyrics: lyr.referenceLyrics.map((r) => ({
+          id: r.id,
+          title: r.title,
+          fileName: r.fileName,
+          source: r.source,
+          text: r.text,
+          vibeSummary: r.vibeSummary,
+          ocrText: r.ocrText,
+          lineCount: r.lineCount,
+        })),
+      },
+      sessionTrainingContext: {
+        songTitle: preview.title.trim() || '',
+        effectiveBpm: (manualBpmDraft.trim() || preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '')).trim(),
+        effectiveKey: (manualKeyDraft.trim() || preview.manualKey.trim() || detectedKey.trim()).trim(),
+        mainInstTitle: mainInstMeta?.title || '',
+        mainInstProducer: mainInstMeta?.mainProducer || '',
+        mainInstVibe: detectedInstVibe || '',
+      },
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${cleanName}.lyricist.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportPreviewLyricistFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setLyricistImportStatus(null);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      const src = parsed?.lyricist && typeof parsed.lyricist === 'object' ? parsed.lyricist : parsed;
+      const name = String(src?.name || '').trim().slice(0, 80);
+      if (!name) {
+        setLyricistImportStatus('Invalid Lyricist file: missing Lyricist name.');
+        return;
+      }
+      const personality = String(src?.personality || src?.styleNotes || '').trim().slice(0, 240);
+      const rawRefs = Array.isArray(src?.referenceLyrics) ? src.referenceLyrics : [];
+      const importedRefs: PreviewLyricistRefItem[] = rawRefs
+        .filter((r: any) => r && (typeof r.text === 'string' || typeof r.vibeSummary === 'string'))
+        .map((r: any, idx: number) => {
+          const textVal = String(r.text || '').slice(0, 24000);
+          return {
+            id: `lref_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+            title: String(r.title || `Reference ${idx + 1}`),
+            fileName: typeof r.fileName === 'string' ? r.fileName : undefined,
+            source:
+              r.source === 'file' || r.source === 'manual' || r.source === 'image' || r.source === 'library'
+                ? r.source
+                : 'manual',
+            text: textVal,
+            vibeSummary: typeof r.vibeSummary === 'string' ? r.vibeSummary : undefined,
+            ocrText: typeof r.ocrText === 'string' ? r.ocrText : undefined,
+            lineCount: countPreviewLines(textVal),
+          };
+        });
+      const sampleLyrics =
+        String(src?.sampleLyrics || '').trim() || importedRefs.map((r) => r.text).join('\n\n').trim();
+      const voiceProfile =
+        String(src?.voiceProfile || '').trim() || analyzePreviewLyricistSamples(sampleLyrics, personality, importedRefs);
+      const created: PreviewLyricist = {
+        id: `lyr_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        personality,
+        styleNotes: personality,
+        referenceLyrics: importedRefs,
+        sampleLyrics,
+        voiceProfile,
+      };
+      setLyricists((prev) => [created, ...prev]);
+      setActiveLyricistIds((prev) => (prev.includes(created.id) ? prev : [created.id, ...prev]));
+      setLyricistImportStatus(`Imported "${name}" into this session — ready to train & customize.`);
+    } catch {
+      setLyricistImportStatus('Unable to read Lyricist JSON file.');
+    }
+  };
+
+  const commitPreviewTempoKey = (overrideBpm?: string, overrideKey?: string) => {
+    const hasBpmArg = typeof overrideBpm === 'string';
+    const hasKeyArg = typeof overrideKey === 'string';
+    const cleanBpm = (hasBpmArg ? overrideBpm : (manualBpmDraft || preview.manualBpm)).trim().replace(/\s*bpm$/i, '');
+    const cleanKey = (hasKeyArg ? overrideKey : (manualKeyDraft || preview.manualKey)).trim();
+    if (hasBpmArg || !hasKeyArg) {
+      setManualBpmDraft(cleanBpm);
+      if (cleanBpm) setBpmSource('manual');
+    }
+    if (hasKeyArg || !hasBpmArg) {
+      setManualKeyDraft(cleanKey);
+      if (cleanKey) setKeySource('manual');
+    }
+    setPreview((prev) => ({
+      ...prev,
+      manualBpm: hasBpmArg || !hasKeyArg ? cleanBpm : prev.manualBpm,
+      manualKey: hasKeyArg || !hasBpmArg ? cleanKey : prev.manualKey,
+    }));
+    const parsedBpm = Number(cleanBpm);
+    if (
+      (hasBpmArg || !hasKeyArg) &&
+      Number.isFinite(parsedBpm) &&
+      parsedBpm >= 30 &&
+      parsedBpm <= 260 &&
+      mainInstWaveformData &&
+      !isManualGridOriginRef.current
+    ) {
+      const aligned = computeBpmGridOriginFromOnsets(
+        mainInstWaveformData.kickOnsetEnv,
+        mainInstWaveformData.snareOnsetEnv,
+        mainInstWaveformData.onsetRateHz,
+        parsedBpm,
+        mainInstWaveformData.durationSec || duration || 100
+      );
+      setMainInstGridOriginSec(aligned);
+    }
   };
 
   const clearPreviewBpm = () => {
+    setBpmSource('manual');
     setManualBpmDraft('');
     setPreview((prev) => ({ ...prev, manualBpm: '' }));
     requestAnimationFrame(() => manualBpmInputRef.current?.focus());
   };
 
   const clearPreviewKey = () => {
+    setKeySource('manual');
     setManualKeyDraft('');
     setPreview((prev) => ({ ...prev, manualKey: '' }));
     requestAnimationFrame(() => manualKeyInputRef.current?.focus());
@@ -3114,9 +3116,11 @@ export default function App() {
       : baseAnchor;
     const currentVisibleSheets = sheetsRef.current.filter((s) => !s.minimized);
     const lockedTitle = preview.title.trim();
-    const effBpm = preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '');
-    const safeDetKey = detectedKey.trim().toUpperCase() === 'BBM' ? '' : detectedKey.trim();
-    const effKey = preview.manualKey.trim() || safeDetKey;
+    const liveManualBpm = (manualBpmDraft.trim() || preview.manualBpm.trim()).replace(/\s*bpm$/i, '').trim();
+    const liveManualKey = manualKeyDraft.trim() || preview.manualKey.trim();
+    const cleanDetKey = detectedKey.trim();
+    const effBpm = liveManualBpm || (detectedBpm ? String(detectedBpm) : '');
+    const effKey = liveManualKey || cleanDetKey;
 
     try {
       let croppedImageBase64: string | null = null;
@@ -3128,6 +3132,23 @@ export default function App() {
       const mappedActiveLyricists = activeLyricists.map((l) => ({
         id: l.id,
         name: l.name,
+        personality: l.personality,
+        styleNotes: l.styleNotes,
+        voiceProfile: l.voiceProfile,
+        sampleLyrics: l.sampleLyrics,
+        referenceLyrics: l.referenceLyrics.map((r) => ({
+          title: r.title,
+          source: r.source,
+          text: r.text,
+          vibeSummary: r.vibeSummary,
+          ocrText: r.ocrText,
+        })),
+      }));
+
+      const mappedAllLyricists = lyricists.map((l) => ({
+        id: l.id,
+        name: l.name,
+        isActive: activeLyricistIds.includes(l.id),
         personality: l.personality,
         styleNotes: l.styleNotes,
         voiceProfile: l.voiceProfile,
@@ -3154,6 +3175,41 @@ export default function App() {
         };
       });
 
+      const sortedMarkersPayload = [...mainMarkersRef.current]
+        .sort((a, b) => a.timeSec - b.timeSec)
+        .map((m) => ({
+          id: m.id,
+          timeSec: Number(m.timeSec.toFixed(3)),
+          timeClock: formatClock(m.timeSec),
+          title: m.title.trim(),
+          promptText: m.promptText.trim(),
+        }));
+
+      // Include all uploaded images metadata + base64 bytes for active image & extra images up to safe payload cap
+      let totalImgB64 = imageRef?.imageBase64 ? imageRef.imageBase64.length + (croppedImageBase64?.length || 0) : 0;
+      const allImagesPayload = imageRefs.map((imgItem, idx) => {
+        const isCurrent = idx === safeImageIndex;
+        let attachBase64: string | undefined;
+        if (isCurrent) {
+          attachBase64 = imgItem.imageBase64;
+        } else if (imgItem.imageBase64 && totalImgB64 + imgItem.imageBase64.length <= 8_000_000) {
+          attachBase64 = imgItem.imageBase64;
+          totalImgB64 += imgItem.imageBase64.length;
+        }
+        return {
+          index1Based: idx + 1,
+          id: imgItem.id,
+          name: imgItem.name,
+          dimensionsText: imgItem.dimensionsText,
+          description: imgItem.description,
+          vibeSummary: imgItem.vibeSummary,
+          userLockedDescription: imgItem.userLockedDescription,
+          isCurrentlyDisplayed: isCurrent,
+          ...(isCurrent ? { croppedImageBase64, cropSummary: describePreviewArtworkCrop(curCrop) } : {}),
+          ...(attachBase64 ? { imageBase64: attachBase64, mimeType: imgItem.mimeType || 'image/jpeg' } : {}),
+        };
+      });
+
       const payload = {
         mode: apiMode,
         buttonLabel: buttonLabelToSend,
@@ -3177,18 +3233,26 @@ export default function App() {
         instruction: instructionToSend,
         lyricists: mappedActiveLyricists,
         activeLyricists: mappedActiveLyricists,
+        allSavedLyricists: mappedAllLyricists,
         instrumental: {
           displayName: audioUrl ? audioName : 'None uploaded',
           status: audioUrl ? 'ready' : 'none',
+          filenameTitle: mainInstMeta?.title || '',
+          filenameProducer: mainInstMeta?.mainProducer || '',
+          filenameCollaborators: mainInstMeta?.collaborators || [],
+          detectedLyrics: mainInstDetectedLyrics || '',
           vibeSummary: detectedInstVibe,
           userLockedVibe: mainInstUserLockedVibe,
           lyricsText: mainInstNotes,
-          manualBpm: preview.manualBpm.trim(),
-          manualKey: preview.manualKey.trim(),
+          manualBpm: liveManualBpm,
+          manualKey: liveManualKey,
           estimatedBpm: detectedBpm,
-          estimatedKey: safeDetKey,
+          estimatedKey: cleanDetKey,
           effectiveBpm: effBpm,
           effectiveKey: effKey,
+          currentTimeSec: Number((currentTime || 0).toFixed(3)),
+          durationSec: Number((duration || 0).toFixed(3)),
+          markers: sortedMarkersPayload,
         },
         audioReferences: audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => ({
           id: r.id,
@@ -3198,11 +3262,14 @@ export default function App() {
           userClearedVibe: Boolean(r.userClearedVibe),
           estimatedBpm: r.estimatedBpm ?? null,
           estimatedKey: r.estimatedKey ?? '',
+          detectedLyrics: r.detectedLyrics || '',
           lyricsText: r.lyricsText || '',
           ...(r.audioBase64 ? { audioBase64: r.audioBase64, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
         })),
         imageReference: imageRef
           ? {
+              index1Based: safeImageIndex + 1,
+              totalUploadedImages: imageRefs.length,
               name: imageRef.name,
               dimensionsText: imageRef.dimensionsText,
               description: imageRef.description,
@@ -3219,6 +3286,7 @@ export default function App() {
               },
             }
           : null,
+        allImages: allImagesPayload,
       };
 
       const resp = await fetch('/api/preview/lyrics-generate', {
@@ -3396,14 +3464,22 @@ export default function App() {
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
     const analyzed: PreviewAudioRef[] = [];
-    const compactPayloads: Array<{ id: string; file: File; localVibe: string; compact: { audioBase64: string; audioMimeType: string } | null }> = [];
+    const compactPayloads: Array<{
+      id: string;
+      file: File;
+      localVibe: string;
+      filenameHints: AudioFilenameMetadata;
+      compact: { audioBase64: string; audioMimeType: string } | null;
+    }> = [];
     for (let i = 0; i < filesToAdd.length; i++) {
       const file = filesToAdd[i];
       const url = URL.createObjectURL(file);
       const id = `ref_${baseTs}_${i}`;
-      const [analysis, compact] = await Promise.all([
+      const fnMeta = parseAudioFilenameMetadata(file.name);
+      const [analysis, compact, detailedWave] = await Promise.all([
         analyzePreviewAudioFile(file),
         buildCompactAiAudioPayload(file),
+        extractDetailedWaveformFromFile(file, 200, fnMeta.bpm),
       ]);
       if (initialRecorderSession && i === 0) {
         refRecorderSessionsRef.current[id] = initialRecorderSession;
@@ -3414,16 +3490,19 @@ export default function App() {
         url,
         file,
         vibeSummary: analysis.vibeSummary,
-        estimatedBpm: analysis.estimatedBpm,
-        estimatedKey: analysis.estimatedKey,
+        estimatedBpm: fnMeta.bpm ?? analysis.estimatedBpm,
+        estimatedKey: fnMeta.key || analysis.estimatedKey,
         lyricsText: '',
+        detectedLyrics: '',
         audioBase64: compact?.audioBase64,
         audioMimeType: compact?.audioMimeType,
         aiAnalyzing: Boolean(compact?.audioBase64),
+        waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : [],
+        waveformData: detailedWave,
         currentTime: 0,
-        duration: 0,
+        duration: detailedWave?.durationSec || 0,
       });
-      compactPayloads.push({ id, file, localVibe: analysis.vibeSummary, compact });
+      compactPayloads.push({ id, file, localVibe: analysis.vibeSummary, filenameHints: fnMeta, compact });
     }
     setAudioRefs((prev) => [...prev, ...analyzed].slice(0, MAX_AUDIO_REFERENCES));
     if (skippedExtra > 0) {
@@ -3442,6 +3521,7 @@ export default function App() {
           mimeType: item.compact.audioMimeType || 'audio/wav',
           fileName: item.file.name,
           localTelemetry: item.localVibe,
+          filenameHints: item.filenameHints,
         }),
       })
         .then(async (r) => (r.ok ? r.json() : null))
@@ -3449,14 +3529,16 @@ export default function App() {
           setAudioRefs((prev) =>
             prev.map((r) => {
               if (r.id !== item.id) return r;
+              const detLyric = typeof aiData?.detectedLyrics === 'string' ? aiData.detectedLyrics.trim() : '';
               if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
-                return { ...r, aiAnalyzing: false };
+                return { ...r, detectedLyrics: detLyric || r.detectedLyrics, aiAnalyzing: false };
               }
               return {
                 ...r,
                 vibeSummary: aiData.vibeSummary.trim(),
-                estimatedBpm: aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm,
-                estimatedKey: typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey,
+                estimatedBpm: item.filenameHints.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
+                estimatedKey: item.filenameHints.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
+                detectedLyrics: detLyric || r.detectedLyrics,
                 aiAnalyzing: false,
               };
             })
@@ -3480,9 +3562,11 @@ export default function App() {
     const oldEl = refAudioMapRef.current[targetRefId];
     if (oldEl && !oldEl.paused) oldEl.pause();
     const newUrl = URL.createObjectURL(editedFile);
-    const [analysis, compact] = await Promise.all([
+    const fnMetaEdit = parseAudioFilenameMetadata(editedFile.name);
+    const [analysis, compact, detailedWave] = await Promise.all([
       analyzePreviewAudioFile(editedFile),
       buildCompactAiAudioPayload(editedFile),
+      extractDetailedWaveformFromFile(editedFile, 200, fnMetaEdit.bpm),
     ]);
     setAudioRefs((prev) =>
       prev.map((r) => {
@@ -3503,11 +3587,15 @@ export default function App() {
           audioBase64: compact?.audioBase64 ?? r.audioBase64,
           audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
           aiAnalyzing: Boolean(compact?.audioBase64),
+          waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
+          waveformData: detailedWave ?? r.waveformData,
+          duration: detailedWave?.durationSec || r.duration,
           currentTime: 0,
         };
       })
     );
     if (compact?.audioBase64) {
+      const fnMeta = parseAudioFilenameMetadata(editedFile.name);
       fetch('/api/preview/analyze-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3516,6 +3604,7 @@ export default function App() {
           mimeType: compact.audioMimeType || 'audio/wav',
           fileName: editedFile.name,
           localTelemetry: analysis.vibeSummary,
+          filenameHints: fnMeta,
         }),
       })
         .then(async (r) => (r.ok ? r.json() : null))
@@ -3523,14 +3612,16 @@ export default function App() {
           setAudioRefs((prev) =>
             prev.map((r) => {
               if (r.id !== targetRefId) return r;
+              const detLyric = typeof aiData?.detectedLyrics === 'string' ? aiData.detectedLyrics.trim() : '';
               if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
-                return { ...r, aiAnalyzing: false };
+                return { ...r, detectedLyrics: detLyric || r.detectedLyrics, aiAnalyzing: false };
               }
               return {
                 ...r,
                 vibeSummary: aiData.vibeSummary.trim(),
-                estimatedBpm: aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm,
-                estimatedKey: typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey,
+                estimatedBpm: fnMeta.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
+                estimatedKey: fnMeta.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
+                detectedLyrics: detLyric || r.detectedLyrics,
                 aiAnalyzing: false,
               };
             })
@@ -3545,7 +3636,7 @@ export default function App() {
   };
 
   const openAudioRefInRecorderForEdit = async (ref: PreviewAudioRef) => {
-    setOpenRefPencilMenuId(null);
+    setAudioRefActionModalRefId(null);
     setRefActionChooserOpen(false);
     setRefError(null);
     const savedSession = refRecorderSessionsRef.current[ref.id] || null;
@@ -3636,9 +3727,15 @@ export default function App() {
 
       const tick = () => {
         if (!g.playing || !g.ctx || !g.buffer) return;
-        const elapsed = g.ctx.currentTime - g.startedAtCtxTime;
-        const pos = (g.startOffset + Math.max(0, elapsed)) % Math.max(0.001, g.buffer.duration);
-        setCurrentTime(pos);
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastUiTimeCommitMsRef.current >= 95) {
+          lastUiTimeCommitMsRef.current = now;
+          const ctxAny = g.ctx as AudioContext & { outputLatency?: number; baseLatency?: number };
+          const latency = Math.max(0, (ctxAny.outputLatency || 0) + (ctxAny.baseLatency || 0));
+          const elapsed = Math.max(0, g.ctx.currentTime - g.startedAtCtxTime - latency);
+          const pos = (g.startOffset + elapsed) % Math.max(0.001, g.buffer.duration);
+          setCurrentTime(pos);
+        }
         g.rafId = requestAnimationFrame(tick);
       };
       g.rafId = requestAnimationFrame(tick);
@@ -3654,6 +3751,7 @@ export default function App() {
       const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
       const pos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
       if (audioRef.current) audioRef.current.currentTime = pos;
+      setCurrentTime(pos);
       stopGaplessMainLoop();
       setIsPlaying(false);
       return;
@@ -3704,7 +3802,7 @@ export default function App() {
       delete refAudioMapRef.current[item.id];
     }
     delete refRecorderSessionsRef.current[item.id];
-    if (openRefPencilMenuId === item.id) setOpenRefPencilMenuId(null);
+    if (audioRefActionModalRefId === item.id) setAudioRefActionModalRefId(null);
     if (playingRefId === item.id) {
       setPlayingRefId(null);
       setRefPaused(true);
@@ -3714,88 +3812,133 @@ export default function App() {
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const picked = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
-    const seq = ++imageUploadSeqRef.current;
-    if (imageRef) URL.revokeObjectURL(imageRef.url);
-    const url = URL.createObjectURL(file);
-    const localDetails = await analyzePreviewImageFileDetailed(file);
-    if (imageUploadSeqRef.current !== seq) {
-      URL.revokeObjectURL(url);
+    if (picked.length === 0) return;
+    setImageRefError(null);
+    const validFiles = picked.filter((f) => isPreviewImageCandidate(f));
+    if (validFiles.length === 0) {
+      setImageRefError('Please select image files.');
       return;
     }
-    setArtworkCrop({ zoom: 1, panX: 0, panY: 0 });
+    const remainingSlots = Math.max(0, MAX_IMAGE_REFERENCES - imageRefs.length);
+    if (remainingSlots <= 0) {
+      setImageRefError(`Maximum ${MAX_IMAGE_REFERENCES} images allowed.`);
+      return;
+    }
+    const filesToAdd = validFiles.slice(0, remainingSlots);
+    const skippedExtra = validFiles.length - filesToAdd.length;
+    const baseTs = Date.now();
+    const added: PreviewImageRef[] = [];
+    for (let i = 0; i < filesToAdd.length; i++) {
+      const file = filesToAdd[i];
+      const url = URL.createObjectURL(file);
+      const localDetails = await analyzePreviewImageFileDetailed(file);
+      added.push({
+        id: `img_${baseTs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        url,
+        file,
+        description: localDetails.description,
+        dimensionsText: localDetails.dimensionsText,
+        width: localDetails.width,
+        height: localDetails.height,
+        regionNotes: localDetails.regionNotes,
+        vibeSummary: localDetails.vibeSummary,
+        userLockedDescription: false,
+        crop: { zoom: 1, panX: 0, panY: 0 },
+        imageBase64: localDetails.imageBase64,
+        mimeType: localDetails.mimeType,
+        aiAnalyzing: Boolean(localDetails.imageBase64),
+      });
+    }
+    const startIdx = imageRefs.length;
+    setImageRefs((prev) => [...prev, ...added].slice(0, MAX_IMAGE_REFERENCES));
+    setActiveImageIndex(startIdx);
     setArtworkModalEditingField(null);
-    setImageRef({
-      name: file.name,
-      url,
-      file,
-      description: localDetails.description,
-      dimensionsText: localDetails.dimensionsText,
-      width: localDetails.width,
-      height: localDetails.height,
-      regionNotes: localDetails.regionNotes,
-      vibeSummary: localDetails.vibeSummary,
-      userLockedDescription: false,
-      imageBase64: localDetails.imageBase64,
-      mimeType: localDetails.mimeType,
-      aiAnalyzing: Boolean(localDetails.imageBase64),
-    });
+    if (skippedExtra > 0) {
+      setImageRefError(`Maximum ${MAX_IMAGE_REFERENCES} images allowed (${skippedExtra} extra skipped).`);
+    }
 
-    if (localDetails.imageBase64) {
+    for (const imgItem of added) {
+      if (!imgItem.imageBase64) continue;
       fetch('/api/preview/analyze-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          imageBase64: localDetails.imageBase64,
-          mimeType: localDetails.mimeType || 'image/jpeg',
-          fileName: file.name,
-          width: localDetails.width,
-          height: localDetails.height,
+          imageBase64: imgItem.imageBase64,
+          mimeType: imgItem.mimeType || 'image/jpeg',
+          fileName: imgItem.name,
+          width: imgItem.width,
+          height: imgItem.height,
         }),
       })
-        .then(async (r) => {
-          if (!r.ok) return null;
-          return r.json();
-        })
+        .then(async (r) => (r.ok ? r.json() : null))
         .then((vision) => {
-          if (imageUploadSeqRef.current !== seq) return;
-          setImageRef((curr) => {
-            if (!curr) return curr;
-            if (!vision || typeof vision.description !== 'string' || !vision.description.trim() || curr.userLockedDescription) {
-              return { ...curr, aiAnalyzing: false };
-            }
-            const aiDesc = vision.description.trim();
-            const mergedRegions =
-              vision.regionNotes && typeof vision.regionNotes === 'object'
-                ? { ...curr.regionNotes, ...vision.regionNotes }
-                : curr.regionNotes;
-            const dims = curr.dimensionsText;
-            return {
-              ...curr,
-              description: aiDesc,
-              regionNotes: mergedRegions,
-              vibeSummary: `${aiDesc}${dims ? ` ${dims}` : ''}`,
-              aiAnalyzing: false,
-            };
-          });
+          setImageRefs((prev) =>
+            prev.map((curr) => {
+              if (curr.id !== imgItem.id) return curr;
+              if (!vision || typeof vision.description !== 'string' || !vision.description.trim() || curr.userLockedDescription) {
+                return { ...curr, aiAnalyzing: false };
+              }
+              const aiDesc = vision.description.trim();
+              const mergedRegions =
+                vision.regionNotes && typeof vision.regionNotes === 'object'
+                  ? { ...curr.regionNotes, ...vision.regionNotes }
+                  : curr.regionNotes;
+              const dims = curr.dimensionsText;
+              return {
+                ...curr,
+                description: aiDesc,
+                regionNotes: mergedRegions,
+                vibeSummary: `${aiDesc}${dims ? ` ${dims}` : ''}`,
+                aiAnalyzing: false,
+              };
+            })
+          );
         })
         .catch(() => {
-          if (imageUploadSeqRef.current !== seq) return;
-          setImageRef((curr) => (curr ? { ...curr, aiAnalyzing: false } : curr));
+          setImageRefs((prev) =>
+            prev.map((curr) => (curr.id === imgItem.id ? { ...curr, aiAnalyzing: false } : curr))
+          );
         });
     }
   };
 
+  const computeArtworkHoverZone = (
+    clientX: number,
+    clientY: number,
+    rect: DOMRect | undefined | null,
+    cornerSize: number,
+    canCycle: boolean
+  ): 'none' | 'left' | 'right' | 'corner' => {
+    if (!rect || rect.width <= 0 || rect.height <= 0) return 'none';
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return 'none';
+    if (x >= rect.width - cornerSize && y <= cornerSize) return 'corner';
+    if (canCycle && x <= rect.width * 0.28) return 'left';
+    if (canCycle && x >= rect.width * 0.72) return 'right';
+    return 'none';
+  };
+
   const handleRemoveImage = () => {
-    imageUploadSeqRef.current += 1;
-    if (imageRef) URL.revokeObjectURL(imageRef.url);
-    setImageRef(null);
-    setArtworkCrop({ zoom: 1, panX: 0, panY: 0 });
+    setImageRefError(null);
+    const target = imageRefs[safeImageIndex];
+    if (!target) return;
+    URL.revokeObjectURL(target.url);
+    const next = imageRefs.filter((_, i) => i !== safeImageIndex);
+    setImageRefs(next);
     setArtworkModalEditingField(null);
-    setArtworkModalOpen(false);
-    artworkHoverTargetRef.current = null;
+    setSidebarImgHoverZone('none');
+    setFullImgHoverZone('none');
+    if (next.length === 0) {
+      setActiveImageIndex(0);
+      setArtworkModalOpen(false);
+      artworkHoverTargetRef.current = null;
+    } else {
+      setActiveImageIndex(Math.min(safeImageIndex, next.length - 1));
+    }
   };
 
   const handleAudioPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -3807,6 +3950,7 @@ export default function App() {
       setAudioError('Please upload an audio file.');
       return;
     }
+    const seq = ++mainAudioSeqRef.current;
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     stopGaplessMainLoop();
     gaplessLoopRef.current.buffer = null;
@@ -3818,16 +3962,179 @@ export default function App() {
     setCurrentTime(0);
     setMainInstUserLockedVibe(false);
     setEditingMainInstVibe(false);
-    const analysis = await analyzePreviewAudioFile(file);
-    setDetectedBpm(analysis.estimatedBpm);
-    setDetectedKey(analysis.estimatedKey);
-    setDetectedInstVibe(analysis.vibeSummary);
+    setMainInstDetectedLyrics('');
+    setMainInstWaveformPeaks([]);
+    setMainInstWaveformData(null);
+    setMainInstGridOriginSec(0);
+    isManualGridOriginRef.current = false;
+    mainAudioCompactRef.current = null;
+
+    const fnMeta = parseAudioFilenameMetadata(file.name);
+    setMainInstMeta(fnMeta);
+    if (fnMeta.bpm !== null) {
+      setDetectedBpm(fnMeta.bpm);
+      if (bpmSourceRef.current !== 'manual') {
+        const bpmStr = String(fnMeta.bpm);
+        setBpmSource('auto');
+        setManualBpmDraft(bpmStr);
+        setPreview((prev) => ({ ...prev, manualBpm: bpmStr }));
+      }
+    }
+    if (fnMeta.key) {
+      setDetectedKey(fnMeta.key);
+      if (keySourceRef.current !== 'manual') {
+        setKeySource('auto');
+        setManualKeyDraft(fnMeta.key);
+        setPreview((prev) => ({ ...prev, manualKey: fnMeta.key }));
+      }
+    }
+
+    const [analysis, compact, detailedWaveform] = await Promise.all([
+      analyzePreviewAudioFile(file),
+      buildCompactAiAudioPayload(file),
+      extractDetailedWaveformFromFile(file, 480, fnMeta.bpm),
+    ]);
+    if (mainAudioSeqRef.current !== seq) return;
+    mainAudioCompactRef.current = compact;
+    if (detailedWaveform) {
+      setMainInstWaveformData(detailedWaveform);
+      setMainInstWaveformPeaks(Array.from(detailedWaveform.peaksL));
+      if (detailedWaveform.durationSec > 0) setDuration((d) => (d > 0 ? d : detailedWaveform.durationSec));
+    }
+
+    const resolvedLocalBpm = fnMeta.bpm ?? analysis.estimatedBpm;
+    const resolvedLocalKey = fnMeta.key || analysis.estimatedKey;
+    setDetectedBpm(resolvedLocalBpm);
+    setDetectedKey(resolvedLocalKey);
+    if (detailedWaveform && resolvedLocalBpm && resolvedLocalBpm > 0) {
+      setMainInstGridOriginSec(
+        computeBpmGridOriginFromOnsets(
+          detailedWaveform.kickOnsetEnv,
+          detailedWaveform.snareOnsetEnv,
+          detailedWaveform.onsetRateHz,
+          resolvedLocalBpm,
+          detailedWaveform.durationSec || duration || 100
+        )
+      );
+    }
+    const metaDescBits = [
+      fnMeta.title ? `Title: ${fnMeta.title}` : '',
+      fnMeta.mainProducer ? `prod. ${fnMeta.mainProducer}` : '',
+    ].filter(Boolean);
+    setDetectedInstVibe(
+      metaDescBits.length ? `${metaDescBits.join(' · ')} · ${analysis.vibeSummary}` : analysis.vibeSummary
+    );
+
+    if (resolvedLocalBpm !== null && bpmSourceRef.current !== 'manual') {
+      const bpmText = String(resolvedLocalBpm);
+      setBpmSource('auto');
+      setManualBpmDraft(bpmText);
+      setPreview((prev) => ({ ...prev, manualBpm: bpmText }));
+    }
+    if (resolvedLocalKey && keySourceRef.current !== 'manual') {
+      setKeySource('auto');
+      setManualKeyDraft(resolvedLocalKey);
+      setPreview((prev) => ({ ...prev, manualKey: resolvedLocalKey }));
+    }
+
+    if (compact?.audioBase64) {
+      const telemetryHint = [
+        analysis.vibeSummary,
+        analysis.bpmCandidates?.length ? `DSP BPM candidates: [${analysis.bpmCandidates.join(', ')}]` : '',
+        analysis.bpmConfidence ? `DSP BPM conf=${analysis.bpmConfidence}` : '',
+        analysis.keyConfidence ? `DSP Key conf=${analysis.keyConfidence}` : '',
+        fnMeta.bpm ? `Filename explicit BPM: ${fnMeta.bpm}` : '',
+        fnMeta.key ? `Filename explicit Key: ${fnMeta.key}` : '',
+        fnMeta.title ? `Filename Title: ${fnMeta.title}` : '',
+        fnMeta.mainProducer ? `Filename Main Producer: ${fnMeta.mainProducer}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      fetch('/api/preview/analyze-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: compact.audioBase64,
+          mimeType: compact.audioMimeType || 'audio/wav',
+          fileName: file.name,
+          localTelemetry: telemetryHint,
+          filenameHints: fnMeta,
+          isMainInstrumental: true,
+        }),
+      })
+        .then(async (r) => (r.ok ? r.json() : null))
+        .then((aiData) => {
+          if (mainAudioSeqRef.current !== seq || !aiData) return;
+          const aiBpm =
+            typeof aiData.estimatedBpm === 'number' && aiData.estimatedBpm >= 40 && aiData.estimatedBpm <= 240
+              ? Math.round(aiData.estimatedBpm)
+              : null;
+          const aiKey = typeof aiData.estimatedKey === 'string' ? aiData.estimatedKey.trim() : '';
+
+          // Filename explicit BPM/Key wins 100%; otherwise fuse high-confidence DSP with Gemini listening
+          const finalBpm =
+            fnMeta.bpm !== null
+              ? fnMeta.bpm
+              : analysis.estimatedBpm !== null && analysis.bpmConfidence >= 0.45
+              ? analysis.estimatedBpm
+              : aiBpm ?? analysis.estimatedBpm;
+          const finalKey =
+            fnMeta.key
+              ? fnMeta.key
+              : analysis.estimatedKey && analysis.keyConfidence >= 0.55
+              ? analysis.estimatedKey
+              : aiKey || analysis.estimatedKey;
+
+          if (finalBpm !== null) {
+            setDetectedBpm(finalBpm);
+            if (bpmSourceRef.current !== 'manual') {
+              const bpmStr = String(finalBpm);
+              setBpmSource('auto');
+              setManualBpmDraft(bpmStr);
+              setPreview((prev) => ({ ...prev, manualBpm: bpmStr }));
+            }
+            if (detailedWaveform && !isManualGridOriginRef.current) {
+              const alignedOrigin = computeBpmGridOriginFromOnsets(
+                detailedWaveform.kickOnsetEnv,
+                detailedWaveform.snareOnsetEnv,
+                detailedWaveform.onsetRateHz,
+                finalBpm,
+                detailedWaveform.durationSec || 100
+              );
+              const aiOrigin =
+                typeof aiData.downbeatOffsetSec === 'number' && Number.isFinite(aiData.downbeatOffsetSec) && aiData.downbeatOffsetSec >= 0
+                  ? aiData.downbeatOffsetSec
+                  : null;
+              setMainInstGridOriginSec(
+                aiOrigin !== null && Math.abs(aiOrigin - alignedOrigin) <= 0.05 ? aiOrigin : alignedOrigin
+              );
+            }
+          }
+          if (finalKey) {
+            setDetectedKey(finalKey);
+            if (keySourceRef.current !== 'manual') {
+              setKeySource('auto');
+              setManualKeyDraft(finalKey);
+              setPreview((prev) => ({ ...prev, manualKey: finalKey }));
+            }
+          }
+          if (typeof aiData.detectedLyrics === 'string' && aiData.detectedLyrics.trim()) {
+            setMainInstDetectedLyrics(aiData.detectedLyrics.trim());
+          }
+          if (typeof aiData.vibeSummary === 'string' && aiData.vibeSummary.trim()) {
+            setDetectedInstVibe((prev) => (mainInstUserLockedVibe ? prev : aiData.vibeSummary.trim()));
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const handleRemoveAudio = () => {
+    mainAudioSeqRef.current += 1;
     stopGaplessMainLoop();
     gaplessLoopRef.current.buffer = null;
     gaplessLoopRef.current.loadedUrl = null;
+    gaplessLoopRef.current.tapDest = null;
     if (audioRef.current) audioRef.current.pause();
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     setMainAudioFile(null);
@@ -3836,6 +4143,26 @@ export default function App() {
     setAudioError(null);
     setDetectedBpm(null);
     setDetectedKey('');
+    setMainInstMeta(null);
+    setMainInstDetectedLyrics('');
+    setMainInstWaveformPeaks([]);
+    setMainInstWaveformData(null);
+    setMainInstGridOriginSec(0);
+    isManualGridOriginRef.current = false;
+    mainAudioCompactRef.current = null;
+    setMainMarkers([]);
+    setEditingMarkerId(null);
+    setMainInstFullscreenOpen(false);
+    if (bpmSourceRef.current === 'auto') {
+      setBpmSource(null);
+      setManualBpmDraft('');
+      setPreview((prev) => ({ ...prev, manualBpm: '' }));
+    }
+    if (keySourceRef.current === 'auto') {
+      setKeySource(null);
+      setManualKeyDraft('');
+      setPreview((prev) => ({ ...prev, manualKey: '' }));
+    }
     setDetectedInstVibe('');
     setMainInstUserLockedVibe(false);
     setMainInstNotes('');
@@ -3847,13 +4174,143 @@ export default function App() {
     setLoopActive(false);
   };
 
+  const seekMainAudioTo = (tSec: number) => {
+    const safeMax = duration > 0 ? duration : 100;
+    const t = Math.max(0, Math.min(safeMax, Number(tSec) || 0));
+    if (audioRef.current) audioRef.current.currentTime = t;
+    setCurrentTime(t);
+    if (gaplessLoopRef.current.playing) {
+      startGaplessMainLoop(t).catch(() => {});
+    }
+  };
+
+  const getEffectiveGridBpm = (): number | null => {
+    const raw = (manualBpmDraft.trim() || preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : ''))
+      .replace(/\s*bpm$/i, '')
+      .trim();
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 30 && num <= 260 ? num : detectedBpm || null;
+  };
+
+  const computeOriginForBpm = (bpmVal: number): number => {
+    const dw = mainInstWaveformData;
+    if (!dw || !Number.isFinite(bpmVal) || bpmVal <= 0) return mainInstGridOriginSec || 0;
+    return computeBpmGridOriginFromOnsets(
+      dw.kickOnsetEnv,
+      dw.snareOnsetEnv,
+      dw.onsetRateHz,
+      bpmVal,
+      dw.durationSec || duration || 100
+    );
+  };
+
+  const getMainLivePlaybackTime = useCallback((): number => {
+    const g = gaplessLoopRef.current;
+    if (g.playing && g.ctx && g.buffer) {
+      const dur = Math.max(0.001, g.buffer.duration);
+      const ctxAny = g.ctx as AudioContext & { outputLatency?: number; baseLatency?: number };
+      const latency = Math.max(0, (ctxAny.outputLatency || 0) + (ctxAny.baseLatency || 0));
+      const elapsed = Math.max(0, g.ctx.currentTime - g.startedAtCtxTime - latency);
+      return (g.startOffset + elapsed) % dur;
+    }
+    if (audioRef.current) {
+      return audioRef.current.currentTime || 0;
+    }
+    return currentTimeRef.current;
+  }, []);
+
+  const handleAddMarkerAtPlayhead = () => {
+    if (!audioUrl) return;
+    const effBpm = getEffectiveGridBpm() || 120;
+    const curPos = getMainLivePlaybackTime();
+    const pos = bpmGridActive
+      ? snapTimeToBpmGrid(curPos, duration || 100, effBpm, bpmGridDivision, mainInstGridOriginSec)
+      : Math.max(0, Math.min(duration || curPos, curPos));
+    const created: MainInstrumentalMarker = {
+      id: `mkr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timeSec: pos,
+      title: '',
+      promptText: '',
+    };
+    setMainMarkers((prev) => [...prev, created]);
+  };
+
+  const handleSnapGridToWhiteLine = () => {
+    if (!audioUrl) return;
+    const rawPos = getMainLivePlaybackTime();
+    const maxSec = duration > 0 ? duration : rawPos;
+    const pos = Math.max(0, Math.min(maxSec, rawPos));
+    isManualGridOriginRef.current = true;
+    setMainInstGridOriginSec(Number(pos.toFixed(5)));
+    setBpmGridActive(true);
+  };
+
+  const handleToggleBpmGrid = async () => {
+    const nextActive = !bpmGridActive;
+    setBpmGridActive(nextActive);
+    if (!nextActive) return;
+
+    if (isManualGridOriginRef.current) return;
+
+    const effBpm = getEffectiveGridBpm() || 120;
+    const localOrigin = computeOriginForBpm(effBpm);
+    setMainInstGridOriginSec(localOrigin);
+
+    const compact = mainAudioCompactRef.current;
+    const seqSnap = mainAudioSeqRef.current;
+    if (compact?.audioBase64 && mainAudioFile) {
+      setIsSyncingGrid(true);
+      try {
+        const res = await fetch('/api/preview/grid-bpm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: compact.audioBase64,
+            mimeType: compact.audioMimeType || 'audio/wav',
+            fileName: mainAudioFile.name,
+            enteredBpm: effBpm,
+            localBpm: detectedBpm,
+            localDownbeatOffsetSec: localOrigin,
+            durationSec: duration || mainInstWaveformData?.durationSec || 0,
+          }),
+        });
+        if (res.ok && mainAudioSeqRef.current === seqSnap && !isManualGridOriginRef.current) {
+          const aiGrid = await res.json();
+          if (typeof aiGrid?.downbeatOffsetSec === 'number' && Number.isFinite(aiGrid.downbeatOffsetSec) && aiGrid.downbeatOffsetSec >= 0) {
+            const barSec = 240 / effBpm;
+            const aiMod = aiGrid.downbeatOffsetSec % barSec;
+            if (Math.abs(aiMod - localOrigin) <= 0.05) {
+              setMainInstGridOriginSec(aiMod);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: DSP kick/snare peak phase lock remains active
+      } finally {
+        setIsSyncingGrid(false);
+      }
+    }
+  };
+
+  const handleChangeBpmGridDivision = (div: BpmGridDivision) => {
+    setBpmGridDivision(div);
+    if (bpmGridActive && !isManualGridOriginRef.current && mainInstWaveformData) {
+      const effBpm = getEffectiveGridBpm() || 120;
+      const origin = computeOriginForBpm(effBpm);
+      setMainInstGridOriginSec(origin);
+    }
+  };
+
   const commitMainInstVibe = () => {
     const clean = mainInstVibeDraft.trim();
     if (clean) {
       setDetectedInstVibe(clean);
       setMainInstUserLockedVibe(true);
       const parsed = parseBpmAndKeyFromVibeText(clean);
-      if (parsed.bpm !== null) setDetectedBpm(parsed.bpm);
+      if (parsed.bpm !== null) {
+        setDetectedBpm(parsed.bpm);
+        setMainInstGridOriginSec(computeOriginForBpm(parsed.bpm));
+      }
       if (parsed.key) setDetectedKey(parsed.key);
     }
     setEditingMainInstVibe(false);
@@ -3972,16 +4429,21 @@ export default function App() {
       }
     });
 
-    if (imageRef) {
-      const imgFilename = sanitizeExportFilename(imageRef.name || 'Artwork.png', 'Artwork.png');
-      const isCropped = Number(artworkCrop?.zoom || 1) > 1.001;
+    imageRefs.forEach((imgItem, idx) => {
+      const imgFilename = sanitizeExportFilename(imgItem.name || `Artwork_${idx + 1}.png`, `Artwork_${idx + 1}.png`);
+      const isCropped = Number(imgItem.crop?.zoom || 1) > 1.001;
+      const croppedItemId = imageRefs.length === 1 ? 'image:artwork_cropped' : `imagecrop:${imgItem.id}`;
+      const origItemId = imageRefs.length === 1 ? 'image:artwork' : `image:${imgItem.id}`;
+      const croppedTitle = imageRefs.length > 1 ? `Album Artwork (1:1 Cropped) #${idx + 1}` : 'Album Artwork (1:1 Cropped)';
+      const origTitle = imageRefs.length > 1 ? `Album Artwork (Original Uncropped) #${idx + 1}` : 'Album Artwork (Original Uncropped)';
+      const baseTitle = imageRefs.length > 1 ? `Album Artwork #${idx + 1}` : 'Album Artwork';
       if (isCropped) {
         const dotIdx = imgFilename.lastIndexOf('.');
         const imgStem = dotIdx > 0 ? imgFilename.slice(0, dotIdx) : imgFilename;
-        const croppedFilename = sanitizeExportFilename(`${imgStem} (Cropped).png`, 'Artwork (Cropped).png');
+        const croppedFilename = sanitizeExportFilename(`${imgStem} (Cropped).png`, `Artwork_${idx + 1} (Cropped).png`);
         nextItems.push({
-          id: 'image:artwork_cropped',
-          label: `Album Artwork (1:1 Cropped) — ${croppedFilename}`,
+          id: croppedItemId,
+          label: `${croppedTitle} — ${croppedFilename}`,
           isText: false,
           include: true,
           format: '',
@@ -3990,28 +4452,28 @@ export default function App() {
           sizeLabel: '1:1 PNG Lossless',
         });
         nextItems.push({
-          id: 'image:artwork',
-          label: `Album Artwork (Original Uncropped) — ${imgFilename}`,
+          id: origItemId,
+          label: `${origTitle} — ${imgFilename}`,
           isText: false,
           include: false,
           format: '',
           filename: imgFilename,
           nameEdited: false,
-          sizeLabel: formatBytesLabel(imageRef.file?.size),
+          sizeLabel: formatBytesLabel(imgItem.file?.size),
         });
       } else {
         nextItems.push({
-          id: 'image:artwork',
-          label: `Album Artwork — ${imgFilename}`,
+          id: origItemId,
+          label: `${baseTitle} — ${imgFilename}`,
           isText: false,
           include: true,
           format: '',
           filename: imgFilename,
           nameEdited: false,
-          sizeLabel: formatBytesLabel(imageRef.file?.size),
+          sizeLabel: formatBytesLabel(imgItem.file?.size),
         });
       }
-    }
+    });
 
     setExportMode('zip');
     setExportArchiveName(`${songStem}.zip`);
@@ -4165,6 +4627,30 @@ export default function App() {
             bytes,
             mimeType: imageRef.mimeType || imageRef.file?.type || 'application/octet-stream',
           });
+        } else if (item.id.startsWith('imagecrop:')) {
+          const iid = item.id.slice('imagecrop:'.length);
+          const found = imageRefs.find((im) => im.id === iid);
+          if (found) {
+            const croppedBytes = await renderLosslessCroppedArtworkPngBytes(found.url, found.crop);
+            const fallbackBytes = croppedBytes || (await readPreviewAssetBytes(found.file, found.url));
+            const fallbackMime = croppedBytes ? 'image/png' : found.mimeType || found.file?.type || 'application/octet-stream';
+            builtFiles.push({
+              name: sanitizeExportFilename(item.filename || 'Artwork (Cropped).png', 'Artwork (Cropped).png'),
+              bytes: fallbackBytes,
+              mimeType: fallbackMime,
+            });
+          }
+        } else if (item.id.startsWith('image:')) {
+          const iid = item.id.slice('image:'.length);
+          const found = imageRefs.find((im) => im.id === iid);
+          if (found) {
+            const bytes = await readPreviewAssetBytes(found.file, found.url);
+            builtFiles.push({
+              name: sanitizeExportFilename(item.filename || found.name, 'Artwork.png'),
+              bytes,
+              mimeType: found.mimeType || found.file?.type || 'application/octet-stream',
+            });
+          }
         }
       }
 
@@ -4489,22 +4975,21 @@ export default function App() {
                           <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
                             {formatClock(currentTime)}
                           </span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={duration || 100}
-                            step={0.1}
-                            value={Number.isFinite(currentTime) ? currentTime : 0}
-                            aria-label={`Seek ${audioName}`}
-                            onChange={(e) => {
-                              const t = Number(e.target.value);
-                              if (audioRef.current) audioRef.current.currentTime = t;
-                              setCurrentTime(t);
-                              if (gaplessLoopRef.current.playing) {
-                                startGaplessMainLoop(t).catch(() => {});
-                              }
-                            }}
-                            className="flex-1 min-w-0 h-2.5 accent-zinc-200 cursor-pointer"
+                          <BeatStarsWaveformBar
+                            peaks={mainInstWaveformPeaks}
+                            waveformData={mainInstWaveformData}
+                            duration={duration}
+                            currentTime={currentTime}
+                            isPlaying={isPlaying}
+                            getLivePlaybackTime={getMainLivePlaybackTime}
+                            disabled={!audioUrl}
+                            markers={[]}
+                            compact={true}
+                            hideMarkers={true}
+                            compactHeightPx={20}
+                            onSeek={seekMainAudioTo}
+                            onUpdateMarkerTime={() => {}}
+                            onOpenMarkerModal={() => {}}
                           />
                           <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
                             {formatClock(duration)}
@@ -4587,7 +5072,10 @@ export default function App() {
                               type="text"
                               placeholder="93"
                               value={manualBpmDraft}
-                              onChange={(e) => setManualBpmDraft(e.target.value)}
+                              onChange={(e) => {
+                                setBpmSource('manual');
+                                setManualBpmDraft(e.target.value);
+                              }}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
@@ -4623,7 +5111,10 @@ export default function App() {
                               type="text"
                               placeholder="C"
                               value={manualKeyDraft}
-                              onChange={(e) => setManualKeyDraft(e.target.value)}
+                              onChange={(e) => {
+                                setKeySource('manual');
+                                setManualKeyDraft(e.target.value);
+                              }}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
@@ -4651,14 +5142,44 @@ export default function App() {
                     <span className="inline-flex items-center justify-between gap-2 w-[calc(100%-14px)] align-middle">
                       <span>Audio References</span>
                       {audioRefs.length > 0 && (
-                        <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400 shrink-0">
-                          {audioRefs.length}/{MAX_AUDIO_REFERENCES}
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={audioRefs.length >= MAX_AUDIO_REFERENCES}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (audioRefs.length >= MAX_AUDIO_REFERENCES) return;
+                              setRefRecorderOpen(false);
+                              setRefActionChooserOpen(true);
+                            }}
+                            title={
+                              audioRefs.length >= MAX_AUDIO_REFERENCES
+                                ? `Max ${MAX_AUDIO_REFERENCES} audio references reached`
+                                : `Add audio reference (${audioRefs.length}/${MAX_AUDIO_REFERENCES})`
+                            }
+                            aria-label={
+                              audioRefs.length >= MAX_AUDIO_REFERENCES
+                                ? `Max ${MAX_AUDIO_REFERENCES} audio references reached`
+                                : 'Add audio reference'
+                            }
+                            className={
+                              audioRefs.length >= MAX_AUDIO_REFERENCES
+                                ? 'w-3.5 h-3.5 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed'
+                                : 'w-3.5 h-3.5 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer'
+                            }
+                          >
+                            <Plus className="w-2 h-2" />
+                          </button>
+                          <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400">
+                            {audioRefs.length}/{MAX_AUDIO_REFERENCES}
+                          </span>
                         </span>
                       )}
                     </span>
                   </summary>
                   <div ref={refUploadLabelContainerRef} className="pt-1.5 space-y-1">
-                    {audioRefs.length < MAX_AUDIO_REFERENCES && !refRecorderOpen && !refActionChooserOpen && (
+                    {audioRefs.length === 0 && !refRecorderOpen && (
                       <label
                         onClick={(e) => {
                           if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
@@ -4674,39 +5195,6 @@ export default function App() {
                         </span>
                         <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
                       </label>
-                    )}
-                    {audioRefs.length < MAX_AUDIO_REFERENCES && refActionChooserOpen && !refRecorderOpen && (
-                      <div className="relative bg-[#0e0e10] border border-zinc-700 rounded p-1.5 pr-6">
-                        <button
-                          type="button"
-                          onClick={() => setRefActionChooserOpen(false)}
-                          aria-label="Close audio source chooser"
-                          className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 inline-flex items-center justify-center cursor-pointer shrink-0"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRefActionChooserOpen(false);
-                              setEditingRecorderRefId(null);
-                              setEditingRecorderInitSession(null);
-                              setEditingRecorderInitClip(null);
-                              setRefRecorderOpen(true);
-                            }}
-                            className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold border border-zinc-700 rounded bg-[#18181b] text-zinc-100 hover:border-red-400 hover:bg-[#202024] cursor-pointer"
-                          >
-                            <Mic className="w-3.5 h-3.5 text-red-400 shrink-0" />
-                            <span>Record Audio</span>
-                          </button>
-                          <label className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold border border-zinc-700 rounded bg-[#18181b] text-zinc-100 hover:border-zinc-500 hover:bg-[#202024] cursor-pointer">
-                            <FolderOpen className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
-                            <span>Upload Audio</span>
-                            <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
-                          </label>
-                        </div>
-                      </div>
                     )}
                     {refRecorderOpen && (audioRefs.length < MAX_AUDIO_REFERENCES || editingRecorderRefId !== null) && (
                       <AudioRefRecorderPlayer
@@ -4819,13 +5307,13 @@ export default function App() {
                                     type="button"
                                     aria-label={
                                       ref.lyricsText?.trim()
-                                        ? `Edit text or audio for ${ref.name}`
+                                        ? `Edit Text or Edit Audio for ${ref.name}`
                                         : `Add Text or Edit Audio for ${ref.name}`
                                     }
-                                    title="Add Text or Edit Audio"
+                                    title="Edit lyrics or Edit audio"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      setOpenRefPencilMenuId((cur) => (cur === ref.id ? null : ref.id));
+                                      setAudioRefActionModalRefId(ref.id);
                                     }}
                                     className={`w-5 h-5 rounded flex items-center justify-center border cursor-pointer ${
                                       ref.lyricsText?.trim()
@@ -4835,33 +5323,6 @@ export default function App() {
                                   >
                                     <SquarePen className="w-3.5 h-3.5" />
                                   </button>
-                                  {openRefPencilMenuId === ref.id && (
-                                    <div
-                                      role="menu"
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="absolute right-0 top-6 z-40 min-w-[106px] bg-[#18181b] border border-zinc-700 rounded shadow-xl py-0.5 text-[11px]"
-                                    >
-                                      <button
-                                        type="button"
-                                        role="menuitem"
-                                        onClick={() => {
-                                          setOpenRefPencilMenuId(null);
-                                          openPreviewAudioRefLyricsModal(ref);
-                                        }}
-                                        className="w-full px-2.5 py-1 text-left text-zinc-100 hover:bg-zinc-800 cursor-pointer block"
-                                      >
-                                        Add Text
-                                      </button>
-                                      <button
-                                        type="button"
-                                        role="menuitem"
-                                        onClick={() => openAudioRefInRecorderForEdit(ref)}
-                                        className="w-full px-2.5 py-1 text-left text-zinc-100 hover:bg-zinc-800 cursor-pointer block"
-                                      >
-                                        Edit Audio
-                                      </button>
-                                    </div>
-                                  )}
                                   <button
                                     type="button"
                                     onClick={() => handleRemoveRef(ref)}
@@ -4877,22 +5338,25 @@ export default function App() {
                                 <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
                                   {formatClock(ref.currentTime)}
                                 </span>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={ref.duration || 100}
-                                  step={0.1}
-                                  value={Number.isFinite(ref.currentTime) ? ref.currentTime : 0}
-                                  aria-label={`Seek ${ref.name}`}
-                                  onChange={(e) => {
-                                    const t = Number(e.target.value);
+                                <BeatStarsWaveformBar
+                                  peaks={ref.waveformPeaks || []}
+                                  waveformData={ref.waveformData || null}
+                                  duration={ref.duration || 0}
+                                  currentTime={ref.currentTime || 0}
+                                  disabled={!ref.url}
+                                  markers={[]}
+                                  compact={true}
+                                  hideMarkers={true}
+                                  compactHeightPx={20}
+                                  onSeek={(t) => {
                                     const node = refAudioMapRef.current[ref.id];
                                     if (node) node.currentTime = t;
                                     setAudioRefs((prev) =>
                                       prev.map((r) => (r.id === ref.id ? { ...r, currentTime: t } : r))
                                     );
                                   }}
-                                  className="flex-1 min-w-0 h-2.5 accent-zinc-200 cursor-pointer"
+                                  onUpdateMarkerTime={() => {}}
+                                  onOpenMarkerModal={() => {}}
                                 />
                                 <span className="font-mono tabular-nums text-[10px] text-zinc-400 shrink-0">
                                   {formatClock(ref.duration)}
@@ -4969,34 +5433,67 @@ export default function App() {
                   >
                     <span className="inline-flex items-center justify-between gap-2 w-[calc(100%-14px)] align-middle">
                       <span>Image Reference</span>
-                      {imageRef && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            handleRemoveImage();
-                          }}
-                          className="text-[11px] font-medium text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
-                        >
-                          Remove
-                        </button>
+                      {imageRefs.length > 0 && (
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={imageRefs.length >= MAX_IMAGE_REFERENCES}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (imageRefs.length >= MAX_IMAGE_REFERENCES) return;
+                              fullscreenImageInputRef.current?.click();
+                            }}
+                            title={
+                              imageRefs.length >= MAX_IMAGE_REFERENCES
+                                ? `Max ${MAX_IMAGE_REFERENCES} images reached`
+                                : `Add image (${imageRefs.length}/${MAX_IMAGE_REFERENCES})`
+                            }
+                            aria-label={
+                              imageRefs.length >= MAX_IMAGE_REFERENCES
+                                ? `Max ${MAX_IMAGE_REFERENCES} images reached`
+                                : 'Add image'
+                            }
+                            className={
+                              imageRefs.length >= MAX_IMAGE_REFERENCES
+                                ? 'w-3.5 h-3.5 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed'
+                                : 'w-3.5 h-3.5 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer'
+                            }
+                          >
+                            <Plus className="w-2 h-2" />
+                          </button>
+                          <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400">
+                            {safeImageIndex + 1}/{imageRefs.length}
+                          </span>
+                        </span>
                       )}
                     </span>
                   </summary>
                   <div className="pt-1 flex-1 min-h-0 flex flex-col gap-1">
-                    {!imageRef ? (
-                      <>
-                        <label className="w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0">
-                          <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                          <span className="flex flex-col items-center text-center leading-tight">
-                            <span>Upload Artwork</span>
+                    <input
+                      ref={fullscreenImageInputRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      className="hidden"
+                      onChange={handleImagePick}
+                    />
+                    {imageRefs.length === 0 && (
+                      <label
+                        title={`Upload up to ${MAX_IMAGE_REFERENCES} images (${imageRefs.length}/${MAX_IMAGE_REFERENCES})`}
+                        className="w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        <span className="flex flex-col items-center text-center leading-tight">
+                          <span>Upload Artwork</span>
                             <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(Any Image)</span>
-                          </span>
-                          <input type="file" accept="image/*" className="hidden" onChange={handleImagePick} />
-                        </label>
-                        <div className="text-[11px] text-zinc-500">No image uploaded.</div>
-                      </>
+                        </span>
+                        <input type="file" accept="image/*" multiple className="hidden" onChange={handleImagePick} />
+                      </label>
+                    )}
+                    {imageRefError && <div className="text-[11px] text-red-400 shrink-0">{imageRefError}</div>}
+                    {!imageRef ? (
+                      <div className="text-[11px] text-zinc-500">No image uploaded.</div>
                     ) : (
                       <div className="flex-1 min-h-0 flex flex-col gap-1">
                         <div
@@ -5007,66 +5504,21 @@ export default function App() {
                           }
                           style={isPreviewViewportLocked ? { containerType: 'size' } : undefined}
                         >
-                          <button
-                            ref={artworkThumbRef}
-                            type="button"
-                            onMouseEnter={() => {
-                              artworkHoverTargetRef.current = 'thumb';
+                          <div
+                            onMouseMove={(e) => {
+                              const z = computeArtworkHoverZone(
+                                e.clientX,
+                                e.clientY,
+                                e.currentTarget.getBoundingClientRect(),
+                                38,
+                                imageRefs.length > 1
+                              );
+                              setSidebarImgHoverZone((prev) => (prev === z ? prev : z));
                             }}
                             onMouseLeave={() => {
-                              if (artworkHoverTargetRef.current === 'thumb') artworkHoverTargetRef.current = null;
+                              setSidebarImgHoverZone('none');
                             }}
-                            onMouseDown={(e) => {
-                              if (e.button !== 0) return;
-                              artworkHoverTargetRef.current = 'thumb';
-                              const rect = artworkThumbRef.current?.getBoundingClientRect();
-                              const bw = rect && rect.width > 0 ? rect.width : 240;
-                              const bh = rect && rect.height > 0 ? rect.height : bw;
-                              artworkDragRef.current = {
-                                dragging: true,
-                                moved: false,
-                                suppressClick: false,
-                                startX: e.clientX,
-                                startY: e.clientY,
-                                startPanX: artworkCropRef.current.panX,
-                                startPanY: artworkCropRef.current.panY,
-                                boxWidth: bw,
-                                boxHeight: bh,
-                              };
-                              if (artworkCropRef.current.zoom > 1) {
-                                setIsDraggingArtwork(true);
-                              }
-                            }}
-                            onTouchStart={(e) => {
-                              if (!e.touches.length) return;
-                              artworkHoverTargetRef.current = 'thumb';
-                              const rect = artworkThumbRef.current?.getBoundingClientRect();
-                              const bw = rect && rect.width > 0 ? rect.width : 240;
-                              const bh = rect && rect.height > 0 ? rect.height : bw;
-                              artworkDragRef.current = {
-                                dragging: true,
-                                moved: false,
-                                suppressClick: false,
-                                startX: e.touches[0].clientX,
-                                startY: e.touches[0].clientY,
-                                startPanX: artworkCropRef.current.panX,
-                                startPanY: artworkCropRef.current.panY,
-                                boxWidth: bw,
-                                boxHeight: bh,
-                              };
-                              if (artworkCropRef.current.zoom > 1) {
-                                setIsDraggingArtwork(true);
-                              }
-                            }}
-                            onClick={() => {
-                              if (artworkDragRef.current.suppressClick) {
-                                artworkDragRef.current.suppressClick = false;
-                                return;
-                              }
-                              setArtworkModalEditingField(null);
-                              setArtworkModalOpen(true);
-                            }}
-                            title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen"
+                            className={`group relative ${isPreviewViewportLocked ? 'max-w-full max-h-full' : 'w-full'} shrink-0`}
                             style={
                               isPreviewViewportLocked
                                 ? {
@@ -5075,34 +5527,167 @@ export default function App() {
                                   }
                                 : undefined
                             }
-                            className={`relative aspect-square ${
-                              isPreviewViewportLocked ? 'max-w-full max-h-full' : 'w-full'
-                            } rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none shrink-0 ${
-                              artworkCrop.zoom > 1
-                                ? isDraggingArtwork
-                                  ? 'cursor-grabbing'
-                                  : 'cursor-grab'
-                                : 'cursor-pointer'
-                            }`}
                           >
-                            <img
-                              src={imageRef.url}
-                              alt="Song Album Artwork"
-                              draggable={false}
-                              style={{
-                                transform:
-                                  artworkCrop.zoom > 1
-                                    ? `translate(${(artworkCrop.panX * 100).toFixed(4)}%, ${
-                                        Math.abs(artworkCrop.panY) < 0.00005
-                                          ? '0%'
-                                          : `${(artworkCrop.panY * 100).toFixed(4)}%`
-                                      }) scale(${artworkCrop.zoom})`
-                                    : undefined,
-                                transformOrigin: 'center center',
+                            <div
+                              ref={artworkThumbRef}
+                              role="button"
+                              tabIndex={0}
+                              onMouseEnter={() => {
+                                artworkHoverTargetRef.current = 'thumb';
                               }}
-                              className="w-full h-full object-contain object-center block pointer-events-none select-none"
-                            />
-                          </button>
+                              onMouseLeave={() => {
+                                if (artworkHoverTargetRef.current === 'thumb') artworkHoverTargetRef.current = null;
+                              }}
+                              onMouseDown={(e) => {
+                                if (e.button !== 0) return;
+                                artworkHoverTargetRef.current = 'thumb';
+                                const rect = artworkThumbRef.current?.getBoundingClientRect();
+                                const bw = rect && rect.width > 0 ? rect.width : 240;
+                                const bh = rect && rect.height > 0 ? rect.height : bw;
+                                artworkDragRef.current = {
+                                  dragging: true,
+                                  moved: false,
+                                  suppressClick: false,
+                                  startX: e.clientX,
+                                  startY: e.clientY,
+                                  startPanX: artworkCropRef.current.panX,
+                                  startPanY: artworkCropRef.current.panY,
+                                  boxWidth: bw,
+                                  boxHeight: bh,
+                                };
+                                if (artworkCropRef.current.zoom > 1) {
+                                  setIsDraggingArtwork(true);
+                                }
+                              }}
+                              onTouchStart={(e) => {
+                                if (!e.touches.length) return;
+                                artworkHoverTargetRef.current = 'thumb';
+                                const rect = artworkThumbRef.current?.getBoundingClientRect();
+                                const bw = rect && rect.width > 0 ? rect.width : 240;
+                                const bh = rect && rect.height > 0 ? rect.height : bw;
+                                artworkDragRef.current = {
+                                  dragging: true,
+                                  moved: false,
+                                  suppressClick: false,
+                                  startX: e.touches[0].clientX,
+                                  startY: e.touches[0].clientY,
+                                  startPanX: artworkCropRef.current.panX,
+                                  startPanY: artworkCropRef.current.panY,
+                                  boxWidth: bw,
+                                  boxHeight: bh,
+                                };
+                                if (artworkCropRef.current.zoom > 1) {
+                                  setIsDraggingArtwork(true);
+                                }
+                              }}
+                              onClick={() => {
+                                if (artworkDragRef.current.suppressClick) {
+                                  artworkDragRef.current.suppressClick = false;
+                                  return;
+                                }
+                                setSidebarImgHoverZone('none');
+                                setFullImgHoverZone('none');
+                                setArtworkModalEditingField(null);
+                                setArtworkModalOpen(true);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setSidebarImgHoverZone('none');
+                                  setFullImgHoverZone('none');
+                                  setArtworkModalEditingField(null);
+                                  setArtworkModalOpen(true);
+                                }
+                              }}
+                              title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen"
+                              className={`relative aspect-square w-full h-full rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none ${
+                                artworkCrop.zoom > 1
+                                  ? isDraggingArtwork
+                                    ? 'cursor-grabbing'
+                                    : 'cursor-grab'
+                                  : 'cursor-pointer'
+                              }`}
+                            >
+                              <img
+                                src={imageRef.url}
+                                alt={imageRef.name || 'Song Album Artwork'}
+                                draggable={false}
+                                style={{
+                                  transform:
+                                    artworkCrop.zoom > 1
+                                      ? `translate(${(artworkCrop.panX * 100).toFixed(4)}%, ${
+                                          Math.abs(artworkCrop.panY) < 0.00005
+                                            ? '0%'
+                                            : `${(artworkCrop.panY * 100).toFixed(4)}%`
+                                        }) scale(${artworkCrop.zoom})`
+                                      : undefined,
+                                  transformOrigin: 'center center',
+                                }}
+                                className="w-full h-full object-contain object-center block pointer-events-none select-none"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Delete displayed image"
+                              title="Delete displayed image"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                handleRemoveImage();
+                              }}
+                              className={`transition-opacity absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-black/80 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-20 ${
+                                sidebarImgHoverZone === 'corner'
+                                  ? 'opacity-100 pointer-events-auto'
+                                  : 'opacity-0 pointer-events-none'
+                              }`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                            {imageRefs.length > 1 && (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label="Previous image"
+                                  title="Previous image"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onTouchStart={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    cycleActiveImage(-1);
+                                  }}
+                                  className={`transition-opacity absolute left-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-black/75 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-10 ${
+                                    sidebarImgHoverZone === 'left'
+                                      ? 'opacity-100 pointer-events-auto'
+                                      : 'opacity-0 pointer-events-none'
+                                  }`}
+                                >
+                                  <ChevronLeft className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Next image"
+                                  title="Next image"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onTouchStart={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    cycleActiveImage(1);
+                                  }}
+                                  className={`transition-opacity absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-black/75 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-10 ${
+                                    sidebarImgHoverZone === 'right'
+                                      ? 'opacity-100 pointer-events-auto'
+                                      : 'opacity-0 pointer-events-none'
+                                  }`}
+                                >
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )}
@@ -6312,7 +6897,52 @@ export default function App() {
           )}
 
           {/* COMPACT BOTTOM INSTRUMENTAL PLAYER */}
-          <footer className="min-h-[46px] border-t border-zinc-800 bg-[#141417] px-3 sm:px-4 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden">
+          <footer
+            onMouseDown={(e) => {
+              const el = e.target as HTMLElement | null;
+              footerPointerDownBlockedRef.current = Boolean(
+                el?.closest('button, input, label, [role="slider"], [data-no-footer-fs="true"]')
+              );
+            }}
+            onTouchStart={(e) => {
+              const el = e.target as HTMLElement | null;
+              footerPointerDownBlockedRef.current = Boolean(
+                el?.closest('button, input, label, [role="slider"], [data-no-footer-fs="true"]')
+              );
+            }}
+            onClick={(e) => {
+              if (footerPointerDownBlockedRef.current) {
+                footerPointerDownBlockedRef.current = false;
+                return;
+              }
+              const el = e.target as HTMLElement | null;
+              if (el?.closest('button, input, label, [role="slider"], [data-no-footer-fs="true"]')) {
+                return;
+              }
+              setMainInstFullscreenOpen(true);
+            }}
+            title="Click bar background or top-right square to open Main Instrumental Fullscreen Preview"
+            className="relative min-h-[54px] border-t border-zinc-800 bg-[#141417] pl-5 sm:pl-9 pr-10 sm:pr-14 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden cursor-pointer"
+          >
+            {/* Far Top-Right Corner Fullscreen Square Icon Logo */}
+            <button
+              type="button"
+              aria-label="Open Main Instrumental Fullscreen Preview"
+              title="Open Main Instrumental Fullscreen Preview"
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                footerPointerDownBlockedRef.current = true;
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                footerPointerDownBlockedRef.current = false;
+                setMainInstFullscreenOpen(true);
+              }}
+              className="absolute top-1 right-1.5 w-4 h-4 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 flex items-center justify-center cursor-pointer z-10"
+            >
+              <Maximize2 className="w-3 h-3" />
+            </button>
+
             <audio
               ref={audioRef}
               src={audioUrl || undefined}
@@ -6330,11 +6960,18 @@ export default function App() {
                 if (gaplessLoopRef.current.playing) return;
                 const a = audioRef.current;
                 if (!a) return;
-                setCurrentTime(a.currentTime);
+                const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                if (a.paused || now - lastUiTimeCommitMsRef.current >= 95) {
+                  lastUiTimeCommitMsRef.current = now;
+                  setCurrentTime(a.currentTime);
+                }
               }}
               onPlay={() => setIsPlaying(true)}
               onPause={() => {
-                if (!gaplessLoopRef.current.playing) setIsPlaying(false);
+                if (!gaplessLoopRef.current.playing) {
+                  if (audioRef.current) setCurrentTime(audioRef.current.currentTime || 0);
+                  setIsPlaying(false);
+                }
               }}
               onEnded={() => {
                 const a = audioRef.current;
@@ -6351,7 +6988,19 @@ export default function App() {
               <button
                 type="button"
                 disabled={!audioUrl}
-                onClick={toggleMainAudioPlay}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = false;
+                  toggleMainAudioPlay();
+                }}
                 className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 text-xs font-semibold rounded bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer disabled:cursor-not-allowed shrink-0"
               >
                 {isPlaying ? <Pause className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" /> : <Play className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" />}
@@ -6360,30 +7009,59 @@ export default function App() {
               <span className="text-xs text-zinc-400 truncate min-w-0">{audioName}</span>
             </div>
 
-            <div className="flex-1 flex items-center gap-1.5 sm:gap-2.5 min-w-[90px] max-w-xl">
-              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">{formatClock(currentTime)}</span>
-              <input
-                type="range"
-                min={0}
-                max={duration || 100}
-                step={0.1}
-                value={currentTime}
+            <div
+              data-no-footer-fs="true"
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                footerPointerDownBlockedRef.current = true;
+              }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                footerPointerDownBlockedRef.current = true;
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="flex-1 flex items-end gap-1.5 sm:gap-2.5 min-w-[110px] max-w-2xl"
+            >
+              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 pb-0.5">{formatClock(currentTime)}</span>
+              <BeatStarsWaveformBar
+                peaks={mainInstWaveformPeaks}
+                waveformData={mainInstWaveformData}
+                duration={duration}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                getLivePlaybackTime={getMainLivePlaybackTime}
                 disabled={!audioUrl}
-                onChange={(e) => {
-                  const t = Number(e.target.value);
-                  if (audioRef.current) audioRef.current.currentTime = t;
-                  setCurrentTime(t);
-                  if (gaplessLoopRef.current.playing) {
-                    startGaplessMainLoop(t).catch(() => {});
-                  }
+                markers={mainMarkers}
+                compact={true}
+                bpm={getEffectiveGridBpm()}
+                gridActive={bpmGridActive}
+                gridDivision={bpmGridDivision}
+                gridOriginSec={mainInstGridOriginSec}
+                onSeek={seekMainAudioTo}
+                onUpdateMarkerTime={(markerId, nextT) => {
+                  setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, timeSec: nextT } : m)));
                 }}
-                className="flex-1 min-w-0 accent-zinc-200"
+                onUpdateMarkerTitle={(markerId, nextTitle) => {
+                  setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, title: nextTitle } : m)));
+                }}
+                onOpenMarkerModal={(markerId) => setEditingMarkerId(markerId)}
               />
-              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">{formatClock(duration)}</span>
+              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 pb-0.5">{formatClock(duration)}</span>
             </div>
 
-            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-              <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <label
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onClick={(e) => e.stopPropagation()}
+                className="flex items-center gap-1.5 text-[11px] text-zinc-400"
+              >
                 <span>Vol</span>
                 <input
                   type="range"
@@ -6391,6 +7069,10 @@ export default function App() {
                   max={1}
                   step={0.01}
                   value={volume}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    footerPointerDownBlockedRef.current = true;
+                  }}
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     setVolume(v);
@@ -6409,8 +7091,41 @@ export default function App() {
               <button
                 type="button"
                 disabled={!audioUrl}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = false;
+                  handleAddMarkerAtPlayhead();
+                }}
+                title={audioUrl ? 'Add Section Marker at current playhead timestamp' : 'Upload Main Instrumental to add markers'}
+                aria-label="Add Section Marker at playhead"
+                className="w-7 h-7 rounded border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 hover:border-zinc-500 text-zinc-200 disabled:opacity-40 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed shrink-0"
+              >
+                <Flag className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                disabled={!audioUrl}
                 aria-pressed={loopActive}
-                onClick={async () => {
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = true;
+                }}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  footerPointerDownBlockedRef.current = false;
                   const next = !loopActive;
                   setLoopActive(next);
                   if (audioRef.current) {
@@ -6444,6 +7159,152 @@ export default function App() {
             </div>
           </footer>
 
+          {/* FULLSCREEN CENTERED AUDIO SOURCE CHOOSER MODAL (Record Audio | Upload Audio + X above Upload Audio) */}
+          {refActionChooserOpen && !refRecorderOpen && audioRefs.length < MAX_AUDIO_REFERENCES && (
+            <div
+              onClick={() => setRefActionChooserOpen(false)}
+              className="fixed inset-0 z-[95] bg-black/75 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Audio Source Chooser"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative w-full max-w-[380px] bg-[#17171a] border border-[#2e2e34] rounded-2xl p-6 shadow-2xl flex flex-col gap-4"
+              >
+                {/* X Close button directly above Upload Audio button in the upper far right corner */}
+                <button
+                  type="button"
+                  onClick={() => setRefActionChooserOpen(false)}
+                  aria-label="Close audio source chooser"
+                  title="Close audio source chooser"
+                  className="absolute top-3.5 right-3.5 w-7 h-7 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="pr-8">
+                  <h2 className="text-[15px] font-bold text-zinc-50">Audio Reference</h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">Record live audio or upload audio files ({audioRefs.length}/{MAX_AUDIO_REFERENCES}).</p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRefActionChooserOpen(false);
+                      setEditingRecorderRefId(null);
+                      setEditingRecorderInitSession(null);
+                      setEditingRecorderInitClip(null);
+                      setRefRecorderOpen(true);
+                    }}
+                    className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-red-400 hover:bg-[#26262c] cursor-pointer text-center"
+                  >
+                    <Mic className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>Record Audio</span>
+                  </button>
+                  <label className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-zinc-400 hover:bg-[#26262c] cursor-pointer text-center">
+                    <FolderOpen className="w-4 h-4 text-zinc-300 shrink-0" />
+                    <span>Upload Audio</span>
+                    <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MAIN INSTRUMENTAL FULLSCREEN WAVEFORM EDITOR & PRO TOOLS 2021 BPM GRID */}
+          <MainInstrumentalFullscreenModal
+            open={mainInstFullscreenOpen}
+            audioName={audioName}
+            audioUrl={audioUrl}
+            isPlaying={isPlaying}
+            currentTime={currentTime}
+            getLivePlaybackTime={getMainLivePlaybackTime}
+            duration={duration}
+            volume={volume}
+            loopActive={loopActive}
+            peaks={mainInstWaveformPeaks}
+            waveformData={mainInstWaveformData}
+            effectiveBpm={getEffectiveGridBpm()}
+            effectiveKey={manualKeyDraft.trim() || preview.manualKey.trim() || detectedKey}
+            producerName={mainInstMeta?.mainProducer || ''}
+            markers={mainMarkers}
+            gridActive={bpmGridActive}
+            gridDivision={bpmGridDivision}
+            gridOriginSec={mainInstGridOriginSec}
+            isSyncingGrid={isSyncingGrid}
+            onClose={() => setMainInstFullscreenOpen(false)}
+            onTogglePlay={toggleMainAudioPlay}
+            onSeek={seekMainAudioTo}
+            onChangeVolume={(v) => {
+              setVolume(v);
+              if (audioRef.current) audioRef.current.volume = v;
+              if (gaplessLoopRef.current.gainNode) {
+                gaplessLoopRef.current.gainNode.gain.value = Number.isFinite(v) ? v : 1;
+              }
+              for (const node of Object.values(refAudioMapRef.current)) {
+                if (node) node.volume = v;
+              }
+            }}
+            onToggleLoop={async () => {
+              const next = !loopActive;
+              setLoopActive(next);
+              if (audioRef.current) {
+                applyBitTransparentAudio(audioRef.current);
+                audioRef.current.loop = next;
+              }
+              const g = gaplessLoopRef.current;
+              if (next && audioRef.current && !audioRef.current.paused) {
+                const curPos = audioRef.current.currentTime || 0;
+                const ok = await startGaplessMainLoop(curPos);
+                if (ok) audioRef.current.pause();
+              } else if (!next && g.playing) {
+                const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
+                const curPos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
+                stopGaplessMainLoop();
+                if (audioRef.current) {
+                  audioRef.current.currentTime = curPos;
+                  applyBitTransparentAudio(audioRef.current);
+                  audioRef.current.play().catch(() => {});
+                }
+              }
+            }}
+            onAddMarkerAtPlayhead={handleAddMarkerAtPlayhead}
+            onSnapGridToPlayhead={handleSnapGridToWhiteLine}
+            onCommitBpm={(nextBpm) => commitPreviewTempoKey(nextBpm, undefined)}
+            onCommitKey={(nextKey) => commitPreviewTempoKey(undefined, nextKey)}
+            onUpdateMarkerTime={(markerId, nextT) => {
+              setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, timeSec: nextT } : m)));
+            }}
+            onUpdateMarkerTitle={(markerId, nextTitle) => {
+              setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, title: nextTitle } : m)));
+            }}
+            onOpenMarkerModal={(markerId) => setEditingMarkerId(markerId)}
+            onToggleGrid={handleToggleBpmGrid}
+            onChangeGridDivision={handleChangeBpmGridDivision}
+          />
+
+          {/* SECTION MARKER EDITOR MODAL (Optional Title + Unrestricted Single AI Prompt Square; OK Always Clickable) */}
+          <MarkerEditorModal
+            open={Boolean(editingMarkerId)}
+            marker={mainMarkers.find((m) => m.id === editingMarkerId) || null}
+            onSave={(nextTitle, nextPrompt) => {
+              if (!editingMarkerId) return;
+              setMainMarkers((prev) =>
+                prev.map((m) =>
+                  m.id === editingMarkerId ? { ...m, title: nextTitle, promptText: nextPrompt } : m
+                )
+              );
+              setEditingMarkerId(null);
+            }}
+            onDelete={(markerId) => {
+              setMainMarkers((prev) => prev.filter((m) => m.id !== markerId));
+              setEditingMarkerId(null);
+            }}
+            onCancel={() => setEditingMarkerId(null)}
+          />
+
           {/* FULLSCREEN SPOTIFY-STYLE ALBUM ARTWORK MODAL (ONLY WHEN ARTWORK IS CLICKED) */}
           {artworkModalOpen && imageRef && (
             <div
@@ -6461,18 +7322,48 @@ export default function App() {
               }}
               className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-6"
             >
-              <button
-                type="button"
-                aria-label="Close Full Screen"
-                onClick={() => {
-                  setArtworkModalEditingField(null);
-                  setArtworkModalOpen(false);
-                  if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
-                }}
-                className="fixed top-4 right-5 w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="fixed top-4 right-5 flex items-center gap-2 z-20">
+                <button
+                  type="button"
+                  disabled={imageRefs.length >= MAX_IMAGE_REFERENCES}
+                  aria-label={
+                    imageRefs.length >= MAX_IMAGE_REFERENCES
+                      ? `Max ${MAX_IMAGE_REFERENCES} images reached`
+                      : 'Add more images'
+                  }
+                  title={
+                    imageRefs.length >= MAX_IMAGE_REFERENCES
+                      ? `Max ${MAX_IMAGE_REFERENCES} images reached`
+                      : `Add image (${imageRefs.length}/${MAX_IMAGE_REFERENCES})`
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (imageRefs.length >= MAX_IMAGE_REFERENCES) return;
+                    fullscreenImageInputRef.current?.click();
+                  }}
+                  className={
+                    imageRefs.length >= MAX_IMAGE_REFERENCES
+                      ? 'w-9 h-9 rounded-full border border-zinc-800 bg-zinc-950 text-zinc-600 opacity-40 flex items-center justify-center cursor-not-allowed'
+                      : 'w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer'
+                  }
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Exit Full Screen Artwork"
+                  title="Exit Full Screen Artwork"
+                  onClick={() => {
+                    setArtworkModalEditingField(null);
+                    setFullImgHoverZone('none');
+                    setArtworkModalOpen(false);
+                    if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
+                  }}
+                  className="w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
               <div
                 onClick={(e) => e.stopPropagation()}
                 className="flex flex-col items-center gap-3 max-w-[92vw] max-h-[92vh] overflow-y-auto py-2 px-1"
@@ -6576,7 +7467,14 @@ export default function App() {
                             draggingMetaKey === 'filename' ? 'opacity-65 bg-white/10' : ''
                           }`}
                         >
-                          <div className="text-xs font-medium text-zinc-300">{imageRef.name}</div>
+                          <div className="text-xs font-medium text-zinc-300">
+                            {imageRef.name}
+                            {imageRefs.length > 1 && (
+                              <span className="ml-2 text-[11px] font-mono text-zinc-400">
+                                ({safeImageIndex + 1}/{imageRefs.length})
+                              </span>
+                            )}
+                          </div>
                         </div>
                       );
                     }
@@ -6622,16 +7520,19 @@ export default function App() {
                                   e.stopPropagation();
                                   const cleanDesc = modalDescDraft.trim().slice(0, 1500);
                                   const locked = Boolean(cleanDesc);
-                                  setImageRef((curr) => {
-                                    if (!curr) return curr;
-                                    const dims = curr.dimensionsText;
-                                    return {
-                                      ...curr,
-                                      description: cleanDesc,
-                                      userLockedDescription: locked,
-                                      vibeSummary: `${cleanDesc}${dims ? ` ${dims}` : ''}`.trim(),
-                                    };
-                                  });
+                                  const targetImgId = imageRef.id;
+                                  setImageRefs((prev) =>
+                                    prev.map((curr) => {
+                                      if (curr.id !== targetImgId) return curr;
+                                      const dims = curr.dimensionsText;
+                                      return {
+                                        ...curr,
+                                        description: cleanDesc,
+                                        userLockedDescription: locked,
+                                        vibeSummary: `${cleanDesc}${dims ? ` ${dims}` : ''}`.trim(),
+                                      };
+                                    })
+                                  );
                                   setArtworkModalEditingField(null);
                                 } else if (e.key === 'Escape') {
                                   e.preventDefault();
@@ -6692,7 +7593,18 @@ export default function App() {
                         onMouseEnter={() => {
                           artworkHoverTargetRef.current = 'full';
                         }}
+                        onMouseMove={(e) => {
+                          const z = computeArtworkHoverZone(
+                            e.clientX,
+                            e.clientY,
+                            e.currentTarget.getBoundingClientRect(),
+                            56,
+                            imageRefs.length > 1
+                          );
+                          setFullImgHoverZone((prev) => (prev === z ? prev : z));
+                        }}
                         onMouseLeave={() => {
+                          setFullImgHoverZone('none');
                           if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
                         }}
                         onMouseDown={(e) => {
@@ -6741,7 +7653,7 @@ export default function App() {
                           }
                         }}
                         title="Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering"
-                        className={`relative aspect-square w-[min(74vh,82vw)] h-[min(74vh,82vw)] shrink-0 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 select-none touch-none ${
+                        className={`group relative aspect-square w-[min(74vh,82vw)] h-[min(74vh,82vw)] shrink-0 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 select-none touch-none ${
                           artworkCrop.zoom > 1
                             ? isDraggingArtwork
                               ? 'cursor-grabbing'
@@ -6766,6 +7678,67 @@ export default function App() {
                           }}
                           className="w-full h-full object-contain object-center block pointer-events-none select-none"
                         />
+                        <button
+                          type="button"
+                          aria-label="Delete displayed image"
+                          title="Delete displayed image"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onTouchStart={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleRemoveImage();
+                          }}
+                          className={`transition-opacity absolute top-3 right-3 w-7 h-7 rounded-full bg-black/85 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-20 ${
+                            fullImgHoverZone === 'corner'
+                              ? 'opacity-100 pointer-events-auto'
+                              : 'opacity-0 pointer-events-none'
+                          }`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                        {imageRefs.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label="Previous image"
+                              title="Previous image"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                cycleActiveImage(-1);
+                              }}
+                              className={`transition-opacity absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/75 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-10 ${
+                                fullImgHoverZone === 'left'
+                                  ? 'opacity-100 pointer-events-auto'
+                                  : 'opacity-0 pointer-events-none'
+                              }`}
+                            >
+                              <ChevronLeft className="w-5 h-5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Next image"
+                              title="Next image"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                cycleActiveImage(1);
+                              }}
+                              className={`transition-opacity absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/75 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-10 ${
+                                fullImgHoverZone === 'right'
+                                  ? 'opacity-100 pointer-events-auto'
+                                  : 'opacity-0 pointer-events-none'
+                              }`}
+                            >
+                              <ChevronRight className="w-5 h-5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                       {hasBelowVisible && (
                         <div className="text-center w-[min(640px,86vw)] flex flex-col items-center gap-1 shrink-0">
@@ -6778,6 +7751,82 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* AUDIO REFERENCE PENCIL ACTION MODAL ("Edit lyrics" / "Edit audio") */}
+          {(() => {
+            const actionRef = audioRefActionModalRefId
+              ? audioRefs.find((r) => r.id === audioRefActionModalRefId) || null
+              : null;
+            if (!actionRef) return null;
+            return (
+              <div
+                onClick={() => setAudioRefActionModalRefId(null)}
+                className="fixed inset-0 z-[90] bg-black/75 flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Edit Audio Reference"
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="relative w-full max-w-[360px] bg-[#17171a] border border-[#2e2e34] rounded-2xl px-6 py-6 shadow-2xl flex flex-col gap-4"
+                >
+                  <button
+                    type="button"
+                    aria-label="Close Edit Reference modal"
+                    onClick={() => setAudioRefActionModalRefId(null)}
+                    className="absolute top-3.5 right-3.5 w-7 h-7 rounded-full border border-zinc-700 text-zinc-100 hover:bg-zinc-800 hover:border-zinc-500 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                  <div className="pr-8">
+                    <h2 className="text-[15px] font-bold text-zinc-50">Edit Reference</h2>
+                    <p className="text-xs text-zinc-400 mt-1 truncate" title={actionRef.name}>
+                      {actionRef.name}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onMouseDown={() => setPressedEditRefBtn('lyrics')}
+                      onMouseUp={() => setPressedEditRefBtn(null)}
+                      onMouseLeave={() => setPressedEditRefBtn(null)}
+                      onClick={() => {
+                        setPressedEditRefBtn(null);
+                        setAudioRefActionModalRefId(null);
+                        openPreviewAudioRefLyricsModal(actionRef);
+                      }}
+                      style={
+                        pressedEditRefBtn === 'lyrics'
+                          ? { backgroundColor: '#6e6e70', color: '#101012', borderColor: '#6e6e70' }
+                          : undefined
+                      }
+                      className="h-10 rounded-full border border-[#35353c] bg-[#1f1f24] hover:border-zinc-300 hover:bg-[#32323a] hover:text-white active:bg-[#6e6e70] active:text-[#101012] active:border-[#6e6e70] transition-colors text-xs font-semibold text-zinc-50 cursor-pointer"
+                    >
+                      Edit Lyrics
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={() => setPressedEditRefBtn('audio')}
+                      onMouseUp={() => setPressedEditRefBtn(null)}
+                      onMouseLeave={() => setPressedEditRefBtn(null)}
+                      onClick={() => {
+                        setPressedEditRefBtn(null);
+                        openAudioRefInRecorderForEdit(actionRef);
+                      }}
+                      style={
+                        pressedEditRefBtn === 'audio'
+                          ? { backgroundColor: '#6e6e70', color: '#101012', borderColor: '#6e6e70' }
+                          : undefined
+                      }
+                      className="h-10 rounded-full border border-[#35353c] bg-[#1f1f24] hover:border-zinc-300 hover:bg-[#32323a] hover:text-white active:bg-[#6e6e70] active:text-[#101012] active:border-[#6e6e70] transition-colors text-xs font-semibold text-zinc-50 cursor-pointer"
+                    >
+                      Edit Audio
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           {/* LYRICIST PERSONA MODAL (SUNO CREATE LYRICIST WORKFLOW WITHOUT PINK "NEW" BADGE) */}
           {lyricistModalOpen && (
             <div
@@ -6834,6 +7883,33 @@ export default function App() {
                       <span className="text-xl text-zinc-400 leading-none">&rsaquo;</span>
                     </button>
 
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">Cross-session continuity</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          ref={lyricistImportInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={handleImportPreviewLyricistFile}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => lyricistImportInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>Import Lyricist</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {lyricistImportStatus && (
+                      <div className="px-3 py-1.5 rounded-lg border border-zinc-700 bg-[#1c1c22] text-[11px] text-zinc-200">
+                        {lyricistImportStatus}
+                      </div>
+                    )}
+
                     {lyricists.length === 0 ? (
                       <div className="text-center py-7 text-[13px] text-zinc-400">No Lyricists yet</div>
                     ) : (
@@ -6874,6 +7950,14 @@ export default function App() {
                                       className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer"
                                     >
                                       Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleExportPreviewLyricist(lyr)}
+                                      title="Export Lyricist JSON for continuing training in another session"
+                                      className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer"
+                                    >
+                                      Export
                                     </button>
                                     <button
                                       type="button"

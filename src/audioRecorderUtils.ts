@@ -1,4 +1,4 @@
-export const MAX_AUDIO_REFERENCES = 8;
+export const MAX_AUDIO_REFERENCES = 12;
 export const MAX_RECORDING_SECONDS = 600; // 10 minutes max per take
 export const MICRO_DECLICK_SEC = 0.002; // 2ms clickless edge transition for raw cuts
 
@@ -25,6 +25,7 @@ export interface TimelineClip {
   fadeOutSec: number;
   crossfadeInSec: number; // overlap duration with immediately preceding clip
   crossfadeOffsetSec: number; // horizontal shift relative to centered junction
+  gain?: number; // linear clip gain multiplier (default 1.0)
 }
 
 export interface RecorderTimelineSnapshot {
@@ -88,6 +89,7 @@ export function cloneTimelineClip(clip: TimelineClip, clonePcm = false): Timelin
     fadeOutSec: Math.max(0, Number(clip.fadeOutSec) || 0),
     crossfadeInSec: Math.max(0, Number(clip.crossfadeInSec) || 0),
     crossfadeOffsetSec: Number(clip.crossfadeOffsetSec) || 0,
+    gain: clip.gain !== undefined && Number.isFinite(clip.gain) ? Math.max(0, Math.min(4, clip.gain)) : 1,
   };
 }
 
@@ -267,10 +269,11 @@ export function renderTimelineToChannels(
         g *= equalPowerGain(remFromEnd / microDeclickSamples, 'in');
       }
 
+      const clipGain = clip.gain !== undefined && Number.isFinite(clip.gain) ? Math.max(0, Math.min(4, clip.gain)) : 1;
       for (let ch = 0; ch < numCh; ch++) {
         const src = clip.channels[ch] || clip.channels[0];
         if (!src) continue;
-        outChannels[ch][globalIdx] += src[i] * g;
+        outChannels[ch][globalIdx] += src[i] * g * clipGain;
       }
     }
   }
@@ -391,6 +394,332 @@ export function deleteTimelineClipAtIndex(clips: TimelineClip[], clipIndex: numb
 }
 
 /**
+ * Extract an exact TimelineClip containing the audio rendered between [startSec, endSec].
+ * Used by Pro Tools Copy (C / Ctrl+C), Cut (X / Ctrl+X), and Duplicate (Ctrl+D).
+ */
+export function extractTimelineRangeClip(
+  clips: TimelineClip[],
+  startSec: number,
+  endSec: number
+): TimelineClip | null {
+  const s0 = Math.max(0, Math.min(startSec, endSec));
+  const s1 = Math.max(startSec, endSec);
+  if (s1 - s0 < 0.005 || clips.length === 0) return null;
+  const rendered = renderTimelineToChannels(clips, s0, s1);
+  if (!rendered.channels.length || rendered.totalSamples <= 0) return null;
+  return {
+    id: `clip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    channels: rendered.channels.map((ch) => new Float32Array(ch)),
+    sampleRate: rendered.sampleRate || 48000,
+    fadeInSec: 0,
+    fadeOutSec: 0,
+    crossfadeInSec: 0,
+    crossfadeOffsetSec: 0,
+    gain: 1,
+  };
+}
+
+/**
+ * Delete/Clear a timeline range [startSec, endSec] cleanly, keeping surrounding audio intact.
+ * Used by Selection Delete/Backspace, Cut (X), Trim Start to Cursor (A), Trim End to Cursor (S).
+ */
+export function deleteTimelineRange(
+  clips: TimelineClip[],
+  startSec: number,
+  endSec: number
+): { clips: TimelineClip[]; didEdit: boolean } {
+  const layout = getTimelineLayout(clips);
+  const total = layout.totalDurationSec;
+  const s0 = Math.max(0, Math.min(total, Math.min(startSec, endSec)));
+  const s1 = Math.max(0, Math.min(total, Math.max(startSec, endSec)));
+  if (s1 - s0 < 0.005 || clips.length === 0 || total <= 0) {
+    return { clips, didEdit: false };
+  }
+
+  const next: TimelineClip[] = [];
+  for (const span of layout.spans) {
+    const c = span.clip;
+    const sr = c.sampleRate || layout.sampleRate || 48000;
+    const cLen = c.channels[0]?.length || 0;
+    if (cLen <= 0) continue;
+
+    // Completely unaffected clip
+    if (span.endSec <= s0 + 0.001 || span.startSec >= s1 - 0.001) {
+      next.push(cloneTimelineClip(c, false));
+      continue;
+    }
+
+    // Completely removed clip
+    if (span.startSec >= s0 - 0.001 && span.endSec <= s1 + 0.001) {
+      continue;
+    }
+
+    const cutStartSample = Math.max(0, Math.min(cLen, Math.round((s0 - span.startSec) * sr)));
+    const cutEndSample = Math.max(cutStartSample, Math.min(cLen, Math.round((s1 - span.startSec) * sr)));
+
+    if (cutStartSample > Math.round(0.005 * sr)) {
+      const leftChannels = c.channels.map((ch) => ch.slice(0, cutStartSample));
+      next.push({
+        id: `${c.id}_pL_${Date.now().toString(36)}`,
+        channels: leftChannels,
+        sampleRate: sr,
+        fadeInSec: Math.min(c.fadeInSec, (cutStartSample / sr) * 0.9),
+        fadeOutSec: cutEndSample < cLen ? 0 : Math.min(c.fadeOutSec, (cutStartSample / sr) * 0.9),
+        crossfadeInSec: next.length === 0 ? 0 : c.crossfadeInSec,
+        crossfadeOffsetSec: next.length === 0 ? 0 : c.crossfadeOffsetSec,
+        gain: c.gain ?? 1,
+      });
+    }
+    if (cLen - cutEndSample > Math.round(0.005 * sr)) {
+      const rightChannels = c.channels.map((ch) => ch.slice(cutEndSample));
+      const rDur = (cLen - cutEndSample) / sr;
+      next.push({
+        id: `${c.id}_pR_${Date.now().toString(36)}`,
+        channels: rightChannels,
+        sampleRate: sr,
+        fadeInSec: cutStartSample > 0 ? 0 : Math.min(c.fadeInSec, rDur * 0.9),
+        fadeOutSec: Math.min(c.fadeOutSec, rDur * 0.9),
+        crossfadeInSec: 0,
+        crossfadeOffsetSec: 0,
+        gain: c.gain ?? 1,
+      });
+    }
+  }
+
+  if (next.length > 0) {
+    next[0].crossfadeInSec = 0;
+    next[0].crossfadeOffsetSec = 0;
+  }
+  return { clips: next, didEdit: true };
+}
+
+/**
+ * Destructively trim the entire timeline to the selection [startSec, endSec] (Pro Tools Ctrl+T).
+ */
+export function trimTimelineClipsToSelection(
+  clips: TimelineClip[],
+  startSec: number,
+  endSec: number
+): { clips: TimelineClip[]; didEdit: boolean } {
+  const extracted = extractTimelineRangeClip(clips, startSec, endSec);
+  if (!extracted) return { clips, didEdit: false };
+  return { clips: [extracted], didEdit: true };
+}
+
+/**
+ * Insert a clip cleanly at insertSec (splitting any spanned clip at insertSec).
+ * Used by Paste (V / Ctrl+V) and Duplicate (Ctrl+D).
+ */
+export function insertClipAtSec(
+  clips: TimelineClip[],
+  clipToInsert: TimelineClip,
+  insertSec: number
+): { clips: TimelineClip[]; insertedClipIndex: number; endSec: number } {
+  const pasted = cloneTimelineClip(clipToInsert, true);
+  pasted.id = `clip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  pasted.crossfadeInSec = 0;
+  pasted.crossfadeOffsetSec = 0;
+
+  if (clips.length === 0) {
+    const dur = (pasted.channels[0]?.length || 0) / (pasted.sampleRate || 48000);
+    return { clips: [pasted], insertedClipIndex: 0, endSec: dur };
+  }
+
+  const layout = getTimelineLayout(clips);
+  const clamped = Math.max(0, Math.min(layout.totalDurationSec, insertSec));
+  let working = clips.map((c) => cloneTimelineClip(c, false));
+
+  if (clamped <= 0.025) {
+    working.unshift(pasted);
+    if (working[1]) {
+      working[1].crossfadeInSec = 0;
+      working[1].crossfadeOffsetSec = 0;
+    }
+    const nextLayout = getTimelineLayout(working);
+    return { clips: working, insertedClipIndex: 0, endSec: nextLayout.spans[0]?.endSec || 0 };
+  }
+
+  if (clamped >= layout.totalDurationSec - 0.025) {
+    working.push(pasted);
+    const nextLayout = getTimelineLayout(working);
+    const idx = working.length - 1;
+    return { clips: working, insertedClipIndex: idx, endSec: nextLayout.spans[idx]?.endSec || nextLayout.totalDurationSec };
+  }
+
+  const cutRes = cutTimelineClipsAtSec(working, clamped);
+  working = cutRes.clips;
+  const postCutLayout = getTimelineLayout(working);
+  let insertIdx = working.length;
+  for (let i = 0; i < postCutLayout.spans.length; i++) {
+    if (Math.abs(postCutLayout.spans[i].startSec - clamped) < 0.04 || postCutLayout.spans[i].startSec >= clamped) {
+      insertIdx = i;
+      break;
+    }
+  }
+  working.splice(insertIdx, 0, pasted);
+  if (working[0]) {
+    working[0].crossfadeInSec = 0;
+    working[0].crossfadeOffsetSec = 0;
+  }
+  const finalLayout = getTimelineLayout(working);
+  return {
+    clips: working,
+    insertedClipIndex: insertIdx,
+    endSec: finalLayout.spans[insertIdx]?.endSec || finalLayout.totalDurationSec,
+  };
+}
+
+/**
+ * Mute / Silence a timeline range [startSec, endSec] smoothly with 2ms fade edges.
+ */
+export function silenceTimelineRange(
+  clips: TimelineClip[],
+  startSec: number,
+  endSec: number
+): { clips: TimelineClip[]; didEdit: boolean } {
+  const layout = getTimelineLayout(clips);
+  const s0 = Math.max(0, Math.min(layout.totalDurationSec, Math.min(startSec, endSec)));
+  const s1 = Math.max(0, Math.min(layout.totalDurationSec, Math.max(startSec, endSec)));
+  if (s1 - s0 < 0.005 || clips.length === 0) return { clips, didEdit: false };
+
+  const next = clips.map((c, idx) => {
+    const span = layout.spans[idx];
+    if (!span || span.endSec <= s0 || span.startSec >= s1) return cloneTimelineClip(c, false);
+    const copy = cloneTimelineClip(c, true);
+    const sr = copy.sampleRate || 48000;
+    const len = copy.channels[0]?.length || 0;
+    const a0 = Math.max(0, Math.round((s0 - span.startSec) * sr));
+    const a1 = Math.min(len, Math.round((s1 - span.startSec) * sr));
+    const ramp = Math.min(Math.round(sr * 0.002), Math.floor((a1 - a0) / 4));
+    for (const ch of copy.channels) {
+      for (let i = a0; i < a1; i++) {
+        if (ramp > 1 && i - a0 < ramp) {
+          ch[i] *= 1 - (i - a0) / ramp;
+        } else if (ramp > 1 && a1 - 1 - i < ramp) {
+          ch[i] *= 1 - (a1 - 1 - i) / ramp;
+        } else {
+          ch[i] = 0;
+        }
+      }
+    }
+    return copy;
+  });
+  return { clips: next, didEdit: true };
+}
+
+/**
+ * Reverse PCM audio within [startSec, endSec] or full clip at clipIndex.
+ */
+export function reverseTimelineRangeOrClip(
+  clips: TimelineClip[],
+  startSec: number | null,
+  endSec: number | null,
+  clipIndex: number | null
+): { clips: TimelineClip[]; didEdit: boolean } {
+  const layout = getTimelineLayout(clips);
+  if (!clips.length) return { clips, didEdit: false };
+
+  const hasRange = startSec !== null && endSec !== null && Math.abs(endSec - startSec) >= 0.01;
+  if (hasRange) {
+    const s0 = Math.max(0, Math.min(startSec!, endSec!));
+    const s1 = Math.min(layout.totalDurationSec, Math.max(startSec!, endSec!));
+    const next = clips.map((c, idx) => {
+      const span = layout.spans[idx];
+      if (!span || span.endSec <= s0 || span.startSec >= s1) return cloneTimelineClip(c, false);
+      const copy = cloneTimelineClip(c, true);
+      const sr = copy.sampleRate || 48000;
+      const len = copy.channels[0]?.length || 0;
+      const a0 = Math.max(0, Math.round((s0 - span.startSec) * sr));
+      const a1 = Math.min(len - 1, Math.round((s1 - span.startSec) * sr));
+      for (const ch of copy.channels) {
+        let l = a0;
+        let r = a1;
+        while (l < r) {
+          const tmp = ch[l];
+          ch[l] = ch[r];
+          ch[r] = tmp;
+          l++;
+          r--;
+        }
+      }
+      return copy;
+    });
+    return { clips: next, didEdit: true };
+  }
+
+  const targetIdx = clipIndex !== null && clips[clipIndex] ? clipIndex : 0;
+  const next = clips.map((c, idx) => {
+    if (idx !== targetIdx) return cloneTimelineClip(c, false);
+    const copy = cloneTimelineClip(c, true);
+    for (const ch of copy.channels) ch.reverse();
+    const prevFadeIn = copy.fadeInSec;
+    copy.fadeInSec = copy.fadeOutSec;
+    copy.fadeOutSec = prevFadeIn;
+    return copy;
+  });
+  return { clips: next, didEdit: true };
+}
+
+/**
+ * Normalize peak amplitude of selected range or clip to targetPeak (~0.95 / -0.4 dBFS).
+ */
+export function normalizeTimelineRangeOrClip(
+  clips: TimelineClip[],
+  startSec: number | null,
+  endSec: number | null,
+  clipIndex: number | null,
+  targetPeak = 0.95
+): { clips: TimelineClip[]; didEdit: boolean } {
+  const layout = getTimelineLayout(clips);
+  if (!clips.length) return { clips, didEdit: false };
+  const hasRange = startSec !== null && endSec !== null && Math.abs(endSec - startSec) >= 0.01;
+  const s0 = hasRange ? Math.max(0, Math.min(startSec!, endSec!)) : 0;
+  const s1 = hasRange ? Math.min(layout.totalDurationSec, Math.max(startSec!, endSec!)) : layout.totalDurationSec;
+  const targetIdx = !hasRange && clipIndex !== null && clips[clipIndex] ? clipIndex : null;
+
+  let peak = 0;
+  clips.forEach((c, idx) => {
+    const span = layout.spans[idx];
+    if (!span) return;
+    if (targetIdx !== null && idx !== targetIdx) return;
+    if (hasRange && (span.endSec <= s0 || span.startSec >= s1)) return;
+    const sr = c.sampleRate || 48000;
+    const len = c.channels[0]?.length || 0;
+    const a0 = hasRange ? Math.max(0, Math.round((s0 - span.startSec) * sr)) : 0;
+    const a1 = hasRange ? Math.min(len, Math.round((s1 - span.startSec) * sr)) : len;
+    const g = c.gain ?? 1;
+    for (const ch of c.channels) {
+      for (let i = a0; i < a1; i++) {
+        const av = Math.abs(ch[i] * g);
+        if (av > peak) peak = av;
+      }
+    }
+  });
+
+  if (peak <= 1e-6) return { clips, didEdit: false };
+  const scale = targetPeak / peak;
+
+  const next = clips.map((c, idx) => {
+    const span = layout.spans[idx];
+    if (!span) return cloneTimelineClip(c, false);
+    if (targetIdx !== null && idx !== targetIdx) return cloneTimelineClip(c, false);
+    if (hasRange && (span.endSec <= s0 || span.startSec >= s1)) return cloneTimelineClip(c, false);
+    const copy = cloneTimelineClip(c, true);
+    const sr = copy.sampleRate || 48000;
+    const len = copy.channels[0]?.length || 0;
+    const a0 = hasRange ? Math.max(0, Math.round((s0 - span.startSec) * sr)) : 0;
+    const a1 = hasRange ? Math.min(len, Math.round((s1 - span.startSec) * sr)) : len;
+    for (const ch of copy.channels) {
+      for (let i = a0; i < a1; i++) {
+        ch[i] = Math.max(-1, Math.min(1, ch[i] * scale));
+      }
+    }
+    return copy;
+  });
+  return { clips: next, didEdit: true };
+}
+
+/**
  * Local DSP smart crossfade analyzer (runs instantaneously & serves as fallback/baseline for Gemini AI crossfade).
  */
 export function computeLocalSmartCrossfade(leftClip: TimelineClip, rightClip: TimelineClip): SmartCrossfadeAnalysis {
@@ -488,11 +817,123 @@ export async function decodeAudioFileToTimelineClip(fileOrBlob: Blob): Promise<T
   }
 }
 
+export interface CaptureEnvironmentProfile {
+  mode: 'samsung-dex-phone' | 'android-phone' | 'windows-pc-desktop' | 'web-desktop';
+  isPhoneOrDeX: boolean;
+  isWindowsPc: boolean;
+  isSamsungDeX: boolean;
+  label: string;
+}
+
+export interface DetectedAudioInputInfo {
+  deviceId: string;
+  label: string;
+  isProInterface: boolean;
+  isPhoneMic: boolean;
+  isLoopback: boolean;
+}
+
+const PRO_INTERFACE_RX =
+  /apollo|universal audio|uad|twin|usb audio|focusrite|scarlett|steinberg|motu|rme|audient|ssl|presonus|behringer|m-audio|preamp|interface|line in/i;
+const PHONE_MIC_RX = /built-in|internal|phone|android|galaxy|samsung|camcorder|handset|earpiece|speakerphone|mic array/i;
+const LOOPBACK_RX =
+  /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal audio|remote submix|monitor/i;
+const DESKTOP_DRIVER_RX =
+  /realtek|apollo|universal audio|uad|focusrite|wasapi|high definition audio|stereo mix|voicemeeter|nvidia|amd high/i;
+
+export function detectCaptureEnvironment(
+  inputLabels: string[] = [],
+  navOverride?: { userAgent?: string; platform?: string; maxTouchPoints?: number; screenWidth?: number }
+): CaptureEnvironmentProfile {
+  if (typeof navigator === 'undefined' && !navOverride) {
+    return {
+      mode: 'web-desktop',
+      isPhoneOrDeX: false,
+      isWindowsPc: false,
+      isSamsungDeX: false,
+      label: 'Desktop Browser',
+    };
+  }
+  const ua = navOverride?.userAgent ?? navigator?.userAgent ?? '';
+  const platform = navOverride?.platform ?? navigator?.platform ?? '';
+  const maxTouch =
+    navOverride?.maxTouchPoints ?? (typeof navigator?.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0);
+  const joinedLabels = inputLabels.join(' ');
+  const hasDesktopDriverLabel = DESKTOP_DRIVER_RX.test(joinedLabels);
+  const hasPhoneDriverLabel = /android|camcorder|earpiece|speakerphone|remote submix|samsung/i.test(joinedLabels);
+
+  const isExplicitAndroid = /Android|SamsungBrowser/i.test(ua);
+  const isArmAndroidPlatform =
+    /\barm\b|armv\d|aarch64|android/i.test(platform) && !/Windows|Win32|Win64|MacIntel|MacPPC|iPhone|iPad/i.test(platform);
+  // Brave Beta in Samsung DeX Desktop-Site mode can spoof X11; Linux x86_64 UA (even with maxTouchPoints=0 on USB/HDMI monitor),
+  // but keeps ARM platform or phone audio drivers or touch capability and lacks Windows drivers.
+  const isSpoofedDeX =
+    !/Windows NT|Win64|Win32|Mac OS X|Macintosh/i.test(ua) &&
+    !hasDesktopDriverLabel &&
+    (isArmAndroidPlatform ||
+      hasPhoneDriverLabel ||
+      (maxTouch > 0 && /X11|Linux/i.test(ua)));
+  const isPhoneOrDeX = isExplicitAndroid || isSpoofedDeX;
+
+  const scrW =
+    navOverride?.screenWidth ??
+    (typeof window !== 'undefined' ? Math.max(window.screen?.width || 0, window.innerWidth || 0) : 0);
+  const isSamsungDeX = isPhoneOrDeX && (/DeX/i.test(ua) || isArmAndroidPlatform || scrW >= 960);
+
+  if (isPhoneOrDeX) {
+    return {
+      mode: isSamsungDeX ? 'samsung-dex-phone' : 'android-phone',
+      isPhoneOrDeX: true,
+      isWindowsPc: false,
+      isSamsungDeX,
+      label: isSamsungDeX ? 'Samsung DeX (Galaxy Phone)' : 'Android Phone',
+    };
+  }
+
+  const isWindowsPc = /Windows NT|Win64|Win32/i.test(ua) || /Win/i.test(platform) || hasDesktopDriverLabel;
+  return {
+    mode: isWindowsPc ? 'windows-pc-desktop' : 'web-desktop',
+    isPhoneOrDeX: false,
+    isWindowsPc,
+    isSamsungDeX: false,
+    label: isWindowsPc ? 'Windows PC' : 'Desktop Browser',
+  };
+}
+
+export async function listAudioInputDevices(): Promise<{
+  devices: DetectedAudioInputInfo[];
+  env: CaptureEnvironmentProfile;
+}> {
+  let rawInputs: MediaDeviceInfo[] = [];
+  try {
+    const devs = await navigator.mediaDevices?.enumerateDevices?.();
+    rawInputs = (devs || []).filter((d) => d.kind === 'audioinput');
+  } catch {}
+  const labels = rawInputs.map((d) => d.label || '');
+  const env = detectCaptureEnvironment(labels);
+  const devices: DetectedAudioInputInfo[] = rawInputs.map((d, idx) => {
+    const label = d.label || `Audio Input ${idx + 1}`;
+    return {
+      deviceId: d.deviceId,
+      label,
+      isProInterface: PRO_INTERFACE_RX.test(label),
+      isPhoneMic: PHONE_MIC_RX.test(label),
+      isLoopback: LOOPBACK_RX.test(label),
+    };
+  });
+  return { devices, env };
+}
+
 /**
- * Always-permissive microphone acquisition helper for PC, Chrome, Edge, Samsung DeX / USB audio,
- * falling back cleanly across relaxed constraints and enumerated audio inputs without permission gates.
+ * Always-permissive microphone acquisition helper for Windows 11 PC (Apollo Twin USB +48V / D:\SongwriterAI)
+ * and Samsung Galaxy S9 in Samsung DeX / Brave Beta (Phone Microphone), falling back cleanly with zero locks.
  */
-export async function acquirePermissiveMicStream(): Promise<{ stream: MediaStream; isFallbackCarrier?: boolean }> {
+export async function acquirePermissiveMicStream(preferredDeviceId?: string): Promise<{
+  stream: MediaStream;
+  isFallbackCarrier?: boolean;
+  sourceLabel?: string;
+  env?: CaptureEnvironmentProfile;
+}> {
   const legacyGetUserMedia =
     (navigator as unknown as { getUserMedia?: Function; webkitGetUserMedia?: Function; mozGetUserMedia?: Function })
       .getUserMedia ||
@@ -515,129 +956,439 @@ export async function acquirePermissiveMicStream(): Promise<{ stream: MediaStrea
     return null;
   };
 
-  // Strategy 1: Studio uncompressed stereo mic capture
+  const hasLiveAudio = (s: MediaStream | null): s is MediaStream =>
+    Boolean(s && s.getAudioTracks().some((t) => t.readyState === 'live'));
+
+  const stopStream = (s: MediaStream | null) => {
+    if (!s) return;
+    s.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
+  };
+
+  let { devices, env } = await listAudioInputDevices();
+
+  // If browser hasn't unlocked audioinput labels yet (common on first click), unlock once cleanly
+  // so Apollo Twin USB on Windows PC or Phone Mic on Galaxy S9 DeX is discovered immediately.
+  const labelsWereLocked = devices.length === 0 || devices.every((d) => !d.label || /^Audio Input \d+$/i.test(d.label));
+  let preUnlockedStream: MediaStream | null = null;
+  if (labelsWereLocked && !preferredDeviceId) {
+    preUnlockedStream = await tryGUM({ audio: true });
+    if (hasLiveAudio(preUnlockedStream)) {
+      const refreshed = await listAudioInputDevices();
+      devices = refreshed.devices;
+      env = refreshed.env;
+    }
+  }
+
+  // If user selected a specific input device explicitly, try that exact hardware first
+  if (preferredDeviceId) {
+    stopStream(preUnlockedStream);
+    const exactStream =
+      (await tryGUM({
+        audio: {
+          deviceId: { ideal: preferredDeviceId },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      })) || (await tryGUM({ audio: { deviceId: { ideal: preferredDeviceId } } }));
+    if (hasLiveAudio(exactStream)) {
+      return {
+        stream: exactStream,
+        sourceLabel: exactStream.getAudioTracks()[0]?.label || 'Selected Input',
+        env,
+      };
+    }
+  }
+
+  // Phone / Samsung DeX (Galaxy S9 + Brave Beta): use phone mic directly with Android HAL-compatible constraints
+  if (env.isPhoneOrDeX) {
+    const phoneInput =
+      devices.find((d) => !d.isLoopback && d.isPhoneMic && d.deviceId) ||
+      devices.find((d) => !d.isLoopback && d.deviceId);
+    const phoneCandidates: MediaStreamConstraints[] = [
+      ...(phoneInput
+        ? [
+            {
+              audio: {
+                deviceId: { ideal: phoneInput.deviceId },
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              },
+            },
+            { audio: { deviceId: { ideal: phoneInput.deviceId } } },
+          ]
+        : []),
+      {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      },
+      { audio: true },
+    ];
+    for (const c of phoneCandidates) {
+      const s = await tryGUM(c);
+      if (hasLiveAudio(s)) {
+        stopStream(preUnlockedStream);
+        const trackLabel = s.getAudioTracks()[0]?.label || phoneInput?.label || 'Phone Microphone';
+        return {
+          stream: s,
+          sourceLabel: env.isSamsungDeX ? `Phone Mic (Samsung DeX): ${trackLabel}` : `Phone Mic: ${trackLabel}`,
+          env,
+        };
+      }
+    }
+    if (hasLiveAudio(preUnlockedStream)) {
+      const trackLabel = preUnlockedStream.getAudioTracks()[0]?.label || 'Phone Microphone';
+      return {
+        stream: preUnlockedStream,
+        sourceLabel: env.isSamsungDeX ? `Phone Mic (Samsung DeX): ${trackLabel}` : `Phone Mic: ${trackLabel}`,
+        env,
+      };
+    }
+  }
+
+  // Windows PC (Apollo Twin USB +48V / D:\SongwriterAI) or Desktop browser:
+  // Prefer Pro USB Audio Interface (Apollo Twin USB, UAD, Focusrite, etc.) over built-in/webcam mics when available
+  const proUsb = devices.find((d) => d.isProInterface && !d.isLoopback && d.deviceId);
+  if (proUsb) {
+    const proCandidates: MediaStreamConstraints[] = [
+      {
+        audio: {
+          deviceId: { ideal: proUsb.deviceId },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 },
+        },
+      },
+      {
+        audio: {
+          deviceId: { ideal: proUsb.deviceId },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      },
+      { audio: { deviceId: { ideal: proUsb.deviceId } } },
+    ];
+    for (const c of proCandidates) {
+      const s = await tryGUM(c);
+      if (hasLiveAudio(s)) {
+        stopStream(preUnlockedStream);
+        return {
+          stream: s,
+          sourceLabel: s.getAudioTracks()[0]?.label || proUsb.label || 'Audio Interface',
+          env,
+        };
+      }
+    }
+  }
+
+  // Studio uncompressed stereo mic capture (Windows/USB default interface without hard-locking sample rate)
   let stream = await tryGUM({
     audio: {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
       channelCount: { ideal: 2 },
-      sampleRate: { ideal: 48000 },
     },
   });
-  if (stream && stream.getAudioTracks().length > 0) return { stream };
+  if (hasLiveAudio(stream)) {
+    stopStream(preUnlockedStream);
+    return { stream, sourceLabel: stream.getAudioTracks()[0]?.label || 'Studio Mic (Stereo)', env };
+  }
 
-  // Strategy 2: Relaxed processing constraints (crucial for Samsung DeX / Android / Bluetooth HFP mics)
+  // Mono raw uncompressed capture
   stream = await tryGUM({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+    },
   });
-  if (stream && stream.getAudioTracks().length > 0) return { stream };
+  if (hasLiveAudio(stream)) {
+    stopStream(preUnlockedStream);
+    return { stream, sourceLabel: stream.getAudioTracks()[0]?.label || 'Studio Mic (Mono)', env };
+  }
 
-  // Strategy 3: Bare permissive audio: true
-  stream = await tryGUM({ audio: true });
-  if (stream && stream.getAudioTracks().length > 0) return { stream };
-
-  // Strategy 4: Enumerate all connected audioinput devices (USB phone mic, DeX audio, Stereo Mix, etc.)
-  try {
-    const devs = await navigator.mediaDevices?.enumerateDevices?.();
-    const audioInputs = (devs || []).filter((d) => d.kind === 'audioinput' && d.deviceId);
-    for (const dev of audioInputs) {
-      const devStream = await tryGUM({ audio: { deviceId: { ideal: dev.deviceId } } });
-      if (devStream && devStream.getAudioTracks().length > 0) return { stream: devStream };
+  // Bare permissive audio: true (or reuse preUnlockedStream)
+  stream = hasLiveAudio(preUnlockedStream) ? preUnlockedStream : await tryGUM({ audio: true });
+  if (hasLiveAudio(stream)) {
+    const refreshed = await listAudioInputDevices();
+    env = refreshed.env;
+    if (env.isWindowsPc) {
+      const unlockedPro = refreshed.devices.find((d) => d.isProInterface && !d.isLoopback && d.deviceId);
+      const curLabel = stream.getAudioTracks()[0]?.label || '';
+      if (unlockedPro && !PRO_INTERFACE_RX.test(curLabel)) {
+        const better = await tryGUM({
+          audio: {
+            deviceId: { ideal: unlockedPro.deviceId },
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+        if (hasLiveAudio(better)) {
+          stopStream(stream);
+          return {
+            stream: better,
+            sourceLabel: better.getAudioTracks()[0]?.label || unlockedPro.label,
+            env,
+          };
+        }
+      }
     }
-  } catch {}
+    return { stream, sourceLabel: stream.getAudioTracks()[0]?.label || 'Device Microphone', env };
+  }
 
-  // Strategy 5: Capture active in-app audio output or carrier WebAudio destination so recording never blocks
-  const fallbackStream = buildInternalAudioCaptureFallbackStream();
-  return { stream: fallbackStream, isFallbackCarrier: true };
+  // Enumerate all connected audioinput devices
+  for (const dev of devices) {
+    if (!dev.deviceId) continue;
+    const devStream = await tryGUM({ audio: { deviceId: { ideal: dev.deviceId } } });
+    if (hasLiveAudio(devStream)) {
+      return {
+        stream: devStream,
+        sourceLabel: dev.label || devStream.getAudioTracks()[0]?.label || 'External Audio Input',
+        env,
+      };
+    }
+  }
+
+  // Strategy 5: Internal WebAudio bus fallback (never locks UI when hardware mic is absent in sandbox)
+  const fallbackStream = await buildInternalAudioCaptureFallbackStream(null, false);
+  return {
+    stream: fallbackStream.stream,
+    isFallbackCarrier: true,
+    sourceLabel: env.isPhoneOrDeX
+      ? 'Phone Mic Bus Active (grant browser mic access once if muted)'
+      : 'PC Audio Input Bus Active (no hardware mic signal detected)',
+    env,
+  };
+}
+
+/**
+ * Attach any MediaStream video tracks to an invisible muted consumer so Chromium/Android MediaProjection
+ * keeps pumping paired system/screen audio without ever tearing down the track, while pausing desktop CPU work.
+ */
+export function keepScreenVideoAliveHeadless(stream: MediaStream, isPhoneOrDeX: boolean): () => void {
+  const videoTracks = stream.getVideoTracks();
+  if (!videoTracks.length) return () => {};
+  let videoEl: HTMLVideoElement | null = null;
+  if (typeof document !== 'undefined') {
+    try {
+      videoEl = document.createElement('video');
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.setAttribute('aria-hidden', 'true');
+      videoEl.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;bottom:0;right:0;z-index:-1;';
+      videoEl.srcObject = new MediaStream(videoTracks);
+      document.body.appendChild(videoEl);
+      videoEl.play().catch(() => {});
+    } catch {}
+  }
+  if (!isPhoneOrDeX) {
+    videoTracks.forEach((vt) => {
+      try {
+        vt.enabled = false;
+      } catch {}
+    });
+  }
+  return () => {
+    if (videoEl) {
+      try {
+        videoEl.pause();
+        videoEl.srcObject = null;
+        videoEl.remove();
+      } catch {}
+      videoEl = null;
+    }
+  };
 }
 
 /**
  * Always-permissive Screen Recording Audio Only capture helper:
- * tries full system/tab display audio first (stopping video tracks immediately), then falls back to
- * Stereo Mix / Loopback inputs or active in-app audio stream capture so capture never locks out.
+ * - On Windows PC (D:\SongwriterAI / desktop): captures ONLY PC screen/tab/system audio + Stereo Mix / WASAPI Loopback.
+ * - On Samsung Galaxy S9 + Samsung DeX / Brave Beta: invokes getDisplayMedia IMMEDIATELY on the synchronous user gesture
+ *   before any await (preserving transient user activation) and keeps the paired video track alive cleanly via headless sink.
+ * - NEVER falls back to the phone/PC microphone (that belongs strictly to Mic Record mode).
  */
-export async function acquirePermissiveScreenAudioStream(): Promise<{
+export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContext | null): Promise<{
   stream: MediaStream;
   isFallbackCarrier?: boolean;
+  sourceLabel?: string;
+  env?: CaptureEnvironmentProfile;
+  releaseVideoSink?: () => void;
 }> {
-  const stopVideoTracks = (s: MediaStream) => {
-    s.getVideoTracks().forEach((vt) => {
-      try {
-        vt.stop();
-      } catch {}
-    });
-  };
+  // IMPORTANT: Inspect environment SYNCHRONOUSLY before any `await` so Brave Beta / Android DeX / Chromium
+  // never loses transient user-activation before navigator.mediaDevices.getDisplayMedia(...) is called!
+  let env = detectCaptureEnvironment([]);
 
   if (navigator.mediaDevices?.getDisplayMedia) {
-    const candidates: Array<Record<string, unknown>> = [
+    const desktopCandidates: Array<Record<string, unknown>> = [
+      {
+        video: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          suppressLocalAudioPlayback: false,
+        },
+        systemAudio: 'include',
+        surfaceSwitching: 'include',
+      },
       {
         video: true,
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-        systemAudio: 'include',
-        surfaceSwitching: 'include',
       },
       { video: true, audio: true },
       { audio: true },
     ];
+    const phoneDeXCandidates: Array<Record<string, unknown>> = [
+      {
+        video: { frameRate: { ideal: 10, max: 15 } },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          suppressLocalAudioPlayback: false,
+        },
+        systemAudio: 'include',
+      },
+      { video: true, audio: true },
+      { audio: true },
+    ];
+
+    const candidates = env.isPhoneOrDeX ? phoneDeXCandidates : desktopCandidates;
     for (const opts of candidates) {
       try {
         const displayStream = await navigator.mediaDevices.getDisplayMedia(opts as MediaStreamConstraints);
-        stopVideoTracks(displayStream);
-        if (displayStream.getAudioTracks().length > 0) {
-          return { stream: displayStream };
+        if (displayStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+          const releaseVideoSink = keepScreenVideoAliveHeadless(displayStream, env.isPhoneOrDeX);
+          return {
+            stream: displayStream,
+            sourceLabel: env.isSamsungDeX
+              ? `DeX / Screen Audio: ${displayStream.getAudioTracks()[0]?.label || 'System Audio'}`
+              : env.isWindowsPc
+              ? `PC Screen Audio: ${displayStream.getAudioTracks()[0]?.label || 'System Audio'}`
+              : displayStream.getAudioTracks()[0]?.label || 'Screen / System Audio',
+            env,
+            releaseVideoSink,
+          };
         }
-      } catch {
-        // Continue to next permissive capture path cleanly
+        displayStream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+      } catch (err) {
+        // If user explicitly cancelled the OS picker, don't keep popping repeated pickers
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          break;
+        }
       }
     }
   }
 
-  // Fallback 1: Any OS loopback / Stereo Mix / Virtual Audio Cable device exposed as audioinput
-  try {
-    const devs = await navigator.mediaDevices?.enumerateDevices?.();
-    const audioInputs = (devs || []).filter((d) => d.kind === 'audioinput');
-    const loopbackPreferred = audioInputs.sort((a, b) => {
-      const rx = /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal/i;
-      return (rx.test(b.label) ? 1 : 0) - (rx.test(a.label) ? 1 : 0);
-    });
-    for (const dev of loopbackPreferred) {
-      try {
-        const s = await navigator.mediaDevices.getUserMedia({
-          audio: dev.deviceId
-            ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-            : true,
-        });
-        if (s && s.getAudioTracks().length > 0) return { stream: s };
-      } catch {}
-    }
-  } catch {}
+  // Only enumerate existing loopback devices AFTER getDisplayMedia attempt — never request mic input here!
+  const listed = await listAudioInputDevices();
+  const devices = listed.devices;
+  env = listed.env;
 
-  // Fallback 2: Capture active in-app audio playback elements / default permissive audio carrier
-  try {
-    if (navigator.mediaDevices?.getUserMedia) {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (s && s.getAudioTracks().length > 0) return { stream: s };
-    }
-  } catch {}
+  // Fallback 1: Dedicated OS Loopback / Stereo Mix / Virtual Audio Cable / Remote Submix ONLY (strictly exclude mics)
+  const loopbackOnly = devices.filter((d) => d.isLoopback && !d.isPhoneMic);
+  for (const dev of loopbackOnly) {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: dev.deviceId
+          ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+          : true,
+      });
+      if (s && s.getAudioTracks().some((t) => t.readyState === 'live')) {
+        return {
+          stream: s,
+          sourceLabel: env.isWindowsPc ? `PC Loopback: ${dev.label}` : dev.label || 'System Loopback',
+          env,
+        };
+      }
+    } catch {}
+  }
 
-  return { stream: buildInternalAudioCaptureFallbackStream(), isFallbackCarrier: true };
+  // Fallback 2: Internal WebAudio / HTML5 <audio> direct digital capture bus ONLY — allowAcousticFallbackPickup is strictly FALSE
+  // so Screen Record Audio NEVER records the phone or PC hardware microphone!
+  const fallback = await buildInternalAudioCaptureFallbackStream(targetCtx || null, false);
+  return {
+    stream: fallback.stream,
+    isFallbackCarrier: !fallback.hasAudioSource,
+    releaseVideoSink: fallback.cleanup,
+    sourceLabel: fallback.hasAudioSource
+      ? fallback.description
+      : env.isSamsungDeX
+      ? 'Select a screen/tab and check "Share audio" in the DeX screen picker (mic excluded)'
+      : 'Select a screen/tab and check "Also share system/tab audio" (mic excluded)',
+    env,
+  };
 }
 
-function buildInternalAudioCaptureFallbackStream(): MediaStream {
+async function buildInternalAudioCaptureFallbackStream(
+  sharedCtx: AudioContext | null,
+  allowAcousticFallbackPickup: boolean
+): Promise<{ stream: MediaStream; hasAudioSource: boolean; description: string; cleanup: () => void }> {
   const AudioCtx =
     typeof window !== 'undefined'
       ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       : undefined;
   if (!AudioCtx) {
-    return typeof MediaStream !== 'undefined' ? new MediaStream() : ({} as MediaStream);
+    return {
+      stream: typeof MediaStream !== 'undefined' ? new MediaStream() : ({} as MediaStream),
+      hasAudioSource: false,
+      description: '',
+      cleanup: () => {},
+    };
   }
-  const ctx = new AudioCtx();
+  const ownsCtx = !sharedCtx;
+  const ctx = sharedCtx || new AudioCtx();
+  ctx.resume?.().catch(() => {});
   const dest = ctx.createMediaStreamDestination();
-  // Bridge any active playing <audio> tags into the capture bus without audible interruption
+  const cleanupFns: Array<() => void> = [];
+  let activeInAppAudioCount = 0;
+
+  if (typeof window !== 'undefined') {
+    const winAny = window as unknown as {
+      __songwriterCaptureMix?: (targetCtx: AudioContext) => MediaStream | null;
+    };
+    if (typeof winAny.__songwriterCaptureMix === 'function') {
+      try {
+        const tapStream = winAny.__songwriterCaptureMix(ctx);
+        if (tapStream && tapStream.getAudioTracks().length > 0) {
+          const tapSrc = ctx.createMediaStreamSource(tapStream);
+          tapSrc.connect(dest);
+          activeInAppAudioCount++;
+          cleanupFns.push(() => {
+            try {
+              tapSrc.disconnect();
+            } catch {}
+          });
+        }
+      } catch {}
+    }
+  }
+
   if (typeof document !== 'undefined') {
-    const els = Array.from(document.querySelectorAll('audio'));
+    const els = Array.from(document.querySelectorAll('audio, video')) as HTMLMediaElement[];
     for (const el of els) {
+      if (el.muted && el.style.opacity === '0') continue;
+      if (!el.paused && !el.ended) {
+        activeInAppAudioCount++;
+      }
       try {
         const captureFn =
           (el as HTMLMediaElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream })
@@ -648,19 +1399,129 @@ function buildInternalAudioCaptureFallbackStream(): MediaStream {
           if (cap && cap.getAudioTracks().length > 0) {
             const src = ctx.createMediaStreamSource(cap);
             src.connect(dest);
+            cleanupFns.push(() => {
+              try {
+                src.disconnect();
+              } catch {}
+            });
           }
         }
       } catch {}
     }
   }
-  // Keep stream alive with zero-gain silent carrier so WebAudio MediaStreamSource receives frames
+
+  let usedMicPickup = false;
+  if (allowAcousticFallbackPickup && activeInAppAudioCount === 0 && navigator.mediaDevices?.getUserMedia) {
+    try {
+      const micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+      if (micStream && micStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+        const micSrc = ctx.createMediaStreamSource(micStream);
+        micSrc.connect(dest);
+        usedMicPickup = true;
+        cleanupFns.push(() => {
+          try {
+            micSrc.disconnect();
+          } catch {}
+          micStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {}
+          });
+        });
+      }
+    } catch {}
+  }
+
   const osc = ctx.createOscillator();
   const silent = ctx.createGain();
   silent.gain.value = 0;
   osc.connect(silent);
   silent.connect(dest);
   osc.start();
-  return dest.stream;
+
+  const cleanup = () => {
+    try {
+      osc.stop();
+      osc.disconnect();
+      silent.disconnect();
+    } catch {}
+    cleanupFns.forEach((fn) => {
+      try {
+        fn();
+      } catch {}
+    });
+    if (ownsCtx && ctx && typeof ctx.close === 'function') {
+      ctx.close().catch(() => {});
+    }
+  };
+
+  return {
+    stream: dest.stream,
+    hasAudioSource: activeInAppAudioCount > 0 || usedMicPickup,
+    description: usedMicPickup
+      ? 'Screen Audio (Live Speaker Pickup)'
+      : activeInAppAudioCount > 0
+      ? 'In-App Audio Bus Active (Direct Digital Capture)'
+      : '',
+    cleanup,
+  };
+}
+
+export interface CaptureDcFilterState {
+  prevIn: number[];
+  prevOut: number[];
+}
+
+export function createCaptureDcFilterState(): CaptureDcFilterState {
+  return { prevIn: [0, 0], prevOut: [0, 0] };
+}
+
+/**
+ * Apply transparent 1st-order DC-blocking filter + smooth soft-knee peak ceiling (prevents pops, clicks & digital clipping)
+ * and optional cosine fade-in at the very first samples of a take.
+ */
+export function sanitizeCaptureChunkInPlace(
+  channels: Float32Array[],
+  dcState: CaptureDcFilterState,
+  sampleRate = 48000,
+  applyFadeIn = false
+): void {
+  const dcCoeff = 0.996;
+  const knee = 0.9;
+  const ceiling = 0.985;
+  const headroom = ceiling - knee;
+  const fadeSamples = applyFadeIn ? Math.min(channels[0]?.length || 0, Math.round(sampleRate * 0.006)) : 0;
+
+  for (let ch = 0; ch < channels.length; ch++) {
+    const arr = channels[ch];
+    if (!arr) continue;
+    let xPrev = dcState.prevIn[ch] ?? 0;
+    let yPrev = dcState.prevOut[ch] ?? 0;
+    for (let i = 0; i < arr.length; i++) {
+      let x = arr[i];
+      if (!Number.isFinite(x)) x = 0;
+      const yDc = x - xPrev + dcCoeff * yPrev;
+      xPrev = x;
+      yPrev = yDc;
+
+      // Soft-knee saturation above 0.90 so peaks asymptotically approach 0.985 without flat digital clipping
+      let out = yDc;
+      const abs = out < 0 ? -out : out;
+      if (abs > knee) {
+        const excess = abs - knee;
+        const compressed = knee + headroom * Math.tanh(excess / headroom);
+        out = out < 0 ? -compressed : compressed;
+      }
+      if (fadeSamples > 1 && i < fadeSamples) {
+        out *= 0.5 * (1 - Math.cos((Math.PI * i) / (fadeSamples - 1)));
+      }
+      arr[i] = out;
+    }
+    dcState.prevIn[ch] = xPrev;
+    dcState.prevOut[ch] = yPrev;
+  }
 }
 
 /**
@@ -794,6 +1655,57 @@ export function computeWaveformEnvelope(
     out[b] = Math.min(1, peak);
   }
   return out;
+}
+
+/**
+ * Coalesce a list of incoming PCM chunks into target channels in a single linear pass at insertStartSample.
+ */
+export function coalesceRecordedChunks(
+  baseChannels: Float32Array[],
+  chunkQueue: Float32Array[][],
+  insertStartSample: number,
+  maxSamples: number
+): { channels: Float32Array[]; nextInsertSample: number; totalSamples: number } {
+  let queueLen = 0;
+  let maxCh = baseChannels.length || 1;
+  for (let i = 0; i < chunkQueue.length; i++) {
+    const chunk = chunkQueue[i];
+    if (!chunk || !chunk[0]) continue;
+    queueLen += chunk[0].length;
+    if (chunk.length > maxCh) maxCh = chunk.length;
+  }
+  const numCh = Math.max(1, Math.min(2, maxCh));
+  const safeInsert = Math.max(0, Math.min(maxSamples, Math.floor(insertStartSample)));
+  const avail = Math.max(0, maxSamples - safeInsert);
+  const copyTotal = Math.min(queueLen, avail);
+  const existingLen = baseChannels[0]?.length || 0;
+  const newTotal = Math.max(existingLen, safeInsert + copyTotal);
+
+  const outChannels: Float32Array[] = [];
+  for (let ch = 0; ch < numCh; ch++) {
+    const srcExisting = baseChannels[ch] || baseChannels[0];
+    const dst = new Float32Array(newTotal);
+    if (srcExisting && existingLen > 0) {
+      dst.set(srcExisting.subarray(0, existingLen), 0);
+    }
+    let writePos = safeInsert;
+    let remaining = copyTotal;
+    for (let i = 0; i < chunkQueue.length && remaining > 0; i++) {
+      const chunk = chunkQueue[i];
+      const src = chunk[ch] || chunk[0];
+      if (!src || src.length === 0) continue;
+      const n = Math.min(src.length, remaining);
+      dst.set(src.subarray(0, n), writePos);
+      writePos += n;
+      remaining -= n;
+    }
+    outChannels.push(dst);
+  }
+  return {
+    channels: outChannels,
+    nextInsertSample: safeInsert + copyTotal,
+    totalSamples: newTotal,
+  };
 }
 
 /**

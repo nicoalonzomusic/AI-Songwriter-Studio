@@ -1,7 +1,9 @@
 {
   "name": "Remix AI Songwriter Studio",
   "description": "Offline Windows AI songwriting assistant builder, Milestone 1 USB bundle exporter, and honest diagnostics companion.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "microphone"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
