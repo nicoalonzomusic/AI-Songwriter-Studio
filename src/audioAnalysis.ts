@@ -1150,7 +1150,8 @@ export function computeBpmGridOriginFromOnsets(
 export function extractDetailedWaveformFromAudioBuffer(
   buffer: AudioBuffer,
   overviewBars = 480,
-  bpmHint?: number | null
+  bpmHint?: number | null,
+  options?: { skipOnsetGrid?: boolean }
 ): DetailedWaveformData {
   const safeBars = Math.max(64, Math.min(1200, Math.round(overviewBars)));
   const totalSamples = buffer.length || 0;
@@ -1281,18 +1282,28 @@ export function extractDetailedWaveformFromAudioBuffer(
     highBand[b] = Math.min(1, highBand[b] / maxHigh);
   }
 
-  const monoFull = new Float32Array(totalSamples);
-  if (c1) {
-    for (let i = 0; i < totalSamples; i++) monoFull[i] = 0.5 * (c0[i] + c1[i]);
-  } else {
-    monoFull.set(c0);
-  }
+  const emptyEnv = new Float32Array(0) as Float32Array;
+  let kickOnsetEnv: Float32Array = emptyEnv;
+  let snareOnsetEnv: Float32Array = emptyEnv;
+  let onsetRateHz = 200;
+  let downbeatOffsetSec = 0;
 
-  const { kickOnsetEnv, snareOnsetEnv, onsetRateHz } = buildOnsetEnvelopesForGrid(monoFull, sampleRate);
-  const downbeatOffsetSec =
-    bpmHint && Number.isFinite(bpmHint) && bpmHint > 0
-      ? computeBpmGridOriginFromOnsets(kickOnsetEnv, snareOnsetEnv, onsetRateHz, bpmHint, durationSec)
-      : 0;
+  if (!options?.skipOnsetGrid) {
+    const monoFull = new Float32Array(totalSamples);
+    if (c1) {
+      for (let i = 0; i < totalSamples; i++) monoFull[i] = 0.5 * (c0[i] + c1[i]);
+    } else {
+      monoFull.set(c0);
+    }
+    const envRes = buildOnsetEnvelopesForGrid(monoFull, sampleRate);
+    kickOnsetEnv = envRes.kickOnsetEnv;
+    snareOnsetEnv = envRes.snareOnsetEnv;
+    onsetRateHz = envRes.onsetRateHz;
+    downbeatOffsetSec =
+      bpmHint && Number.isFinite(bpmHint) && bpmHint > 0
+        ? computeBpmGridOriginFromOnsets(kickOnsetEnv, snareOnsetEnv, onsetRateHz, bpmHint, durationSec)
+        : 0;
+  }
 
   return {
     channels,
@@ -1317,7 +1328,8 @@ export function extractDetailedWaveformFromAudioBuffer(
 export async function extractDetailedWaveformFromFile(
   file: File | Blob,
   overviewBars = 480,
-  bpmHint?: number | null
+  bpmHint?: number | null,
+  options?: { skipOnsetGrid?: boolean }
 ): Promise<DetailedWaveformData | null> {
   const AudioCtx =
     typeof window !== 'undefined'
@@ -1329,7 +1341,7 @@ export async function extractDetailedWaveformFromFile(
     const buf = await file.arrayBuffer();
     ctx = new AudioCtx();
     const decoded = await ctx.decodeAudioData(buf);
-    return extractDetailedWaveformFromAudioBuffer(decoded, overviewBars, bpmHint);
+    return extractDetailedWaveformFromAudioBuffer(decoded, overviewBars, bpmHint, options);
   } catch {
     return null;
   } finally {
@@ -1434,6 +1446,100 @@ export function computeBpmGridLines(
   }
   return lines;
 }
+
+export interface BarBeatCoordinate {
+  barNumber: number;
+  beatNumber: number;
+  subdivisionFraction: number;
+  totalBeatsFromOrigin: number;
+}
+
+export function computeBarBeatCoordinate(
+  timeSec: number,
+  bpm: number,
+  gridOriginSec = 0
+): BarBeatCoordinate | null {
+  if (!Number.isFinite(timeSec) || !Number.isFinite(bpm) || bpm <= 0) return null;
+  const origin = Number.isFinite(gridOriginSec) ? gridOriginSec : 0;
+  const beatSec = 60 / bpm;
+  const totalBeats = (timeSec - origin) / beatSec;
+  const snappedQuarter = Math.round(totalBeats * 4) / 4;
+  const flooredBeat = Math.floor(snappedQuarter + 1e-6);
+  const barRaw = Math.floor(flooredBeat / 4);
+  const barNumber = barRaw >= 0 ? barRaw + 1 : barRaw;
+  const beatInBar = (((flooredBeat % 4) + 4) % 4) + 1;
+  const subFrac = Number((snappedQuarter - flooredBeat).toFixed(2));
+  return {
+    barNumber,
+    beatNumber: beatInBar,
+    subdivisionFraction: subFrac,
+    totalBeatsFromOrigin: Number(totalBeats.toFixed(3)),
+  };
+}
+
+export function formatBarBeatLabel(
+  timeSec: number,
+  bpm: number,
+  gridOriginSec = 0
+): string {
+  const coord = computeBarBeatCoordinate(timeSec, bpm, gridOriginSec);
+  if (!coord) return '';
+  if (Math.abs(coord.subdivisionFraction) >= 0.12) {
+    const pct = Math.round(coord.subdivisionFraction * 100);
+    return `Bar ${coord.barNumber} | Beat ${coord.beatNumber}+${pct}%`;
+  }
+  return `Bar ${coord.barNumber} | Beat ${coord.beatNumber}`;
+}
+
+export function summarizeWaveformContour(
+  waveformData: DetailedWaveformData | null,
+  durationSec: number,
+  bpm: number | null,
+  gridOriginSec = 0
+): string {
+  if (!waveformData || !waveformData.overviewBars || waveformData.durationSec <= 0) {
+    return '';
+  }
+  const dur = Math.max(0.1, durationSec || waveformData.durationSec);
+  const nBars = waveformData.overviewBars;
+  const slices = Math.min(16, Math.max(4, Math.round(dur / 10)));
+  const fmt = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+  const parts: string[] = [];
+  for (let i = 0; i < slices; i++) {
+    const idx0 = Math.floor((i / slices) * nBars);
+    const idx1 = Math.max(idx0 + 1, Math.floor(((i + 1) / slices) * nBars));
+    let pkSum = 0;
+    let lowSum = 0;
+    let hiSum = 0;
+    let cnt = 0;
+    for (let k = idx0; k < idx1 && k < nBars; k++) {
+      const pk = waveformData.peaksR
+        ? Math.max(waveformData.peaksL[k] || 0, waveformData.peaksR[k] || 0)
+        : waveformData.peaksL[k] || 0;
+      pkSum += pk;
+      lowSum += waveformData.lowBand[k] || 0;
+      hiSum += waveformData.highBand[k] || 0;
+      cnt++;
+    }
+    const avgPk = cnt ? pkSum / cnt : 0;
+    const avgLow = cnt ? lowSum / cnt : 0;
+    const avgHi = cnt ? hiSum / cnt : 0;
+    const tMid = ((i + 0.5) / slices) * dur;
+    const tStart = (i / slices) * dur;
+    const tEnd = ((i + 1) / slices) * dur;
+    const levelTag =
+      avgPk < 0.12 ? 'quiet/intro' : avgPk < 0.38 ? 'sparse/verse' : avgPk < 0.68 ? 'groove/build' : 'full/drop';
+    const drumTag = avgLow > 0.55 && avgHi > 0.45 ? 'drums+bass' : avgLow > 0.5 ? 'sub/kick' : avgHi > 0.45 ? 'hats/top' : 'melodic';
+    const barTag = bpm && bpm > 0 ? ` (${formatBarBeatLabel(tMid, bpm, gridOriginSec)})` : '';
+    parts.push(`${fmt(tStart)}-${fmt(tEnd)}${barTag}: ${levelTag}/${drumTag}`);
+  }
+  return `${waveformData.isStereo ? 'Stereo' : 'Mono'} ${waveformData.sampleRate}Hz · ` + parts.join(' | ');
+}
+
 
 
 

@@ -1,5 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Grid, Minus, Pause, Play, Plus, RotateCcw, Trash2, Volume2, X } from 'lucide-react';
+import {
+  ChevronDown,
+  Flag,
+  FolderOpen,
+  Grid,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  Power,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
 import {
   BPM_GRID_DIVISIONS,
   BpmGridDivision,
@@ -7,6 +22,16 @@ import {
   computeBpmGridLines,
   snapTimeToBpmGrid,
 } from './audioAnalysis';
+import {
+  AudioPluginDescriptor,
+  AudioPluginSlotParams,
+  AudioPluginSlotState,
+  BUILTIN_PRO_TOOLS_PLUGINS,
+  BuiltPluginGraph,
+  INSERT_SLOT_LABELS,
+  buildWebAudioInsertChain,
+  defaultParamsForEngine,
+} from './audioPlugins';
 
 export interface MainInstrumentalMarker {
   id: string;
@@ -358,26 +383,26 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         ctx.moveTo(x, 0);
         ctx.lineTo(x, h);
         if (gl.isBar) {
-          ctx.strokeStyle = 'rgba(244, 243, 239, 0.32)';
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.85)';
+          ctx.lineWidth = effZoom > 2 ? 1.5 : 1;
         } else if (gl.isBeat) {
-          ctx.strokeStyle = 'rgba(244, 243, 239, 0.14)';
+          ctx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.68)' : 'rgba(255, 255, 255, 0.52)';
           ctx.lineWidth = 1;
         } else {
-          ctx.strokeStyle = 'rgba(244, 243, 239, 0.06)';
-          ctx.lineWidth = 0.75;
+          ctx.strokeStyle = effZoom > 2 ? 'rgba(255, 255, 255, 0.38)' : 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = 0.8;
         }
         ctx.stroke();
 
         if (w > 220) {
           if (gl.isBar && x - lastBarLabelX >= 26) {
-            ctx.fillStyle = 'rgba(244, 244, 245, 0.72)';
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
             ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
             ctx.fillText(String(gl.barNumber), x + 3, 10);
             lastBarLabelX = x;
             lastBeatLabelX = x;
           } else if (gl.isBeat && x - lastBeatLabelX >= 34 && x - lastBarLabelX >= 28) {
-            ctx.fillStyle = 'rgba(161, 161, 170, 0.5)';
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
             ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
             ctx.fillText(`${gl.barNumber}|${gl.beatNumber}`, x + 3, 10);
             lastBeatLabelX = x;
@@ -1537,5 +1562,976 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
     </div>
   );
 };
+
+interface AudioReferenceFullscreenModalProps {
+  open: boolean;
+  audioName: string;
+  audioUrl: string | null;
+  initialDuration: number;
+  peaks: number[];
+  waveformData?: DetailedWaveformData | null;
+  estimatedBpm?: number | null;
+  estimatedKey?: string;
+  pluginSlots: AudioPluginSlotState[];
+  installedPlugins: AudioPluginDescriptor[];
+  browserPlugins: AudioPluginDescriptor[];
+  onChangePluginSlots: (nextSlots: AudioPluginSlotState[]) => void;
+  onImportPluginFolderFiles: (files: FileList) => void;
+  onRefreshInstalledPlugins?: () => void;
+  onClose: () => void;
+}
+
+export const AudioReferenceFullscreenModal: React.FC<AudioReferenceFullscreenModalProps> = ({
+  open,
+  audioName,
+  audioUrl,
+  initialDuration,
+  peaks,
+  waveformData = null,
+  estimatedBpm = null,
+  estimatedKey = '',
+  pluginSlots,
+  installedPlugins,
+  browserPlugins,
+  onChangePluginSlots,
+  onImportPluginFolderFiles,
+  onRefreshInstalledPlugins,
+  onClose,
+}) => {
+  const [zoom, setZoom] = useState<number>(1);
+  const [viewStartSec, setViewStartSec] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [duration, setDuration] = useState<number>(initialDuration || waveformData?.durationSec || 0);
+  const [volume, setVolume] = useState<number>(0.92);
+  const [loopActive, setLoopActive] = useState<boolean>(false);
+  const [pickerSlotIdx, setPickerSlotIdx] = useState<number | null>(null);
+  const [editingSlotIdx, setEditingSlotIdx] = useState<number | null>(null);
+  const [pluginSearch, setPluginSearch] = useState<string>('');
+
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const limiterNodeRef = useRef<DynamicsCompressorNode | null>(null);
+  const pluginGraphRef = useRef<BuiltPluginGraph | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const loopRef = useRef(loopActive);
+  loopRef.current = loopActive;
+
+  // Deduplicate available plugins across browser folder, OS scan, and Pro Tools Stock Inserts
+  const combinedCatalog = useMemo(() => {
+    const map = new Map<string, AudioPluginDescriptor>();
+    for (const p of browserPlugins) map.set(`${p.format}:${p.name.toLowerCase()}`, p);
+    for (const p of installedPlugins) {
+      const k = `${p.format}:${p.name.toLowerCase()}`;
+      if (!map.has(k)) map.set(k, p);
+    }
+    for (const p of BUILTIN_PRO_TOOLS_PLUGINS) {
+      map.set(`${p.format}:${p.name.toLowerCase()}`, p);
+    }
+    return Array.from(map.values());
+  }, [browserPlugins, installedPlugins]);
+
+  const filteredComputerPlugins = useMemo(() => {
+    const q = pluginSearch.trim().toLowerCase();
+    return combinedCatalog
+      .filter((p) => p.source !== 'builtin')
+      .filter((p) => !q || p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.vendor.toLowerCase().includes(q));
+  }, [combinedCatalog, pluginSearch]);
+
+  const filteredStockPlugins = useMemo(() => {
+    const q = pluginSearch.trim().toLowerCase();
+    return combinedCatalog
+      .filter((p) => p.source === 'builtin')
+      .filter((p) => !q || p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q));
+  }, [combinedCatalog, pluginSearch]);
+
+  useEffect(() => {
+    if (!open) {
+      setZoom(1);
+      setViewStartSec(0);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setPickerSlotIdx(null);
+      setEditingSlotIdx(null);
+      setPluginSearch('');
+      if (audioElRef.current) {
+        try {
+          audioElRef.current.pause();
+          audioElRef.current.currentTime = 0;
+        } catch {}
+      }
+      return;
+    }
+    setDuration(initialDuration || waveformData?.durationSec || 0);
+  }, [open, audioUrl, initialDuration, waveformData?.durationSec]);
+
+  // Construct / hot-rebuild real-time Web Audio DSP chain when pluginSlots change
+  const rebuildInsertChain = (slotsToApply: AudioPluginSlotState[]) => {
+    const ctx = audioCtxRef.current;
+    const gainNode = gainNodeRef.current;
+    const limiterNode = limiterNodeRef.current;
+    if (!ctx || !gainNode || !limiterNode) return;
+    try {
+      gainNode.disconnect();
+    } catch {}
+    if (pluginGraphRef.current) {
+      pluginGraphRef.current.cleanup();
+      pluginGraphRef.current = null;
+    }
+    const graph = buildWebAudioInsertChain(ctx, slotsToApply, limiterNode);
+    gainNode.connect(graph.input);
+    pluginGraphRef.current = graph;
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    if (audioCtxRef.current && gainNodeRef.current && limiterNodeRef.current) {
+      rebuildInsertChain(pluginSlots);
+    }
+  }, [open, pluginSlots]);
+
+  useEffect(() => {
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = volume;
+    }
+    if (audioElRef.current) {
+      audioElRef.current.volume = 1;
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    return () => {
+      if (pluginGraphRef.current) {
+        pluginGraphRef.current.cleanup();
+        pluginGraphRef.current = null;
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      sourceNodeRef.current = null;
+      gainNodeRef.current = null;
+      limiterNodeRef.current = null;
+    };
+  }, []);
+
+  if (!open) return null;
+
+  const safeDur = Math.max(0.001, Number(duration || waveformData?.durationSec) || 0);
+  const maxZoom = computeProToolsMaxZoom(safeDur, waveformData?.sampleRate || 44100);
+  const effZoom = Math.max(1, Math.min(maxZoom, zoom));
+  const viewSpanSec = safeDur / effZoom;
+  const clampedStart = effZoom > 1 ? Math.max(0, Math.min(safeDur - viewSpanSec, viewStartSec)) : 0;
+  const viewEnd = clampedStart + viewSpanSec;
+  const showMs = effZoom > 1.02 && viewSpanSec < 12;
+
+  const ensureAudioGraph = async () => {
+    const el = audioElRef.current;
+    if (!el) return;
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!AudioCtx) return;
+
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      audioCtxRef.current = new AudioCtx({ latencyHint: 'interactive' });
+      sourceNodeRef.current = null;
+      gainNodeRef.current = null;
+      limiterNodeRef.current = null;
+      pluginGraphRef.current = null;
+    }
+    const ctx = audioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    if (!sourceNodeRef.current) {
+      sourceNodeRef.current = ctx.createMediaElementSource(el);
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = volume;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -0.2;
+      limiter.knee.value = 0.0;
+      limiter.ratio.value = 20.0;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.05;
+      sourceNodeRef.current.connect(gainNode);
+      limiter.connect(ctx.destination);
+      gainNodeRef.current = gainNode;
+      limiterNodeRef.current = limiter;
+      rebuildInsertChain(pluginSlots);
+    }
+  };
+
+  const handleTogglePlay = async () => {
+    const el = audioElRef.current;
+    if (!el || !audioUrl) return;
+    if (isPlaying) {
+      el.pause();
+      setIsPlaying(false);
+      return;
+    }
+    await ensureAudioGraph();
+    try {
+      await el.play();
+      setIsPlaying(true);
+    } catch {
+      setIsPlaying(false);
+    }
+  };
+
+  const handleSeek = (tSec: number) => {
+    const next = Math.max(0, Math.min(duration || safeDur, tSec));
+    setCurrentTime(next);
+    if (audioElRef.current) {
+      try {
+        audioElRef.current.currentTime = next;
+      } catch {}
+    }
+  };
+
+  const applyButtonZoom = (multiplier: number) => {
+    if (!audioUrl || safeDur <= 0) return;
+    let nextZoom = Math.max(1, Math.min(maxZoom, effZoom * multiplier));
+    if (nextZoom < 1.05) nextZoom = 1;
+    const anchor =
+      currentTime >= clampedStart && currentTime <= viewEnd ? currentTime : clampedStart + viewSpanSec * 0.5;
+    const nextSpan = safeDur / nextZoom;
+    const nextStart = nextZoom <= 1 ? 0 : Math.max(0, Math.min(safeDur - nextSpan, anchor - nextSpan * 0.5));
+    setZoom(Number(nextZoom.toFixed(4)));
+    setViewStartSec(nextStart);
+  };
+
+  const assignPluginToSlot = (slotIdx: number, descriptor: AudioPluginDescriptor) => {
+    const next = pluginSlots.map((s) =>
+      s.slotIndex === slotIdx
+        ? {
+            ...s,
+            plugin: descriptor,
+            bypassed: false,
+            params: defaultParamsForEngine(descriptor.engine),
+          }
+        : s
+    );
+    onChangePluginSlots(next);
+    setPickerSlotIdx(null);
+    setEditingSlotIdx(slotIdx);
+  };
+
+  const clearSlotPlugin = (slotIdx: number) => {
+    const next = pluginSlots.map((s) =>
+      s.slotIndex === slotIdx
+        ? {
+            ...s,
+            plugin: null,
+            bypassed: false,
+          }
+        : s
+    );
+    onChangePluginSlots(next);
+    if (editingSlotIdx === slotIdx) setEditingSlotIdx(null);
+    setPickerSlotIdx(null);
+  };
+
+  const toggleSlotBypass = (slotIdx: number) => {
+    const next = pluginSlots.map((s) =>
+      s.slotIndex === slotIdx ? { ...s, bypassed: !s.bypassed } : s
+    );
+    onChangePluginSlots(next);
+  };
+
+  const updateSlotParam = <K extends keyof AudioPluginSlotParams>(
+    slotIdx: number,
+    key: K,
+    value: AudioPluginSlotParams[K]
+  ) => {
+    const next = pluginSlots.map((s) =>
+      s.slotIndex === slotIdx
+        ? { ...s, params: { ...s.params, [key]: value } }
+        : s
+    );
+    onChangePluginSlots(next);
+  };
+
+  const editingSlot =
+    editingSlotIdx !== null ? pluginSlots.find((s) => s.slotIndex === editingSlotIdx && s.plugin) || null : null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[108] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-4 sm:p-6 select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Audio Reference Fullscreen Preview"
+    >
+      {/* Hidden audio playback element wired to Web Audio Plugin Inserts Rack */}
+      <audio
+        ref={audioElRef}
+        src={audioUrl || undefined}
+        loop={loopActive}
+        preload="auto"
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onEnded={() => {
+          if (!loopRef.current) setIsPlaying(false);
+        }}
+      />
+
+      {/* Hidden Directory Picker so users can load ANY local PC VST3/AAX/VST2/CLAP/AU plugins folder */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onImportPluginFolderFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Bar matching Main Instrumental Fullscreen Preview (NO Grid, NO extra fullscreen button beside X) */}
+      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-zinc-800">
+        <div className="flex flex-col gap-0.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-base sm:text-lg font-bold text-zinc-50 truncate">{audioName}</h2>
+            {estimatedBpm && (
+              <span className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 font-mono text-[11px] font-semibold text-zinc-200 shrink-0">
+                {estimatedBpm} BPM
+              </span>
+            )}
+            {estimatedKey && (
+              <span className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 font-mono text-[11px] font-semibold text-zinc-200 shrink-0">
+                {estimatedKey}
+              </span>
+            )}
+            {waveformData && (
+              <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] font-semibold text-zinc-400 shrink-0 uppercase">
+                {waveformData.isStereo ? 'Stereo' : 'Mono'}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Scroll mouse wheel to zoom to sample detail · Drag playhead anywhere to audition · Load VST3/AAX/Stock Plugins in Inserts A–E below Zoom controls.
+          </p>
+        </div>
+
+        {/* Right Controls Column: Row 1 = Zoom In/Out + X close ONLY; Row 2 (directly beneath Zoom) = Pro Tools Plugin Inserts A-E */}
+        <div className="flex flex-col items-end gap-1.5 shrink-0">
+          <div className="flex items-center gap-2">
+            {/* Zoom Out / Badge / Zoom In */}
+            <div className="flex items-center gap-1 bg-[#141418] border border-zinc-800 rounded-lg p-1">
+              <button
+                type="button"
+                disabled={!audioUrl || effZoom <= 1}
+                onClick={() => applyButtonZoom(0.5)}
+                title="Zoom Out Waveform"
+                aria-label="Zoom Out Waveform"
+                className="p-1 rounded text-zinc-300 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!audioUrl || effZoom <= 1}
+                onClick={() => {
+                  setZoom(1);
+                  setViewStartSec(0);
+                }}
+                title="Reset Zoom to 1x"
+                className="px-1.5 py-0.5 rounded font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-60 cursor-pointer"
+              >
+                {formatZoomBadge(effZoom)}
+              </button>
+              <button
+                type="button"
+                disabled={!audioUrl || effZoom >= maxZoom}
+                onClick={() => applyButtonZoom(2)}
+                title="Zoom In Waveform"
+                aria-label="Zoom In Waveform"
+                className="p-1 rounded text-zinc-300 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Close X ONLY — never deletes Audio Reference file */}
+            <button
+              type="button"
+              aria-label="Exit Fullscreen Audio Reference"
+              title="Exit Fullscreen Preview"
+              onClick={() => {
+                if (audioElRef.current) {
+                  try {
+                    audioElRef.current.pause();
+                  } catch {}
+                }
+                setIsPlaying(false);
+                onClose();
+              }}
+              className="w-9 h-9 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Pro Tools 2021 Plugin Inserts Rack Bar directly underneath Zoom In & Zoom Out */}
+          <div
+            data-testid="audio-ref-plugin-inserts-bar"
+            className="relative flex flex-wrap items-center gap-1 bg-[#141418] border border-zinc-800 rounded-lg px-2 py-1 shadow-md"
+          >
+            <span className="text-[9px] font-mono font-bold uppercase tracking-wider text-zinc-400 mr-1">
+              Inserts A–E
+            </span>
+            {INSERT_SLOT_LABELS.map((label, idx) => {
+              const slot = pluginSlots[idx] || {
+                slotIndex: idx,
+                slotLabel: label,
+                plugin: null,
+                bypassed: false,
+                params: defaultParamsForEngine('eq3'),
+              };
+              const hasPlugin = Boolean(slot.plugin);
+              const isPickerOpen = pickerSlotIdx === idx;
+              return (
+                <div key={label} className="relative flex items-center">
+                  {hasPlugin && slot.plugin ? (
+                    <div
+                      className={`inline-flex items-center rounded border text-[10px] font-medium overflow-hidden ${
+                        slot.bypassed
+                          ? 'bg-[#18181d] border-zinc-700 text-zinc-500'
+                          : 'bg-[#232329] border-zinc-500 text-zinc-100'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleSlotBypass(idx)}
+                        title={slot.bypassed ? `Activate ${slot.plugin.name}` : `Bypass ${slot.plugin.name}`}
+                        aria-label={`Toggle bypass on Insert ${label}`}
+                        className="px-1.5 py-0.5 hover:bg-zinc-700/70 flex items-center cursor-pointer border-r border-zinc-700/70"
+                      >
+                        <Power className={`w-2.5 h-2.5 ${slot.bypassed ? 'text-zinc-500' : 'text-emerald-400'}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickerSlotIdx(null);
+                          setEditingSlotIdx(editingSlotIdx === idx ? null : idx);
+                        }}
+                        title={`Open ${slot.plugin.name} (${slot.plugin.format})`}
+                        className="px-1.5 py-0.5 max-w-[96px] truncate hover:bg-zinc-700/60 cursor-pointer"
+                      >
+                        {slot.plugin.name}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPickerSlotIdx(isPickerOpen ? null : idx)}
+                        title={`Change plugin in Insert ${label}`}
+                        aria-label={`Choose plugin for Insert ${label}`}
+                        className="px-1 py-0.5 hover:bg-zinc-700/70 cursor-pointer border-l border-zinc-700/70"
+                      >
+                        <ChevronDown className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingSlotIdx(null);
+                        setPickerSlotIdx(isPickerOpen ? null : idx);
+                      }}
+                      title={`Insert plugin into Slot ${label}`}
+                      aria-label={`Insert plugin into Slot ${label}`}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-zinc-700/90 bg-[#1a1a20] hover:bg-zinc-800 hover:border-zinc-500 text-[10px] font-mono text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                    >
+                      <span>{label}</span>
+                      <ChevronDown className="w-2.5 h-2.5 opacity-75" />
+                    </button>
+                  )}
+
+                  {/* Slot Plugin Chooser Popover */}
+                  {isPickerOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute right-0 top-full mt-1.5 z-[130] w-72 bg-[#16161b] border border-zinc-700 rounded-lg shadow-2xl p-2 flex flex-col gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-zinc-800">
+                        <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-zinc-300">
+                          Insert {label} Plug-in Selector
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPickerSlotIdx(null)}
+                          className="text-zinc-400 hover:text-zinc-100 p-0.5 cursor-pointer"
+                          aria-label="Close plugin selector"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={pluginSearch}
+                        onChange={(e) => setPluginSearch(e.target.value)}
+                        placeholder="Filter VST3 / AAX / Stock plug-ins..."
+                        className="w-full bg-[#0c0c0f] border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+                      />
+
+                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+                        {hasPlugin && (
+                          <button
+                            type="button"
+                            onClick={() => clearSlotPlugin(idx)}
+                            className="w-full text-left px-2 py-1 rounded bg-red-950/40 hover:bg-red-900/60 border border-red-900/50 text-[11px] text-red-200 cursor-pointer"
+                          >
+                            No Insert (Remove from Slot {label})
+                          </button>
+                        )}
+
+                        <div>
+                          <div className="text-[9px] font-mono uppercase tracking-wider text-zinc-500 px-1 mb-0.5">
+                            Installed on Computer ({filteredComputerPlugins.length})
+                          </div>
+                          {filteredComputerPlugins.length > 0 ? (
+                            <div className="space-y-0.5">
+                              {filteredComputerPlugins.map((pl) => (
+                                <button
+                                  key={pl.id}
+                                  type="button"
+                                  onClick={() => assignPluginToSlot(idx, pl)}
+                                  className="w-full text-left px-2 py-1 rounded hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-2 cursor-pointer"
+                                >
+                                  <span className="truncate">{pl.name}</span>
+                                  <span className="text-[9px] font-mono px-1 rounded bg-zinc-900 border border-zinc-700 text-zinc-400 shrink-0">
+                                    {pl.format}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="px-2 py-1 text-[10px] text-zinc-500">
+                              Click &quot;Load PC Folder&quot; to select VST3 / AAX / VST2 plugins from your computer.
+                            </div>
+                          )}
+                        </div>
+
+                        <div>
+                          <div className="text-[9px] font-mono uppercase tracking-wider text-zinc-500 px-1 mb-0.5">
+                            Pro Tools Stock Plug-ins
+                          </div>
+                          <div className="space-y-0.5">
+                            {filteredStockPlugins.map((pl) => (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={() => assignPluginToSlot(idx, pl)}
+                                className="w-full text-left px-2 py-1 rounded hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <span className="truncate">{pl.name}</span>
+                                <span className="text-[9px] font-mono text-zinc-400 shrink-0">{pl.category}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-1 border-t border-zinc-800 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => folderInputRef.current?.click()}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] font-semibold text-zinc-200 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          <span>Load PC Plugins Folder</span>
+                        </button>
+                        {onRefreshInstalledPlugins && (
+                          <button
+                            type="button"
+                            onClick={onRefreshInstalledPlugins}
+                            title="Rescan system VST3/AAX paths"
+                            className="px-2 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                          >
+                            Scan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => folderInputRef.current?.click()}
+              title="Browse your computer VST3 / AAX / VST2 / AU plugins folder"
+              className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-700 bg-[#1a1a20] hover:bg-zinc-800 hover:border-zinc-500 text-[10px] font-medium text-zinc-300 cursor-pointer"
+            >
+              <FolderOpen className="w-3 h-3 text-zinc-400" />
+              <span>PC Folder</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Floating Pro Tools Plug-in Parameter Rack Window when clicking a loaded insert slot */}
+      {editingSlot && editingSlot.plugin && (
+        <div className="mx-auto mt-2 w-full max-w-2xl bg-[#16161c] border border-zinc-700 rounded-xl px-4 py-3 shadow-2xl">
+          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-zinc-800">
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-300" />
+              <span className="text-xs font-bold text-zinc-100">
+                Insert {editingSlot.slotLabel}: {editingSlot.plugin.name}
+              </span>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300">
+                {editingSlot.plugin.vendor} · {editingSlot.plugin.format}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => toggleSlotBypass(editingSlot.slotIndex)}
+                className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                  editingSlot.bypassed
+                    ? 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                    : 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300'
+                }`}
+              >
+                {editingSlot.bypassed ? 'Bypassed' : 'Active'}
+              </button>
+              <button
+                type="button"
+                onClick={() => clearSlotPlugin(editingSlot.slotIndex)}
+                className="px-2 py-0.5 rounded border border-red-900/60 bg-red-950/40 hover:bg-red-900/60 text-[10px] text-red-200 cursor-pointer"
+              >
+                Remove
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingSlotIdx(null)}
+                aria-label="Close plugin parameters"
+                className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px]">
+            <label className="flex flex-col gap-1 text-zinc-300">
+              <span className="flex justify-between font-mono text-[10px]">
+                <span>Wet/Dry Mix</span>
+                <span>{Math.round(editingSlot.params.mix)}%</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={editingSlot.params.mix}
+                onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'mix', Number(e.target.value))}
+                className="accent-zinc-200 cursor-pointer"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-zinc-300">
+              <span className="flex justify-between font-mono text-[10px]">
+                <span>Output Gain</span>
+                <span>{editingSlot.params.outputGainDb > 0 ? '+' : ''}{editingSlot.params.outputGainDb.toFixed(1)} dB</span>
+              </span>
+              <input
+                type="range"
+                min={-12}
+                max={12}
+                step={0.5}
+                value={editingSlot.params.outputGainDb}
+                onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'outputGainDb', Number(e.target.value))}
+                className="accent-zinc-200 cursor-pointer"
+              />
+            </label>
+
+            {editingSlot.plugin.engine === 'eq3' && (
+              <>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>Low Shelf</span>
+                    <span>{editingSlot.params.eqLowDb.toFixed(1)} dB</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={editingSlot.params.eqLowDb}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'eqLowDb', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>High Shelf</span>
+                    <span>{editingSlot.params.eqHighDb.toFixed(1)} dB</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={editingSlot.params.eqHighDb}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'eqHighDb', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+              </>
+            )}
+
+            {(editingSlot.plugin.engine === 'dyn3' || editingSlot.plugin.engine === 'maxim') && (
+              <>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>Threshold</span>
+                    <span>{editingSlot.params.compThreshDb} dB</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={-40}
+                    max={0}
+                    step={1}
+                    value={editingSlot.params.compThreshDb}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'compThreshDb', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>Ratio</span>
+                    <span>{editingSlot.params.compRatio}:1</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={editingSlot.params.compRatio}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'compRatio', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+              </>
+            )}
+
+            {editingSlot.plugin.engine === 'dverb' && (
+              <label className="flex flex-col gap-1 text-zinc-300">
+                <span className="flex justify-between font-mono text-[10px]">
+                  <span>Reverb Decay</span>
+                  <span>{editingSlot.params.reverbDecay.toFixed(1)}s</span>
+                </span>
+                <input
+                  type="range"
+                  min={0.3}
+                  max={4.5}
+                  step={0.1}
+                  value={editingSlot.params.reverbDecay}
+                  onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'reverbDecay', Number(e.target.value))}
+                  className="accent-zinc-200 cursor-pointer"
+                />
+              </label>
+            )}
+
+            {editingSlot.plugin.engine === 'moddelay' && (
+              <>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>Delay Time</span>
+                    <span>{Math.round(editingSlot.params.delayTimeMs)} ms</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={20}
+                    max={650}
+                    step={5}
+                    value={editingSlot.params.delayTimeMs}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'delayTimeMs', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span className="flex justify-between font-mono text-[10px]">
+                    <span>Feedback</span>
+                    <span>{Math.round(editingSlot.params.delayFeedback)}%</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={75}
+                    step={1}
+                    value={editingSlot.params.delayFeedback}
+                    onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'delayFeedback', Number(e.target.value))}
+                    className="accent-zinc-200 cursor-pointer"
+                  />
+                </label>
+              </>
+            )}
+
+            {editingSlot.plugin.engine === 'saturation' && (
+              <label className="flex flex-col gap-1 text-zinc-300">
+                <span className="flex justify-between font-mono text-[10px]">
+                  <span>Drive / Warmth</span>
+                  <span>{Math.round(editingSlot.params.drive)}%</span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={editingSlot.params.drive}
+                  onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'drive', Number(e.target.value))}
+                  className="accent-zinc-200 cursor-pointer"
+                />
+              </label>
+            )}
+
+            {editingSlot.plugin.engine === 'pitchtune' && (
+              <label className="flex flex-col gap-1 text-zinc-300">
+                <span className="flex justify-between font-mono text-[10px]">
+                  <span>Double / Formant</span>
+                  <span>{editingSlot.params.tuneCents > 0 ? '+' : ''}{editingSlot.params.tuneCents} ct</span>
+                </span>
+                <input
+                  type="range"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  value={editingSlot.params.tuneCents}
+                  onChange={(e) => updateSlotParam(editingSlot.slotIndex, 'tuneCents', Number(e.target.value))}
+                  className="accent-zinc-200 cursor-pointer"
+                />
+              </label>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Center High-Detail BeatStars + Pro Tools 2021 Waveform (NO Grid lines or Marker icons) */}
+      <div className="flex-1 min-h-0 flex flex-col justify-center py-4">
+        <div className="w-full flex-1 min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col">
+            <BeatStarsWaveformBar
+              peaks={peaks}
+              waveformData={waveformData}
+              duration={safeDur}
+              currentTime={currentTime}
+              isPlaying={isPlaying}
+              disabled={!audioUrl}
+              markers={[]}
+              compact={false}
+              hideMarkers={true}
+              bpm={estimatedBpm || null}
+              gridActive={false}
+              zoom={effZoom}
+              maxZoom={maxZoom}
+              viewStartSec={clampedStart}
+              onZoomChange={(nextZoom, nextStart) => {
+                setZoom(nextZoom);
+                setViewStartSec(nextStart);
+              }}
+              onSeek={handleSeek}
+              onUpdateMarkerTime={() => {}}
+              onOpenMarkerModal={() => {}}
+            />
+          </div>
+
+          <div className="mt-4 pt-3 border-t border-zinc-800/80 shrink-0 flex flex-col gap-2">
+            {effZoom > 1.02 && safeDur > 0 && (
+              <div className="flex items-center gap-2.5">
+                <span className="text-[10px] font-mono text-zinc-400 shrink-0 uppercase tracking-wider">Pan</span>
+                <input
+                  type="range"
+                  aria-label="Horizontal waveform pan"
+                  min={0}
+                  max={Math.max(0, safeDur - viewSpanSec)}
+                  step={Math.max(1e-6, viewSpanSec / 800)}
+                  value={clampedStart}
+                  onChange={(e) => setViewStartSec(Number(e.target.value))}
+                  className="flex-1 h-1.5 accent-zinc-300 cursor-pointer"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-400">
+              <span>{effZoom > 1.02 ? formatInstrumentalClock(clampedStart, showMs) : formatInstrumentalClock(currentTime)}</span>
+              <span className="text-[11px] font-sans text-zinc-500">
+                Audio Reference Fullscreen Preview · Real-time Web Audio Inserts Active
+              </span>
+              <span>{effZoom > 1.02 ? formatInstrumentalClock(viewEnd, showMs) : formatInstrumentalClock(safeDur)}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Pro Tools Style Transport Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-800">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={() => handleSeek(0)}
+            title="Return to Start (0:00)"
+            className="p-2 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!audioUrl}
+            onClick={handleTogglePlay}
+            style={{ backgroundColor: '#6e6e70', color: '#101012', border: '1px solid #6e6e70' }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded text-xs font-bold disabled:opacity-40 cursor-pointer"
+          >
+            {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+            <span>{isPlaying ? 'Pause' : 'Play'}</span>
+          </button>
+          <span className="font-mono tabular-nums text-xs text-zinc-300 ml-2">
+            {formatInstrumentalClock(currentTime)} / {formatInstrumentalClock(safeDur)}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <Volume2 className="w-4 h-4 text-zinc-400" />
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={volume}
+              onChange={(e) => setVolume(Number(e.target.value))}
+              className="w-24 accent-zinc-200 cursor-pointer"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={!audioUrl}
+            aria-pressed={loopActive}
+            onClick={() => setLoopActive((v) => !v)}
+            style={loopActive ? { backgroundColor: '#6e6e70', color: '#101012', border: '1px solid #6e6e70' } : undefined}
+            className={`px-3 py-1.5 rounded border text-xs font-semibold disabled:opacity-40 cursor-pointer ${
+              loopActive ? 'font-bold' : 'bg-zinc-800 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            {loopActive ? 'Loop On' : 'Loop Off'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 
 

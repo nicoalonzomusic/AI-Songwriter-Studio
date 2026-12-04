@@ -1,0 +1,6 @@
+# SongwriterAI Windows 11 Studio DAW Audio & VST3 Dependencies
+# Installed strictly onto D:\SongwriterAI via PIP_CACHE_DIR on D:
+pedalboard>=0.9.10
+sounddevice>=0.4.7
+soundfile>=0.12.1
+numpy>=1.26.4

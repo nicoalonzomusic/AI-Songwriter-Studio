@@ -29,28 +29,375 @@ interface GenerateResultWithModel {
   modelUsed: string;
 }
 
-function extractResponseTextSafe(resp: any): string {
-  const direct = typeof resp?.text === 'string' ? resp.text.trim() : '';
-  if (direct) return direct;
+interface ScannedOsPlugin {
+  id: string;
+  name: string;
+  vendor: string;
+  format: 'AAX' | 'VST3' | 'VST2' | 'AU' | 'CLAP';
+  category: 'EQ' | 'Dynamics' | 'Reverb' | 'Delay' | 'Modulation' | 'Saturation' | 'Pitch / Vocal' | 'Limiter' | 'Utility';
+  source: 'os-scan';
+  fileName: string;
+  location: string;
+  dspEngine: 'eq3' | 'dyn3' | 'dverb' | 'mod_delay' | 'saturation' | 'pitch_tune' | 'maxim_limiter' | 'gain_util';
+}
+
+function classifyPluginFromFilename(fileName: string): {
+  category: ScannedOsPlugin['category'];
+  dspEngine: ScannedOsPlugin['dspEngine'];
+  vendor: string;
+} {
+  const low = fileName.toLowerCase();
+  let category: ScannedOsPlugin['category'] = 'Utility';
+  let dspEngine: ScannedOsPlugin['dspEngine'] = 'gain_util';
+  if (/(eq|pro-q|fabfilter.*q|ssl.*eq|puigtec|api.?550|neve|filter|kirchhoff|nova|eq3|air.*eq)/i.test(low)) {
+    category = 'EQ';
+    dspEngine = 'eq3';
+  } else if (/(limiter|maxim|l1|l2|l3|pro-l|ozone|fg-x|invisible.*limiter|loudmax|barricade)/i.test(low)) {
+    category = 'Limiter';
+    dspEngine = 'maxim_limiter';
+  } else if (/(comp|cla-?2a|cla-?76|1176|la-?2a|dyn3|pro-c|api.?2500|distressor|rcomp|rvox|c1|c4|c6|glue|ssl.*comp|de-?esser)/i.test(low)) {
+    category = 'Dynamics';
+    dspEngine = 'dyn3';
+  } else if (/(verb|d-?verb|valhalla|pro-r|rverb|h-reverb|altiverb|space|plate|hall|chamber|room|bricasti|eighth.*verb)/i.test(low)) {
+    category = 'Reverb';
+    dspEngine = 'dverb';
+  } else if (/(delay|echo|h-delay|echoboy|timeless|mod.?delay|superTap|replika|crystallizer)/i.test(low)) {
+    category = 'Delay';
+    dspEngine = 'mod_delay';
+  } else if (/(tune|autotune|auto-tune|melodyne|pitch|waves.?tune|little.?alterboy|doubler|harmonizer|meta.?tune)/i.test(low)) {
+    category = 'Pitch / Vocal';
+    dspEngine = 'pitch_tune';
+  } else if (/(sat|decapitator|j37|kramer|tape|tube|distort|lo-?fi|saturn|rbass|rc-?20|thermal|overdrive|crush|fuzz|exciter)/i.test(low)) {
+    category = 'Saturation';
+    dspEngine = 'saturation';
+  } else if (/(chorus|flanger|phaser|tremolo|microshift|dimension)/i.test(low)) {
+    category = 'Modulation';
+    dspEngine = 'mod_delay';
+  }
+
+  let vendor = 'Installed Plugin';
+  if (/waves|waveShell|cla-|h-delay|rvox|l1|l2|l3|j37|puigtec/i.test(low)) vendor = 'Waves';
+  else if (/fabfilter|pro-[qcrls]/i.test(low)) vendor = 'FabFilter';
+  else if (/uad|universal audio|teletronix|1176|pultec|neve|studer/i.test(low)) vendor = 'Universal Audio (UAD)';
+  else if (/antares|auto-tune|autotune/i.test(low)) vendor = 'Antares';
+  else if (/soundtoys|decapitator|echoboy|little.*alterboy|microshift/i.test(low)) vendor = 'Soundtoys';
+  else if (/valhalla/i.test(low)) vendor = 'Valhalla DSP';
+  else if (/avid|air|dyn3|eq3|d-verb|maxim|mod delay/i.test(low)) vendor = 'Avid / AIR';
+  else if (/izotope|ozone|nectar|neutron/i.test(low)) vendor = 'iZotope';
+  else if (/celemony|melodyne/i.test(low)) vendor = 'Celemony';
+  else if (/slate|fg-/i.test(low)) vendor = 'Slate Digital';
+  else if (/ssl|solid state logic/i.test(low)) vendor = 'SSL';
+  else if (/xln|rc-?20/i.test(low)) vendor = 'XLN Audio';
+
+  return { category, dspEngine, vendor };
+}
+
+function scanInstalledAudioPlugins(): { plugins: ScannedOsPlugin[]; scannedRoots: string[]; platform: string } {
+  const homeDir = process.env.HOME || process.env.USERPROFILE || '';
+  const platform = process.platform;
+  const candidateRoots: string[] = [];
+
+  if (platform === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const common = process.env.CommonProgramFiles || path.join(pf, 'Common Files');
+    candidateRoots.push(
+      path.join(common, 'VST3'),
+      path.join(common, 'Avid', 'Audio', 'Plug-Ins'),
+      path.join(common, 'CLAP'),
+      path.join(pf, 'VSTPlugins'),
+      path.join(pf, 'Steinberg', 'VSTPlugins'),
+      path.join(pf86, 'Steinberg', 'VSTPlugins'),
+      path.join(pf86, 'VSTPlugins')
+    );
+  } else if (platform === 'darwin') {
+    candidateRoots.push(
+      '/Library/Audio/Plug-Ins/VST3',
+      '/Library/Audio/Plug-Ins/VST',
+      '/Library/Audio/Plug-Ins/Components',
+      '/Library/Audio/Plug-Ins/CLAP',
+      '/Library/Application Support/Avid/Audio/Plug-Ins',
+      ...(homeDir
+        ? [
+            path.join(homeDir, 'Library/Audio/Plug-Ins/VST3'),
+            path.join(homeDir, 'Library/Audio/Plug-Ins/Components'),
+            path.join(homeDir, 'Library/Audio/Plug-Ins/CLAP'),
+          ]
+        : [])
+    );
+  } else {
+    candidateRoots.push(
+      '/usr/lib/vst3',
+      '/usr/local/lib/vst3',
+      '/usr/lib/vst',
+      '/usr/local/lib/vst',
+      '/usr/lib/clap',
+      '/usr/local/lib/clap',
+      ...(homeDir
+        ? [
+            path.join(homeDir, '.vst3'),
+            path.join(homeDir, '.vst'),
+            path.join(homeDir, '.clap'),
+          ]
+        : [])
+    );
+  }
+
+  const extFormatMap: Array<[string, ScannedOsPlugin['format']]> = [
+    ['.aaxplugin', 'AAX'],
+    ['.vst3', 'VST3'],
+    ['.component', 'AU'],
+    ['.clap', 'CLAP'],
+    ['.dll', 'VST2'],
+    ['.vst', 'VST2'],
+    ['.so', 'VST2'],
+  ];
+
+  const scannedRoots: string[] = [];
+  const seenKeys = new Set<string>();
+  const plugins: ScannedOsPlugin[] = [];
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 3 || plugins.length >= 250) return;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (plugins.length >= 250) break;
+      if (item.name.startsWith('.')) continue;
+      const full = path.resolve(dir, item.name);
+      const lowName = item.name.toLowerCase();
+      const matchedExt = extFormatMap.find(([ext]) => lowName.endsWith(ext));
+      if (matchedExt) {
+        const [ext, format] = matchedExt;
+        // Skip system helper dlls inside non-VST folders just in case
+        const cleanName = item.name.slice(0, item.name.length - ext.length).trim() || item.name;
+        const dedupeKey = `${cleanName.toLowerCase()}::${format}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          const { category, dspEngine, vendor } = classifyPluginFromFilename(cleanName);
+          plugins.push({
+            id: `os-${format.toLowerCase()}-${plugins.length + 1}`,
+            name: cleanName,
+            vendor,
+            format,
+            category,
+            source: 'os-scan',
+            fileName: item.name,
+            location: full,
+            dspEngine,
+          });
+        }
+        // Do not descend inside .vst3/.aaxplugin/.component bundles
+        continue;
+      }
+      if (item.isDirectory()) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+
+  for (const root of candidateRoots) {
+    const resolvedRoot = path.resolve(root);
+    try {
+      if (fs.existsSync(resolvedRoot) && fs.statSync(resolvedRoot).isDirectory()) {
+        scannedRoots.push(resolvedRoot);
+        walk(resolvedRoot, 0);
+      }
+    } catch {}
+  }
+
+  plugins.sort((a, b) => a.name.localeCompare(b.name));
+  return { plugins, scannedRoots, platform };
+}
+
+export function extractResponseTextSafe(resp: any): string {
   const parts = resp?.candidates?.[0]?.content?.parts;
   if (Array.isArray(parts)) {
-    const joined = parts
+    const answerJoined = parts
+      .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
+      .map((p: any) => p.text)
+      .join('')
+      .trim();
+    if (answerJoined) return answerJoined;
+  }
+  const direct = typeof resp?.text === 'string' ? resp.text.trim() : '';
+  if (direct) return direct;
+  if (Array.isArray(parts)) {
+    const fallbackJoined = parts
       .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
       .join('')
       .trim();
-    if (joined) return joined;
+    if (fallbackJoined) return fallbackJoined;
   }
   return '';
 }
 
-async function generateContentWithRetryAndFallback(
+export function parseJsonObjectSafe(rawText: string): Record<string, any> | null {
+  const raw = String(rawText || '').trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct as Record<string, any>;
+    }
+  } catch {}
+
+  const fenceMatch = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    try {
+      const inner = JSON.parse(fenceMatch[1].trim());
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        return inner as Record<string, any>;
+      }
+    } catch {}
+  }
+
+  for (let start = 0; start < raw.length; start++) {
+    if (raw[start] !== '{') continue;
+    let depth = 0;
+    let inString = false;
+    let escapeNext = false;
+    for (let end = start; end < raw.length; end++) {
+      const ch = raw[end];
+      if (inString) {
+        if (escapeNext) {
+          escapeNext = false;
+        } else if (ch === '\\') {
+          escapeNext = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          const candidate = raw.slice(start, end + 1);
+          try {
+            const obj = JSON.parse(candidate);
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+              return obj as Record<string, any>;
+            }
+          } catch {}
+          break;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function formatBarBeatFromSec(timeSec: number, bpm: number, gridOriginSec = 0): string {
+  if (!Number.isFinite(timeSec) || !Number.isFinite(bpm) || bpm <= 0) return '';
+  const origin = Number.isFinite(gridOriginSec) ? gridOriginSec : 0;
+  const beatSec = 60 / bpm;
+  const totalBeats = (timeSec - origin) / beatSec;
+  const snappedQuarter = Math.round(totalBeats * 4) / 4;
+  const flooredBeat = Math.floor(snappedQuarter + 1e-6);
+  const barRaw = Math.floor(flooredBeat / 4);
+  const barNumber = barRaw >= 0 ? barRaw + 1 : barRaw;
+  const beatInBar = (((flooredBeat % 4) + 4) % 4) + 1;
+  const subFrac = Number((snappedQuarter - flooredBeat).toFixed(2));
+  if (Math.abs(subFrac) >= 0.12) {
+    return `Bar ${barNumber} | Beat ${beatInBar}+${Math.round(subFrac * 100)}%`;
+  }
+  return `Bar ${barNumber} | Beat ${beatInBar}`;
+}
+
+function buildCompatibleModelRequest(
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string },
+  currentModel: string,
+  opts: {
+    stripThinkingConfig: boolean;
+    stripSchemaConfig: boolean;
+    foldSystemInstruction: boolean;
+    stripUnsupportedInlineData: boolean;
+  }
+) {
+  const baseCfg = { ...((params.config || {}) as Record<string, any>) };
+  if (opts.stripThinkingConfig && baseCfg.thinkingConfig) {
+    delete baseCfg.thinkingConfig;
+  } else if (/flash-lite/i.test(currentModel) && baseCfg.thinkingConfig) {
+    // Only Flash-Lite uses ThinkingLevel.MINIMAL; never force MINIMAL on Gemini 4 or unknown future models.
+    baseCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  if (opts.stripSchemaConfig) {
+    delete baseCfg.responseSchema;
+    delete baseCfg.responseMimeType;
+  }
+
+  let foldedSysPrefix = '';
+  if (opts.foldSystemInstruction && typeof baseCfg.systemInstruction === 'string' && baseCfg.systemInstruction.trim()) {
+    foldedSysPrefix = `SYSTEM INSTRUCTIONS:\n${baseCfg.systemInstruction.trim()}\n\n`;
+    delete baseCfg.systemInstruction;
+  }
+
+  let nextContents: any = params.contents;
+  if (opts.stripUnsupportedInlineData || foldedSysPrefix) {
+    const origContents = params.contents as any;
+    const rawParts = Array.isArray(origContents?.parts)
+      ? origContents.parts
+      : Array.isArray(origContents)
+      ? origContents
+      : null;
+    if (Array.isArray(rawParts)) {
+      let strippedMedia = false;
+      const filteredParts = rawParts.filter((p: any) => {
+        if (opts.stripUnsupportedInlineData && p && typeof p === 'object' && p.inlineData) {
+          strippedMedia = true;
+          return false;
+        }
+        return true;
+      });
+      const mediaNote = strippedMedia
+        ? '[Compatibility note: Direct inline audio/image binary parts were omitted for this text-only model; follow all acoustic telemetry, BPM, Key, synced Grid, Waveform Contour, Image descriptions, and Marker instructions below.]\n\n'
+        : '';
+      const prefix = `${foldedSysPrefix}${mediaNote}`;
+      if (prefix) {
+        const idx = filteredParts.findIndex((p: any) => p && typeof p === 'object' && typeof p.text === 'string');
+        if (idx >= 0) {
+          filteredParts[idx] = { ...filteredParts[idx], text: `${prefix}${filteredParts[idx].text}` };
+        } else {
+          filteredParts.push({ text: prefix.trim() });
+        }
+      }
+      nextContents = Array.isArray(origContents) ? filteredParts : { ...(origContents || {}), parts: filteredParts };
+    } else if (typeof origContents === 'string' && foldedSysPrefix) {
+      nextContents = `${foldedSysPrefix}${origContents}`;
+    }
+  }
+
+  return {
+    ...params,
+    model: currentModel,
+    contents: nextContents,
+    config: baseCfg,
+  };
+}
+
+export async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string }
 ): Promise<GenerateResultWithModel> {
   const preferFallback = Date.now() < hydrogenQuotaExhaustedUntil;
+  const requestedModel = typeof params.model === 'string' ? params.model.trim() : '';
   const modelsToTry = Array.from(
     new Set(
-      (preferFallback ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL] : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]).filter(Boolean)
+      (requestedModel
+        ? [requestedModel, GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+        : preferFallback
+        ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL]
+        : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+      ).filter(Boolean)
     )
   );
 
@@ -58,20 +405,21 @@ async function generateContentWithRetryAndFallback(
   for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     const currentModel = modelsToTry[mIdx];
     const isPrimary = currentModel === GEMINI_MODEL;
-    const maxAttempts = isPrimary ? 1 : 2;
     let stripThinkingConfig = false;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let stripSchemaConfig = false;
+    let foldSystemInstruction = false;
+    let stripUnsupportedInlineData = false;
+    let transientRetries = 0;
+    const maxTransientRetries = isPrimary ? 0 : 1;
+
+    for (let compatPass = 0; compatPass < 5; compatPass++) {
       try {
-        const modelParams = { ...params, model: currentModel };
-        if (stripThinkingConfig && modelParams.config?.thinkingConfig) {
-          const { thinkingConfig: _drop, ...restCfg } = modelParams.config as Record<string, any>;
-          modelParams.config = restCfg;
-        } else if (currentModel === GEMINI_FALLBACK_MODEL && modelParams.config?.thinkingConfig) {
-          modelParams.config = {
-            ...modelParams.config,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          };
-        }
+        const modelParams = buildCompatibleModelRequest(params, currentModel, {
+          stripThinkingConfig,
+          stripSchemaConfig,
+          foldSystemInstruction,
+          stripUnsupportedInlineData,
+        });
         const resp = await ai.models.generateContent(modelParams);
         if (!extractResponseTextSafe(resp)) {
           throw new Error(`Empty response from ${currentModel}`);
@@ -80,30 +428,59 @@ async function generateContentWithRetryAndFallback(
       } catch (err: any) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
-        // If a future or custom-configured model does not support thinkingConfig, retry cleanly without it
-        if (/thinking/i.test(msg) && !stripThinkingConfig && params.config?.thinkingConfig) {
-          stripThinkingConfig = true;
-          try {
-            const { thinkingConfig: _drop, ...restCfg } = (params.config || {}) as Record<string, any>;
-            const respNoThink = await ai.models.generateContent({ ...params, model: currentModel, config: restCfg });
-            if (extractResponseTextSafe(respNoThink)) {
-              return { response: respNoThink, modelUsed: currentModel };
-            }
-          } catch (retryErr) {
-            lastErr = retryErr;
-          }
+        const isAuthError = /\b(401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED)\b/i.test(msg);
+        if (isAuthError) {
+          throw err;
         }
+
         const isQuota = /\b(429|RESOURCE_EXHAUSTED|quota exceeded|limit exceeded)\b/i.test(msg);
-        if (isQuota && isPrimary) {
-          hydrogenQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+        if (isQuota) {
+          if (isPrimary) {
+            hydrogenQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+          }
           break;
         }
+
+        const cfgObj = (params.config || {}) as Record<string, any>;
+        const needsThinkStrip =
+          /thinking/i.test(msg) && !stripThinkingConfig && Boolean(cfgObj.thinkingConfig);
+        const needsSchemaStrip =
+          /(response.?schema|response.?mime|schema|structured|json.?mode|mime.?type)/i.test(msg) &&
+          !stripSchemaConfig &&
+          Boolean(cfgObj.responseSchema || cfgObj.responseMimeType);
+        const needsSysFold =
+          /(system.?instruction|developer.?instruction)/i.test(msg) &&
+          !foldSystemInstruction &&
+          Boolean(cfgObj.systemInstruction);
+        const hasInlineData = (() => {
+          const c = params.contents as any;
+          const pts = Array.isArray(c?.parts) ? c.parts : Array.isArray(c) ? c : [];
+          return pts.some((p: any) => Boolean(p?.inlineData));
+        })();
+        const needsMediaStrip =
+          hasInlineData &&
+          !stripUnsupportedInlineData &&
+          /(inline.?data|unsupported.*(mime|audio|image|modality|input)|does not support.*(audio|image|media|modality)|multimodal)/i.test(
+            msg
+          );
+
+        if (needsThinkStrip || needsSchemaStrip || needsSysFold || needsMediaStrip) {
+          if (needsThinkStrip) stripThinkingConfig = true;
+          if (needsSchemaStrip) stripSchemaConfig = true;
+          if (needsSysFold) foldSystemInstruction = true;
+          if (needsMediaStrip) stripUnsupportedInlineData = true;
+          continue;
+        }
+
         if (isPrimary && mIdx + 1 < modelsToTry.length) {
           break;
         }
-        if (attempt < maxAttempts) {
+        if (transientRetries < maxTransientRetries) {
+          transientRetries++;
           await new Promise((r) => setTimeout(r, 600));
+          continue;
         }
+        break;
       }
     }
   }
@@ -280,7 +657,7 @@ async function startServer() {
       geminiConfigured,
       targetRoot: 'D:\\SongwriterAI',
       message: geminiConfigured
-        ? 'Studio Preview connected to Gemini vision and lyric synthesis. Export bundle for offline Windows Qwen3-4B.'
+        ? 'AI Songwriter Studio connected to Gemini vision, audio wave, grid, and lyric synthesis. Export bundle for offline Windows Qwen3-4B.'
         : 'Running in AI Studio cloud sandbox. Windows 127.0.0.1 backend and local Qwen3-4B model on D:\\SongwriterAI are not accessible here.',
     });
   });
@@ -301,6 +678,20 @@ async function startServer() {
         : ['PC Display/Tab System Audio (with video paused on desktop)', 'Windows WASAPI Loopback / Stereo Mix (excluding phone mics)', 'In-app WebAudio/Media bus'],
       targetRoot: 'D:\\SongwriterAI',
     });
+  });
+
+  app.get('/api/audio-plugins/installed', (_req, res) => {
+    try {
+      const result = scanInstalledAudioPlugins();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        plugins: [],
+        scannedRoots: [],
+        platform: process.platform,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 
   app.post('/api/preview/analyze-image', async (req, res) => {
@@ -361,7 +752,7 @@ async function startServer() {
         },
       });
 
-      const description = (response?.text || '').trim().replace(/\s+/g, ' ').slice(0, 260);
+      const description = extractResponseTextSafe(response).replace(/\s+/g, ' ').slice(0, 260);
       if (!description) {
         res.status(502).json({ error: 'Gemini returned an empty image description.' });
         return;
@@ -456,18 +847,13 @@ async function startServer() {
         },
       });
 
-      const rawText = (response?.text || '').trim();
+      const rawText = extractResponseTextSafe(response);
       if (!rawText) {
         res.status(502).json({ error: 'Gemini returned an empty audio analysis.' });
         return;
       }
-      let parsed: Record<string, any> = {};
-      try {
-        const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-        parsed = JSON.parse(cleaned);
-      } catch {
-        parsed = { vibeSummary: rawText.slice(0, 220), estimatedKey: '', detectedLyrics: '' };
-      }
+      const parsed =
+        parseJsonObjectSafe(rawText) || { vibeSummary: rawText.slice(0, 220), estimatedKey: '', detectedLyrics: '' };
       const vibeSummary = String(parsed.vibeSummary || '').trim().replace(/\s+/g, ' ').slice(0, 240);
       const bpmNum = Number(parsed.estimatedBpm);
       const estimatedBpm = Number.isFinite(bpmNum) && bpmNum >= 40 && bpmNum <= 240 ? Math.round(bpmNum) : null;
@@ -495,7 +881,7 @@ async function startServer() {
     const body = req.body || {};
     const enteredBpmRaw = Number(body.enteredBpm);
     const localBpmRaw = Number(body.localBpm);
-    const localGridOriginRaw = Number(body.localGridOriginSec);
+    const localGridOriginRaw = Number(body.localGridOriginSec ?? body.localDownbeatOffsetSec);
     const hasEnteredBpm = Number.isFinite(enteredBpmRaw) && enteredBpmRaw >= 30 && enteredBpmRaw <= 260;
     const fallbackBpm = hasEnteredBpm
       ? enteredBpmRaw
@@ -571,13 +957,8 @@ async function startServer() {
         },
       });
 
-      const rawText = (response?.text || '').trim();
-      let parsed: Record<string, any> = {};
-      try {
-        parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
-      } catch {
-        parsed = {};
-      }
+      const rawText = extractResponseTextSafe(response);
+      const parsed = parseJsonObjectSafe(rawText) || {};
       const aiBpm = Number(parsed.gridBpm);
       const gridBpm = hasEnteredBpm
         ? enteredBpmRaw
@@ -662,13 +1043,8 @@ async function startServer() {
           },
         },
       });
-      const rawText = (response?.text || '').trim();
-      let parsed: Record<string, any> = {};
-      try {
-        parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
-      } catch {
-        parsed = {};
-      }
+      const rawText = extractResponseTextSafe(response);
+      const parsed = parseJsonObjectSafe(rawText) || {};
       const dur = Number(parsed.durationSec);
       const off = Number(parsed.offsetRatio);
       const curveRaw = String(parsed.curveType || 'equal_power').trim();
@@ -756,21 +1132,39 @@ async function startServer() {
         .sort((a, b) => Number(a.timeSec) - Number(b.timeSec));
       const instCurrentTimeSec = Number.isFinite(Number(inst.currentTimeSec)) ? Number(inst.currentTimeSec) : 0;
       const instDurationSec = Number.isFinite(Number(inst.durationSec)) ? Number(inst.durationSec) : 0;
+      const instGridActive = Boolean(inst.gridActive);
+      const instGridManuallySynced = Boolean(inst.gridManuallySynced);
+      const instGridOriginSec = Number.isFinite(Number(inst.gridOriginSec)) ? Number(inst.gridOriginSec) : 0;
+      const instGridDivision = String(inst.gridDivision || '1/4').trim() || '1/4';
+      const instWaveformMode = String(inst.waveformChannelMode || '').trim();
+      const instWaveformContour = String(inst.waveformContour || '').trim();
 
       const bpmNumVal = Number(effBpm);
-      const tempoFeelNote =
-        Number.isFinite(bpmNumVal) && bpmNumVal > 0
-          ? bpmNumVal < 84
-            ? `Slow, spacious pocket (${bpmNumVal} BPM) — favor unhurried phrasing, sustained vowel space, and room to breathe between bars.`
-            : bpmNumVal <= 116
-            ? `Mid-tempo locked groove (${bpmNumVal} BPM) — favor balanced conversational phrasing, clear downbeat stresses, and steady 4/4 pocket.`
-            : `Upbeat/driving or half-time adaptable pulse (${bpmNumVal} BPM) — favor crisp rhythmic punch, tight syncopated syllables, and momentum.`
-          : '';
+      const validBpmNum = Number.isFinite(bpmNumVal) && bpmNumVal >= 30 && bpmNumVal <= 260 ? bpmNumVal : null;
+      const beatSecStr = validBpmNum ? (60 / validBpmNum).toFixed(3) : '';
+      const barSecStr = validBpmNum ? (240 / validBpmNum).toFixed(3) : '';
+      const instPlayheadBarBeat =
+        String(inst.playheadBarBeat || '').trim() ||
+        (validBpmNum ? formatBarBeatFromSec(instCurrentTimeSec, validBpmNum, instGridOriginSec) : '');
+
+      const tempoFeelNote = validBpmNum
+        ? validBpmNum < 84
+          ? `Slow, spacious pocket (${validBpmNum} BPM | 1 beat=${beatSecStr}s | 1 bar=${barSecStr}s) — favor unhurried phrasing, sustained vowel space, and room to breathe aligned to Bars & Beats.`
+          : validBpmNum <= 116
+          ? `Mid-tempo locked groove (${validBpmNum} BPM | 1 beat=${beatSecStr}s | 1 bar=${barSecStr}s) — favor balanced conversational phrasing, clear downbeat stresses on Beat 1/3 and backbeats on 2/4.`
+          : `Upbeat/driving or half-time adaptable pulse (${validBpmNum} BPM | 1 beat=${beatSecStr}s | 1 bar=${barSecStr}s) — favor crisp rhythmic punch, tight syncopated syllables, and momentum locked to the Beat Grid.`
+        : '';
+      const gridSyncMandateLine = instGridManuallySynced
+        ? `\n- SYNCED AUDIO WAVE & MAGIC WAND GRID LOCK: User manually anchored Bar 1 | Beat 1 via Magic Wand at ${instGridOriginSec.toFixed(4)}s (${instGridDivision} grid${validBpmNum ? ` @ ${validBpmNum} BPM` : ''}). Lock ALL lyric cadences, stressed syllables, bar lengths, and Marker section transitions strictly onto this synced Grid (applied across every default/custom button, prompt, and whether or not any Lyricist Persona is active).`
+        : instGridActive
+        ? `\n- ACTIVE AUDIO WAVE BEAT GRID LOCK: Beat Grid is ON (${instGridDivision}, Bar 1 | Beat 1 at ${instGridOriginSec.toFixed(4)}s${validBpmNum ? ` @ ${validBpmNum} BPM` : ''}). Align phrasing, downbeats, and Marker section transitions tightly to this Grid (both with and without any Lyricist Persona applied).`
+        : '';
       const bpmKeyMandate =
-        effBpm !== 'Not set' || effKey !== 'Not set'
-          ? `\nTEMPO & HARMONIC KEY MANDATE (APPLY ACROSS EVERY LINE, BUTTON & LYRICIST):` +
+        effBpm !== 'Not set' || effKey !== 'Not set' || instGridActive || instGridManuallySynced
+          ? `\nTEMPO, HARMONIC KEY & GRID MANDATE (APPLY ACROSS EVERY LINE, EVERY BUTTON & PROMPT — BOTH WITH AND WITHOUT ANY LYRICIST):` +
             (effBpm !== 'Not set' ? `\n- BPM (${effBpm}): ${tempoFeelNote || `Shape syllable density, bar cadence, and rhythmic flow specifically for ${effBpm} BPM.`}` : '') +
-            (effKey !== 'Not set' ? `\n- Musical Key (${effKey}): Shape tonal mood, harmonic tension/lift, emotional register, and vocal imagery to suit ${effKey}.` : '')
+            (effKey !== 'Not set' ? `\n- Musical Key (${effKey}): Shape tonal mood, harmonic tension/lift, emotional register, and vocal imagery to suit ${effKey}.` : '') +
+            gridSyncMandateLine
           : '';
 
       const contextLabel = priorContext.trim() && ['next_line', 'continue', 'custom', 'prompt'].includes(mode)
@@ -803,7 +1197,7 @@ async function startServer() {
                 .join('\n');
             })
             .join('\n\n')
-        : '(none globally applied)';
+        : '(none globally applied — still strictly sync rhythm, phrasing, Key mood, Grid timing, and Markers to Main Instrumental audio)';
 
       const inactiveLyricists = allSavedLyricists.filter((l) => !l.isActive);
       const inactiveLyricistsBlock = inactiveLyricists.length
@@ -823,6 +1217,23 @@ async function startServer() {
       const refTextEntries: Array<{ idx: number; name: string }> = [];
       const audioParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
       let totalAudioB64Chars = 0;
+
+      // Always attach Main Instrumental audio wave file first (Audio Clip #1) when uploaded so AI directly hears it
+      const instAudioB64 = String(inst.audioBase64 || '').trim();
+      const instRawMime = String(inst.audioMimeType || 'audio/wav').trim().toLowerCase();
+      const instAudioMime = instRawMime.startsWith('audio/') ? instRawMime.split(';')[0] : 'audio/wav';
+      let instAttachedAudioTag = '';
+      if (instAudioB64 && instAudioB64.length <= 6_000_000 && totalAudioB64Chars + instAudioB64.length <= 16_000_000) {
+        audioParts.push({
+          inlineData: {
+            mimeType: instAudioMime,
+            data: instAudioB64,
+          },
+        });
+        totalAudioB64Chars += instAudioB64.length;
+        instAttachedAudioTag = ` [Exact Main Instrumental audio wave file attached as audio clip #${audioParts.length} for direct listening]`;
+      }
+
       const cappedAudioRefs = audioRefs.slice(0, 12);
       const refsBlock = cappedAudioRefs.length
         ? cappedAudioRefs
@@ -859,12 +1270,18 @@ async function startServer() {
                 totalAudioB64Chars += b64.length;
                 attachedAudioTag = ` [Exact audio clip #${audioParts.length} attached directly for listening]`;
               }
+              const activePluginsList = Array.isArray(r.activePlugins)
+                ? r.activePlugins.map((p: unknown) => String(p || '').trim()).filter(Boolean)
+                : [];
               const vibeLine = hasBlankVibe
                 ? `   Acoustic Vibe / Description: (Blank — user deleted description text; ignore text description and listen to / use Audio Reference #${idx}'s actual audio file${attachedAudioTag ? ' attached directly' : ''} with 100% accuracy${extraNote})`
                 : `   Acoustic Vibe${r.userLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${rVibe}${extraNote}`;
               return [
                 `Audio Reference #${idx} — File: "${rName}"${attachedAudioTag}`,
                 vibeLine,
+                activePluginsList.length
+                  ? `   Active Audio Reference Insert FX Rack (A-E): ${activePluginsList.join(' -> ')}`
+                  : '',
                 rDetectedLyrics
                   ? `   Auto-Detected Spoken/Sung Lyrics in Audio #${idx}:\n   <<<\n${rDetectedLyrics}\n   >>>`
                   : '',
@@ -960,21 +1377,35 @@ async function startServer() {
         }
       }
 
-      // Format chronological Markers Timeline & active section scoping
+      // Format chronological Markers Timeline & active section scoping (complete Timestamp + Bar|Beat + Title + Advanced Marker Box instructions)
       const fmtClock = (sec: number) => {
         const s = Math.max(0, Math.floor(sec));
         return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
       };
+      const fmtClockPrecise = (sec: number) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const mins = Math.floor(s / 60);
+        const rem = s - mins * 60;
+        const secs = Math.floor(rem);
+        const ms = Math.floor((rem - secs) * 1000);
+        return `${mins}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+      };
       let markersBlock = '';
       if (instMarkers.length === 1) {
         const m0 = instMarkers[0];
+        const m0TimeSec = Number(m0.timeSec);
+        const m0Clock = String(m0.timeClock || fmtClock(m0TimeSec));
+        const m0Precise = String(m0.timeClockPrecise || fmtClockPrecise(m0TimeSec));
+        const m0BarBeat =
+          String(m0.barBeat || '').trim() ||
+          (validBpmNum ? formatBarBeatFromSec(m0TimeSec, validBpmNum, instGridOriginSec) : '');
         markersBlock =
-          `MAIN INSTRUMENTAL SECTION MARKERS (1 MARKER PRESENT — APPLIES ACROSS THE ENTIRE INSTRUMENTAL 0:00 TO END):\n` +
-          `- Marker #1 @ ${fmtClock(Number(m0.timeSec))}` +
-          (m0.title ? ` | Title: "${String(m0.title).trim()}"` : ' | (Untitled)') +
+          `MAIN INSTRUMENTAL SECTION MARKERS (1 MARKER APPLIED — ALWAYS OBEY BOTH MARKER TITLE AND ADVANCED MARKER BOX ACROSS THE INSTRUMENTAL):\n` +
+          `- Marker #1 @ ${m0Clock} (${m0Precise})${m0BarBeat ? ` [${m0BarBeat}]` : ''}` +
+          (m0.title ? ` | Marker Title: "${String(m0.title).trim()}"` : ' | Marker Title: (Untitled)') +
           (m0.promptText
-            ? `\n  MANDATORY INSTRUCTIONS FOR ENTIRE INSTRUMENTAL:\n  <<<\n${String(m0.promptText).trim()}\n  >>>`
-            : ' | (No extra instructions entered)');
+            ? `\n  ADVANCED MARKER TEXT (AI directions, lyrics, Lyricists, Image # or Audio Reference # instructions — OBEY STRICTLY):\n  <<<\n${String(m0.promptText).trim()}\n  >>>`
+            : '\n  ADVANCED MARKER TEXT: (none entered)');
       } else if (instMarkers.length > 1) {
         let activeMarkerIdx = 0;
         for (let i = 0; i < instMarkers.length; i++) {
@@ -985,19 +1416,23 @@ async function startServer() {
         const markerLines = instMarkers.map((m, i) => {
           const startS = Number(m.timeSec);
           const nextS = i + 1 < instMarkers.length ? Number(instMarkers[i + 1].timeSec) : instDurationSec || null;
+          const startPrecise = String(m.timeClockPrecise || fmtClockPrecise(startS));
           const rangeLabel = nextS !== null ? `${fmtClock(startS)} -> ${fmtClock(nextS)}` : `${fmtClock(startS)} -> end`;
+          const barBeatStr =
+            String(m.barBeat || '').trim() ||
+            (validBpmNum ? formatBarBeatFromSec(startS, validBpmNum, instGridOriginSec) : '');
           const isPlayheadHere = i === activeMarkerIdx;
           return (
-            `- Marker #${i + 1} [${rangeLabel}]${isPlayheadHere ? ' [CURRENT PLAYHEAD POSITION]' : ''}` +
-            (m.title ? ` | Title: "${String(m.title).trim()}"` : ' | (Untitled)') +
+            `- Marker #${i + 1} [${rangeLabel} | Exact=${startPrecise}${barBeatStr ? ` | Grid=${barBeatStr}` : ''}]${isPlayheadHere ? ' [CURRENT PLAYHEAD POSITION]' : ''}` +
+            (m.title ? ` | Marker Title: "${String(m.title).trim()}"` : ' | Marker Title: (Untitled)') +
             (m.promptText
-              ? `\n  SECTION INSTRUCTIONS (STRICTLY APPLIES ONLY TO THIS TIMESTAMP RANGE ${rangeLabel}):\n  <<<\n${String(m.promptText).trim()}\n  >>>`
-              : '')
+              ? `\n  ADVANCED MARKER TEXT FOR ${rangeLabel} (AI directions, lyrics, Lyricists, Image # or Audio Reference # instructions — OBEY STRICTLY):\n  <<<\n${String(m.promptText).trim()}\n  >>>`
+              : '\n  ADVANCED MARKER TEXT: (none entered)')
           );
         });
         markersBlock =
-          `MAIN INSTRUMENTAL SECTION MARKERS (${instMarkers.length} MARKERS — EACH MARKER STRICTLY GOVERNS ITS OWN TIMESTAMP RANGE UP TO THE NEXT MARKER):\n` +
-          `Current Playhead Position: ${fmtClock(instCurrentTimeSec)}. Apply every section marker faithfully in its exact musical section (e.g. Verse 1, Hook/Chorus, Verse 2) without leaking a marker's instructions outside its section:\n` +
+          `MAIN INSTRUMENTAL SECTION MARKERS (${instMarkers.length} MARKERS APPLIED — EACH MARKER STRICTLY GOVERNS ITS OWN TIMESTAMP + GRID RANGE WITH BOTH MARKER TITLE AND ADVANCED MARKER TEXT):\n` +
+          `Current Playhead Position: ${fmtClock(instCurrentTimeSec)} (${fmtClockPrecise(instCurrentTimeSec)})${instPlayheadBarBeat ? ` [${instPlayheadBarBeat}]` : ''}. Obey BOTH every Marker Title AND every Marker's Advanced Marker Text (including any named Lyricists, Image #, Audio Reference #, lyrics, or AI directions) faithfully inside its exact timestamp & Bar|Beat span:\n` +
           markerLines.join('\n');
       }
 
@@ -1136,13 +1571,19 @@ async function startServer() {
           : '';
 
       const instSummaryLine = [
-        `Instrumental: ${instName}`,
+        `Instrumental: ${instName}${instAttachedAudioTag}`,
         instFnTitle ? `Parsed Instrumental Title: "${instFnTitle}"` : '',
         instFnProducer
           ? `Main Producer (from filename): "${instFnProducer}"${instFnCollabs.length ? ` (Collaborators: ${instFnCollabs.join(', ')})` : ''}`
           : '',
         instVibe ? `Acoustic Vibe${instLockedVibe ? ' (USER-LOCKED AUTHORITATIVE)' : ''}: ${instVibe}` : '',
-        `Effective BPM: ${effBpm}${manualBpm ? ' (Locked)' : detectedBpm ? ' (Auto-detected)' : ''} | Effective Key: ${effKey}${manualKey ? ' (Locked)' : detectedKey ? ' (Auto-detected)' : ''}`,
+        `Effective BPM: ${effBpm}${manualBpm ? ' (Locked)' : detectedBpm ? ' (Auto-detected)' : ''}${beatSecStr ? ` (1 Beat=${beatSecStr}s, 1 4/4 Bar=${barSecStr}s)` : ''} | Effective Key: ${effKey}${manualKey ? ' (Locked)' : detectedKey ? ' (Auto-detected)' : ''}`,
+        `Audio Wave Grid & Magic Wand Sync: Grid=${instGridActive ? 'ACTIVE' : 'Inactive'} | Division=${instGridDivision} | Bar 1 Beat 1 Origin=${instGridOriginSec.toFixed(4)}s${instGridManuallySynced ? ' [MANUALLY SYNCED WITH MAGIC WAND — Bar 1 Beat 1 locked exactly here]' : instGridActive ? ' [Auto onset-synced]' : ''} | Current Playhead=${fmtClockPrecise(instCurrentTimeSec)}${instPlayheadBarBeat ? ` (${instPlayheadBarBeat})` : ''}${instDurationSec > 0 ? ` / ${fmtClock(instDurationSec)}` : ''}`,
+        instWaveformContour
+          ? `Main Instrumental Waveform Structure: ${instWaveformContour}`
+          : instWaveformMode
+          ? `Waveform Format: ${instWaveformMode}`
+          : '',
         instDetectedLyrics
           ? `Auto-Detected Lyrics/Vocals Heard Inside Main Instrumental:\n<<<\n${instDetectedLyrics}\n>>>`
           : '',
@@ -1164,7 +1605,7 @@ async function startServer() {
       const userPrompt = [
         `SONG BRIEF:\nTitle: ${lockedTitle ? `${lockedTitle} (Locked)` : 'Untitled'}\nSubject: ${brief.subject || 'Not specified'}\nPerspective: ${brief.perspective || 'First person (I)'}\nEmotional Direction: ${brief.emotionalDirection || 'Not specified'}\nIntensity: ${emotionalIntensity}\nSyllables/line: ${syllableTarget || 'Flexible'}`,
         `ACTIVE LYRICIST PERSONA(S):\n${lyricistBlock}${inactiveLyricistsBlock}${lyricistAudioBridge}`,
-        `INSTRUMENTAL CONTEXT:\n${instSummaryLine}`,
+        `MAIN INSTRUMENTAL AUDIO WAVE, BPM, KEY & SYNCED GRID TELEMETRY:\n${instSummaryLine}`,
         markersBlock,
         `AUDIO REFERENCES (1-TO-1 PER-FILE ATTRIBUTION & PAPER-WITH-PENCIL CLASSIFICATION):\n${refsBlock}`,
         `ALBUM ARTWORK / IMAGE REFERENCE (APPLY ONLY CURRENTLY DISPLAYED IMAGE BY DEFAULT UNLESS OTHER IMAGE NUMBERS EXPLICITLY REQUESTED):\n${imgBlock}`,
@@ -1184,7 +1625,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are a collaborative songwriting assistant with full awareness of everything in the current session at all times: Song Title & Brief, Main Instrumental (parsed filename Title/BPM/Key/Producer, acoustic audio/vibe, auto-detected vocals/lyrics, and Paper-with-Pencil notes), Effective BPM & Musical Key (always lock syllable cadence, rhythmic pocket, tempo feel, and harmonic mood to the active BPM and Key across EVERY default/custom button, prompt, and active Lyricist), Section Markers (if 1 marker exists, apply across the whole song; if multiple markers exist, strictly scope each marker to its timestamp span up to the next marker and follow unrestricted marker directions including named Lyricists, numbered Images #1-#24, or numbered Audio References #1-#12), ALL Audio References (#1-#12, auto-detected lyrics, and Paper-with-Pencil text where you automatically distinguish actual song lyrics vs AI vibe/prompt directions), Album Artwork (use ONLY the currently displayed 1:1 artwork by default whenever images are uploaded unless explicit image numbers or all images are requested), ALL Active Lyricists & Library Lyricists (when requested), Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. Output clean lyrics directly with zero meta-commentary.',
+            'You are a collaborative songwriting assistant with full real-time awareness of everything in the current session at all times (whether a Lyricist Persona is active or NO Lyricist Persona is active, and across every default button, custom AI button, and user prompt): Song Title & Brief, Main Instrumental audio wave file (directly attached as audio clip #1 when uploaded plus full waveform contour, parsed filename Title/BPM/Key/Producer, acoustic vibe, auto-detected vocals/lyrics, and Paper-with-Pencil notes), Effective BPM & Musical Key (always lock syllable cadence, rhythmic pocket, tempo feel, and harmonic mood strictly to the active BPM and Key), Exact Beat Grid & Magic Wand Bar-1 Beat-1 Sync (align bars, downbeats, phrasing, and transitions to the exact Grid state, Origin timestamp, and Division), ALL Applied Section Markers (read and obey BOTH every Marker Title AND every Marker Advanced Marker Text Box along with exact timestamps and Bar|Beat coordinates — including any named Lyricists, numbered Images #1-#24, numbered Audio References #1-#12, lyrics, or AI directions), ALL Audio References (#1-#12, auto-detected lyrics, and Paper-with-Pencil text where you automatically distinguish actual song lyrics vs AI vibe/prompt directions), Album Artwork (use ONLY the currently displayed 1:1 artwork by default whenever images are uploaded unless explicit image numbers or all images are requested), ALL Active Lyricists & Library Lyricists (when requested), Displayed Lyrics Sheets (1 to 3), Locked Lines, and Selected Text. Output clean lyrics directly with zero meta-commentary.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           ...(isDirectMode
             ? {
@@ -1226,7 +1667,7 @@ async function startServer() {
         },
       });
 
-      const rawOutput = (response?.text || '').trim();
+      const rawOutput = extractResponseTextSafe(response);
       if (!rawOutput) {
         res.status(502).json({ error: 'Gemini returned empty lyric suggestions.' });
         return;
@@ -1252,81 +1693,75 @@ async function startServer() {
             combinedCmd
           );
         let validatedSheetUpdates: Array<{ sheetId: string; applyMode: 'append' | 'replace_all' | 'replace_selection'; lyrics: string }> = [];
-        try {
-          let toParse = rawOutput.trim();
-          if (toParse.startsWith('```')) {
-            toParse = toParse.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        const parsed = parseJsonObjectSafe(rawOutput);
+        if (parsed) {
+          if (typeof parsed.lyrics === 'string' && parsed.lyrics.trim()) {
+            cleanLyrics = parsed.lyrics.trim();
           }
-          const parsed = JSON.parse(toParse);
-          if (parsed && typeof parsed === 'object') {
-            if (typeof parsed.lyrics === 'string' && parsed.lyrics.trim()) {
-              cleanLyrics = parsed.lyrics.trim();
-            }
-            const candidateMode = String(parsed.applyMode || '').toLowerCase();
-            if (!lyricsText.trim()) {
-              applyMode = 'replace_all';
-            } else if (candidateMode === 'replace_all') {
-              const firstExistingContent = lyricsText
-                .split(/\r?\n/)
-                .map((ln) => ln.trim())
-                .find((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
-              const droppedExisting = Boolean(
-                firstExistingContent && !cleanLyrics.toLowerCase().includes(firstExistingContent.toLowerCase())
-              );
-              if (
-                selectedText.trim() &&
-                (mode === 'rewrite' || mode === 'revise' || mode === 'shorten' || mode === 'emotion') &&
-                droppedExisting
-              ) {
-                applyMode = 'replace_selection';
-              } else if (!lyricsText.trim() || isExplicitEditAction || !droppedExisting) {
-                applyMode = 'replace_all';
-              } else {
-                applyMode = 'append';
-              }
-            } else if (candidateMode === 'replace_selection' && selectedText.trim()) {
+          const candidateMode = String(parsed.applyMode || '').toLowerCase();
+          if (!lyricsText.trim()) {
+            applyMode = 'replace_all';
+          } else if (candidateMode === 'replace_all') {
+            const firstExistingContent = lyricsText
+              .split(/\r?\n/)
+              .map((ln) => ln.trim())
+              .find((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
+            const droppedExisting = Boolean(
+              firstExistingContent && !cleanLyrics.toLowerCase().includes(firstExistingContent.toLowerCase())
+            );
+            if (
+              selectedText.trim() &&
+              (mode === 'rewrite' || mode === 'revise' || mode === 'shorten' || mode === 'emotion') &&
+              droppedExisting
+            ) {
               applyMode = 'replace_selection';
-            } else if (candidateMode === 'append') {
-              if (
-                selectedText.trim() &&
-                (mode === 'rewrite' || mode === 'revise' || mode === 'shorten')
-              ) {
-                applyMode = 'replace_selection';
-              } else {
-                applyMode = lyricsText.trim() ? 'append' : 'replace_all';
-              }
+            } else if (!lyricsText.trim() || isExplicitEditAction || !droppedExisting) {
+              applyMode = 'replace_all';
+            } else {
+              applyMode = 'append';
             }
-
-            if (visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom') && Array.isArray(parsed.sheetUpdates)) {
-              const visibleMap = new Map(visibleSheets.map((s) => [String(s.id), s]));
-              for (const u of parsed.sheetUpdates) {
-                if (!u || typeof u !== 'object') continue;
-                const sid = String(u.sheetId || '').trim();
-                const targetSheet = visibleMap.get(sid);
-                const uLyrics = typeof u.lyrics === 'string' ? u.lyrics.trim() : '';
-                if (!targetSheet || !uLyrics) continue;
-                const targetExisting = String(targetSheet.lyricsText || '');
-                const targetSel = String(targetSheet.selectedText || '').trim();
-                const rawMode = String(u.applyMode || 'append').toLowerCase();
-                let resolvedMode: 'append' | 'replace_all' | 'replace_selection' = 'append';
-                if (!targetExisting.trim()) {
-                  resolvedMode = 'replace_all';
-                } else if (rawMode === 'replace_selection' && targetSel) {
-                  resolvedMode = 'replace_selection';
-                } else if (rawMode === 'replace_all') {
-                  resolvedMode = 'replace_all';
-                } else {
-                  resolvedMode = 'append';
-                }
-                validatedSheetUpdates.push({
-                  sheetId: sid,
-                  applyMode: resolvedMode,
-                  lyrics: uLyrics.replace(/^"(.*)"$/s, '$1').trim(),
-                });
-              }
+          } else if (candidateMode === 'replace_selection' && selectedText.trim()) {
+            applyMode = 'replace_selection';
+          } else if (candidateMode === 'append') {
+            if (
+              selectedText.trim() &&
+              (mode === 'rewrite' || mode === 'revise' || mode === 'shorten')
+            ) {
+              applyMode = 'replace_selection';
+            } else {
+              applyMode = lyricsText.trim() ? 'append' : 'replace_all';
             }
           }
-        } catch {
+
+          if (visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom') && Array.isArray(parsed.sheetUpdates)) {
+            const visibleMap = new Map(visibleSheets.map((s) => [String(s.id), s]));
+            for (const u of parsed.sheetUpdates) {
+              if (!u || typeof u !== 'object') continue;
+              const sid = String(u.sheetId || '').trim();
+              const targetSheet = visibleMap.get(sid);
+              const uLyrics = typeof u.lyrics === 'string' ? u.lyrics.trim() : '';
+              if (!targetSheet || !uLyrics) continue;
+              const targetExisting = String(targetSheet.lyricsText || '');
+              const targetSel = String(targetSheet.selectedText || '').trim();
+              const rawMode = String(u.applyMode || 'append').toLowerCase();
+              let resolvedMode: 'append' | 'replace_all' | 'replace_selection' = 'append';
+              if (!targetExisting.trim()) {
+                resolvedMode = 'replace_all';
+              } else if (rawMode === 'replace_selection' && targetSel) {
+                resolvedMode = 'replace_selection';
+              } else if (rawMode === 'replace_all') {
+                resolvedMode = 'replace_all';
+              } else {
+                resolvedMode = 'append';
+              }
+              validatedSheetUpdates.push({
+                sheetId: sid,
+                applyMode: resolvedMode,
+                lyrics: uLyrics.replace(/^"(.*)"$/s, '$1').trim(),
+              });
+            }
+          }
+        } else {
           cleanLyrics = rawOutput.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
         }
 
@@ -1349,6 +1784,208 @@ async function startServer() {
       res.status(502).json({
         error: `Lyric generation failed: ${err instanceof Error ? err.message : String(err)}`,
       });
+    }
+  });
+
+  app.post('/api/preview/daw-ai', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured in server environment.',
+      });
+      return;
+    }
+    try {
+      const body = req.body || {};
+      const prompt = String(body.prompt || '').trim();
+      const session = body.session && typeof body.session === 'object' ? body.session : {};
+      const lyricsText = String(body.lyricsText || '').trim();
+      const songTitle = String(body.songTitle || session.sessionName || 'Untitled').trim();
+      const bpm = String(body.bpm || session.bpm || '120').trim();
+      const musicalKey = String(body.musicalKey || 'Not set').trim();
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+
+      const tracks: any[] = Array.isArray(session.tracks) ? session.tracks : [];
+      const buses: any[] = Array.isArray(session.buses) ? session.buses : [];
+      const markers: any[] = Array.isArray(session.memoryLocations) ? session.memoryLocations : [];
+
+      const trackLines = tracks.slice(0, 64).map((t: any, i: number) => {
+        const inserts = Array.isArray(t.inserts)
+          ? t.inserts
+              .map((ins: any, idx: number) =>
+                ins && ins.name ? `${'ABCDEFGHIJ'[idx]}:${ins.name}${ins.bypassed ? '(BYP)' : ''}` : null
+              )
+              .filter(Boolean)
+          : [];
+        const sends = Array.isArray(t.sends)
+          ? t.sends
+              .map((s: any, idx: number) =>
+                s && s.busId ? `${'ABCDEFGHIJ'[idx]}->${s.busId}(${s.levelDb ?? 0}dB)` : null
+              )
+              .filter(Boolean)
+          : [];
+        return `#${i + 1} ${t.name || 'Track'} [${t.type || 'audio'}/${t.signalFlow?.isMonoToStereo ? `mono->Stereo(${t.signalFlow.switchSlotLabel})` : t.channelFormat || 'mono'}] Vol=${t.volumeDb ?? 0}dB Pan=${t.pan ?? 0} Out=${t.outputBusId || 'master'} Inserts=[${inserts.join(', ') || 'none'}] Sends=[${sends.join(', ') || 'none'}] Clips=${Array.isArray(t.clips) ? t.clips.length : 0}`;
+      });
+
+      const markerLines = markers
+        .slice(0, 32)
+        .map((m: any, i: number) => `- #${m.number ?? i + 1} @ ${Number(m.timeSec || 0).toFixed(2)}s: ${m.name || 'Location'}`);
+
+      const userPrompt = [
+        `SESSION CONTEXT:`,
+        `Song: ${songTitle} | BPM: ${bpm} | Key: ${musicalKey} | SampleRate: ${session.sampleRate || 48000}Hz / ${session.bitDepth || 24}-bit`,
+        `Buses (${buses.length}): ${buses.slice(0, 24).map((b: any) => b.name || b.id).join(', ') || 'Main Out'}`,
+        `Tracks (${tracks.length} total):\n${trackLines.join('\n') || '(none)'}`,
+        markerLines.length ? `Memory Locations:\n${markerLines.join('\n')}` : '',
+        lyricsText ? `Current Lyrics:\n<<<\n${lyricsText.slice(0, 2500)}\n>>>` : '',
+        `\nUSER REQUEST:\n${prompt || 'Suggest an optimal vocal chain, Mono-to-Stereo insert placement, Bus-to-Aux routing, and mix balance for this session.'}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const started = Date.now();
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        ...(requestedModel ? { model: requestedModel } : {}),
+        contents: { parts: [{ text: userPrompt }] },
+        config: {
+          systemInstruction:
+            'You are an expert Pro Tools 2021.6/2021.7 mixing, vocal production, Bus-to-Aux routing, and arrangement assistant in AI Songwriter Studio. Reference the exact track names, Inserts A-J, Sends A-J, Mono/Mono-to-Stereo signal flow, BPM, Key, and lyrics concisely and actionably.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const text = extractResponseTextSafe(response);
+      if (!text) {
+        res.status(502).json({ error: 'Model returned an empty response.' });
+        return;
+      }
+      res.json({ text, model: modelUsed, elapsedMs: Date.now() - started });
+    } catch (err) {
+      res.status(502).json({
+        error: `Studio DAW AI failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/daw-ptx-parse', (req, res) => {
+    try {
+      const body = req.body || {};
+      const fileName = String(body.fileName || 'Session.ptx').trim();
+      const aaxNotice =
+        'Binary AAX plugin settings inside .ptx files cannot be automatically translated into VST3/Web Audio presets. Review the detected tracks and AAX plugins checklist below, load matching plugins once, and save a Studio session.';
+
+      if (fileName.toLowerCase().endsWith('.txt') || typeof body.textContent === 'string') {
+        const text = String(body.textContent || (body.contentBase64 ? Buffer.from(String(body.contentBase64), 'base64').toString('utf8') : ''));
+        const lines = text.split(/\r?\n/);
+        let sessionName = fileName.replace(/\.[^.]+$/, '');
+        let sampleRate = 48000;
+        let bitDepth = 24;
+        const tracks: any[] = [];
+        const detectedAaxPlugins: Array<{ trackName: string; pluginName: string }> = [];
+        const memoryLocations: any[] = [];
+        let section = '';
+        let currentTrack: any = null;
+        for (const rawLn of lines) {
+          const ln = rawLn.trim();
+          if (!ln) continue;
+          const mName = ln.match(/^SESSION NAME:\s*(.+)$/i);
+          if (mName) { sessionName = mName[1].trim(); continue; }
+          const mSr = ln.match(/^SAMPLE RATE:\s*([0-9.]+)/i);
+          if (mSr) { sampleRate = Math.round(Number(mSr[1]) || 48000); continue; }
+          const mBd = ln.match(/^BIT DEPTH:\s*(\d+)/i);
+          if (mBd) { bitDepth = Number(mBd[1]) || 24; continue; }
+          if (/^T R A C K\s+L I S T I N G/i.test(ln) || /^TRACK NAME:/i.test(ln)) {
+            section = 'tracks';
+            if (/^TRACK NAME:/i.test(ln)) {
+              const tName = ln.split(':').slice(1).join(':').trim();
+              currentTrack = {
+                name: tName,
+                type: /aux/i.test(tName) ? 'aux' : /master/i.test(tName) ? 'master' : 'audio',
+                channelFormat: /(\.st|stereo|bus|master|beat|inst)/i.test(tName) ? 'stereo' : 'mono',
+                clips: [],
+              };
+              tracks.push(currentTrack);
+            }
+            continue;
+          }
+          if (/^M A R K E R S\s+L I S T I N G/i.test(ln)) { section = 'markers'; continue; }
+          if (/^P L U G - I N S\s+L I S T I N G/i.test(ln)) { section = 'plugins'; continue; }
+          if (section === 'tracks' && currentTrack) {
+            const mPlug = ln.match(/^PLUG-INS?:\s*(.+)$/i);
+            if (mPlug) {
+              for (const p of mPlug[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+                detectedAaxPlugins.push({ trackName: currentTrack.name, pluginName: p });
+              }
+            }
+            const mFmt = ln.match(/^(?:FORMAT|CHANNEL WIDTH):\s*(mono|stereo)/i);
+            if (mFmt) currentTrack.channelFormat = mFmt[1].toLowerCase();
+          } else if (section === 'markers') {
+            const cols = rawLn.split('\t').map((s) => s.trim()).filter(Boolean);
+            if (cols.length >= 3 && /^\d+$/.test(cols[0])) {
+              memoryLocations.push({ id: `mkr-ptx-${cols[0]}`, number: Number(cols[0]), timeSec: 0, name: cols[cols.length - 1] });
+            }
+          }
+        }
+        res.json({
+          ok: true,
+          sourceFormat: 'ptx_export_txt',
+          sessionName,
+          sampleRate,
+          bitDepth,
+          tracks,
+          memoryLocations,
+          detectedAaxPlugins,
+          aaxNotice,
+        });
+        return;
+      }
+
+      const buf = Buffer.from(String(body.contentBase64 || ''), 'base64');
+      if (buf.length < 16) {
+        res.status(400).json({ error: 'Empty or invalid .ptx file.' });
+        return;
+      }
+      const asciiTokens = (buf.toString('latin1').match(/[A-Za-z0-9][A-Za-z0-9 _().#-]{2,64}/g) || []).map((s) => s.trim());
+      const aaxRx = /(pro-q|pro-c|pro-l|pro-r|eq3|dyn3|d-verb|mod delay|auto-tune|autotune|melodyne|cla-2a|cla-76|rcomp|rvox|valhalla|decapitator|echoboy|ozone|nectar|neutron|maxim)/i;
+      const trkRx = /(vox|vocal|lead|adlib|beat|inst|drum|808|bass|aux|master|hook|verse|audio)/i;
+      const seenT = new Set<string>();
+      const seenA = new Set<string>();
+      const tracks: any[] = [];
+      const detectedAaxPlugins: Array<{ trackName: string; pluginName: string }> = [];
+      for (const tok of asciiTokens) {
+        const low = tok.toLowerCase();
+        if (aaxRx.test(low)) {
+          if (!seenA.has(low)) {
+            seenA.add(low);
+            detectedAaxPlugins.push({ trackName: '(Detected in .ptx)', pluginName: tok });
+          }
+          continue;
+        }
+        if (tok.length <= 36 && trkRx.test(low) && !/(pro tools|digidesign|avid)/i.test(low) && !/\.(wav|aif|mp3|flac)$/i.test(low)) {
+          if (!seenT.has(low)) {
+            seenT.add(low);
+            tracks.push({
+              name: tok,
+              type: /aux/i.test(low) ? 'aux' : /master/i.test(low) ? 'master' : 'audio',
+              channelFormat: /(beat|inst|aux|master|st|stereo|verb|delay)/i.test(low) ? 'stereo' : 'mono',
+              clips: [],
+            });
+          }
+        }
+      }
+      res.json({
+        ok: true,
+        sourceFormat: 'ptx_binary',
+        sessionName: fileName.replace(/\.[^.]+$/, ''),
+        sampleRate: 48000,
+        bitDepth: 24,
+        tracks,
+        memoryLocations: [],
+        detectedAaxPlugins,
+        aaxNotice,
+      });
+    } catch (err) {
+      res.status(400).json({ error: `PTX parse error: ${err instanceof Error ? err.message : String(err)}` });
     }
   });
 
@@ -1426,4 +2063,8 @@ async function startServer() {
   });
 }
 
-startServer();
+export { startServer };
+
+if (process.env.SONGWRITER_NO_AUTOSTART !== '1') {
+  startServer();
+}

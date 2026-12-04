@@ -1,0 +1,853 @@
+/* Pro Tools 2021.6 / 2021.7 Dark & Classic UI Theme for Windows 11 Studio Tab
+ * Isolated from Lyrics Studio (styles.css). Does not touch any existing Lyrics elements.
+ */
+
+.daw-shell {
+  --pt-bg: #1b1b1f;
+  --pt-bg-deep: #131316;
+  --pt-panel: #25252b;
+  --pt-panel-2: #2d2d34;
+  --pt-strip: #28282f;
+  --pt-strip-alt: #232329;
+  --pt-border: #3a3a44;
+  --pt-border-dark: #101014;
+  --pt-text: #e6e7eb;
+  --pt-text-dim: #9ca3af;
+  --pt-blue: #3b82f6;
+  --pt-blue-bright: #60a5fa;
+  --pt-cyan: #22d3ee;
+  --pt-green: #22c55e;
+  --pt-amber: #f59e0b;
+  --pt-red: #ef4444;
+  --pt-solo: #eab308;
+  --pt-mute: #f97316;
+  --pt-wave-bg: #17181c;
+  --pt-ruler-bg: #202127;
+  --pt-fader-track: #141418;
+  --pt-slot-bg: #1d1e23;
+
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 46px);
+  min-height: 540px;
+  background: var(--pt-bg);
+  color: var(--pt-text);
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 12px;
+  user-select: none;
+  overflow: hidden;
+  position: relative;
+}
+
+.daw-shell.pt-theme-classic {
+  --pt-bg: #8a8d93;
+  --pt-bg-deep: #6b6e74;
+  --pt-panel: #a8abb0;
+  --pt-panel-2: #b9bcc2;
+  --pt-strip: #b0b3b9;
+  --pt-strip-alt: #a4a7ad;
+  --pt-border: #555860;
+  --pt-border-dark: #3f4248;
+  --pt-text: #111317;
+  --pt-text-dim: #2f333a;
+  --pt-wave-bg: #dcdedf;
+  --pt-ruler-bg: #9c9fa5;
+  --pt-fader-track: #4c4f57;
+  --pt-slot-bg: #c6c9ce;
+}
+
+.daw-shell.hidden {
+  display: none !important;
+}
+
+/* Pro Tools 2021 Menu Bar */
+.pt-menubar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--pt-bg-deep);
+  border-bottom: 1px solid var(--pt-border-dark);
+  padding: 0 8px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.pt-menus-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pt-menu-wrap {
+  position: relative;
+}
+
+.pt-menu-btn {
+  background: transparent;
+  color: var(--pt-text);
+  border: 1px solid transparent;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 2px;
+}
+
+.pt-menu-btn:hover,
+.pt-menu-wrap.open .pt-menu-btn {
+  background: var(--pt-panel-2);
+  border-color: var(--pt-border);
+}
+
+.pt-menu-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 245px;
+  background: var(--pt-panel);
+  border: 1px solid var(--pt-border);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  z-index: 220;
+  padding: 4px 0;
+  border-radius: 3px;
+}
+
+.pt-menu-dropdown.hidden {
+  display: none;
+}
+
+.pt-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 5px 12px;
+  background: transparent;
+  border: 0;
+  color: var(--pt-text);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pt-menu-item:hover {
+  background: var(--pt-blue);
+  color: #fff;
+}
+
+.pt-menu-item .pt-k {
+  opacity: 0.72;
+  font-family: Consolas, monospace;
+  font-size: 10px;
+}
+
+.pt-menu-sep {
+  height: 1px;
+  background: var(--pt-border);
+  margin: 4px 0;
+}
+
+.pt-menubar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.pt-status-chip {
+  padding: 1px 7px;
+  border-radius: 2px;
+  background: var(--pt-panel);
+  border: 1px solid var(--pt-border);
+  color: var(--pt-text-dim);
+  font-family: Consolas, monospace;
+  font-size: 10px;
+}
+
+/* Pro Tools 2021 Main Toolbar (Edit Modes + Tools + Counter + Transport + System Usage) */
+.pt-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  background: linear-gradient(180deg, var(--pt-panel-2) 0%, var(--pt-panel) 100%);
+  border-bottom: 1px solid var(--pt-border-dark);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.pt-cluster {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  background: var(--pt-bg-deep);
+  border: 1px solid var(--pt-border);
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.pt-modes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 54px);
+  gap: 2px;
+}
+
+.pt-btn {
+  background: var(--pt-panel-2);
+  color: var(--pt-text);
+  border: 1px solid var(--pt-border);
+  border-radius: 2px;
+  padding: 3px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.pt-btn:hover {
+  border-color: var(--pt-blue-bright);
+}
+
+.pt-btn.active {
+  background: var(--pt-blue);
+  border-color: var(--pt-blue-bright);
+  color: #ffffff;
+}
+
+.pt-btn.pt-mode-grid.active {
+  background: #2563eb;
+}
+
+.pt-btn.pt-mode-shuffle.active {
+  background: #9333ea;
+}
+
+.pt-btn.pt-mode-spot.active {
+  background: #0d9488;
+}
+
+.pt-btn.pt-rec-active {
+  background: var(--pt-red);
+  border-color: #fca5a5;
+  color: #fff;
+  animation: ptPulseRec 1.1s infinite ease-in-out;
+}
+
+.pt-btn.pt-play-active {
+  background: #16a34a;
+  border-color: #86efac;
+  color: #fff;
+}
+
+.pt-btn.pt-focus-btn {
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  padding: 3px 7px;
+}
+
+.pt-btn.pt-focus-btn.active {
+  background: var(--pt-amber);
+  color: #111;
+  border-color: #fde68a;
+}
+
+@keyframes ptPulseRec {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
+/* Pro Tools Big Counter */
+.pt-counter-box {
+  background: #0b0c0f;
+  border: 1px solid var(--pt-border);
+  border-radius: 3px;
+  padding: 2px 10px;
+  min-width: 175px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: #38bdf8;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.pt-counter-main {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.15;
+}
+
+.pt-counter-sub {
+  font-size: 10px;
+  color: #84cc16;
+  display: flex;
+  gap: 8px;
+}
+
+.pt-grid-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.pt-select-mini,
+.pt-input-mini {
+  background: var(--pt-bg-deep);
+  color: var(--pt-text);
+  border: 1px solid var(--pt-border);
+  border-radius: 2px;
+  padding: 2px 5px;
+  font-size: 11px;
+  font-family: Consolas, monospace;
+}
+
+.pt-input-mini {
+  width: 52px;
+  text-align: center;
+}
+
+/* System Usage & Clip Indicator Cluster */
+.pt-sys-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 7px;
+  background: #0f1014;
+  border: 1px solid var(--pt-border);
+  border-radius: 3px;
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.pt-clip-led {
+  padding: 2px 6px;
+  border-radius: 2px;
+  background: #1f2937;
+  color: #94a3b8;
+  border: 1px solid #374151;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pt-clip-led.clipped {
+  background: #dc2626;
+  color: #fff;
+  border-color: #fca5a5;
+}
+
+/* View Banner & Toggle Bar */
+.pt-view-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  background: var(--pt-panel);
+  border-bottom: 1px solid var(--pt-border);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.pt-view-checks {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pt-view-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  color: var(--pt-text);
+}
+
+/* Main DAW Workspace Body (Edit/Mix + Optional Lyrics & AI Drawer) */
+.pt-workspace-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* EDIT WINDOW */
+.pt-edit-window {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--pt-bg);
+}
+
+.pt-edit-track-col {
+  width: 248px;
+  flex-shrink: 0;
+  background: var(--pt-panel);
+  border-right: 1px solid var(--pt-border-dark);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pt-ruler-corner {
+  height: 46px;
+  padding: 4px 8px;
+  background: var(--pt-ruler-bg);
+  border-bottom: 1px solid var(--pt-border);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--pt-text-dim);
+  flex-shrink: 0;
+}
+
+.pt-track-headers-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.pt-edit-track-header {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 6px 5px 10px;
+  border-bottom: 1px solid var(--pt-border-dark);
+  background: var(--pt-strip);
+  position: relative;
+  box-sizing: border-box;
+}
+
+.pt-edit-track-header.selected {
+  background: #313440;
+}
+
+.pt-shell.pt-theme-classic .pt-edit-track-header.selected {
+  background: #cdd2dc;
+}
+
+.pt-color-bar-left {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: pointer;
+}
+
+.pt-th-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.pt-th-name {
+  font-weight: 700;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pt-fmt-badge {
+  font-family: Consolas, monospace;
+  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--pt-text-dim);
+  border: 1px solid var(--pt-border);
+}
+
+.pt-fmt-badge.m2s {
+  color: #38bdf8;
+  border-color: #0284c7;
+}
+
+.pt-th-btns {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.pt-tiny-btn {
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 2px;
+  border: 1px solid var(--pt-border);
+  background: var(--pt-slot-bg);
+  color: var(--pt-text-dim);
+  cursor: pointer;
+}
+
+.pt-tiny-btn.rec.active { background: #dc2626; color: #fff; border-color: #fca5a5; }
+.pt-tiny-btn.rec.safe { border-color: #f87171; color: #fca5a5; }
+.pt-tiny-btn.mon.active { background: #16a34a; color: #fff; border-color: #86efac; }
+.pt-tiny-btn.solo.active { background: #eab308; color: #111; border-color: #fef08a; }
+.pt-tiny-btn.solo.safe { border-color: #facc15; color: #fde047; }
+.pt-tiny-btn.mute.active { background: #ea580c; color: #fff; border-color: #fdba74; }
+
+.pt-th-io-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.pt-th-io-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Edit Timeline Column */
+.pt-timeline-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.pt-ruler-canvas-wrap {
+  height: 46px;
+  background: var(--pt-ruler-bg);
+  border-bottom: 1px solid var(--pt-border);
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pt-timeline-scroll {
+  flex: 1 1 auto;
+  position: relative;
+  overflow: auto;
+  background: var(--pt-wave-bg);
+}
+
+.pt-timeline-canvas {
+  display: block;
+}
+
+.pt-empty-track-droparea {
+  min-height: 90px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pt-text-dim);
+  font-size: 11px;
+  border-top: 1px dashed var(--pt-border);
+  cursor: pointer;
+}
+
+/* MIX WINDOW */
+.pt-mix-window {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--pt-bg-deep);
+  padding: 6px;
+  gap: 3px;
+}
+
+.pt-mix-window.hidden,
+.pt-edit-window.hidden {
+  display: none !important;
+}
+
+.pt-mix-strip {
+  width: 112px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--pt-strip);
+  border: 1px solid var(--pt-border);
+  border-radius: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.pt-mix-window.narrow .pt-mix-strip {
+  width: 68px;
+}
+
+.pt-mix-strip.selected {
+  border-color: var(--pt-blue-bright);
+  box-shadow: inset 0 0 0 1px var(--pt-blue);
+}
+
+.pt-mix-block {
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--pt-border-dark);
+}
+
+.pt-mix-block-title {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--pt-text-dim);
+  margin-bottom: 2px;
+  text-align: center;
+}
+
+.pt-insert-slot,
+.pt-send-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  height: 18px;
+  padding: 0 4px;
+  margin-bottom: 2px;
+  background: var(--pt-slot-bg);
+  border: 1px solid var(--pt-border);
+  border-radius: 2px;
+  font-size: 10px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.pt-insert-slot.active {
+  background: #1d3a5f;
+  border-color: #3b82f6;
+  color: #e0f2fe;
+}
+
+.pt-insert-slot.bypassed {
+  background: #3f3f46;
+  color: #a1a1aa;
+  text-decoration: line-through;
+}
+
+.pt-insert-slot.m2s-trigger {
+  border-color: #06b6d4;
+}
+
+.pt-send-slot.active {
+  background: #14532d;
+  border-color: #22c55e;
+  color: #dcfce7;
+}
+
+.pt-send-slot.pre-fader {
+  border-left: 3px solid #38bdf8;
+}
+
+.pt-fader-area {
+  flex: 1 1 auto;
+  min-height: 150px;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 4px;
+  background: var(--pt-bg-deep);
+}
+
+.pt-fader-track {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pt-fader-slider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  height: 132px;
+  width: 24px;
+  accent-color: #cbd5e1;
+  cursor: pointer;
+}
+
+.pt-meter-bar {
+  width: 12px;
+  height: 132px;
+  background: #090a0c;
+  border: 1px solid var(--pt-border);
+  position: relative;
+  display: flex;
+  gap: 1px;
+  padding: 1px;
+}
+
+.pt-meter-ch {
+  flex: 1;
+  background: linear-gradient(180deg, #ef4444 0%, #f59e0b 20%, #22c55e 45%, #15803d 100%);
+  transform-origin: bottom;
+  transition: height 60ms linear;
+}
+
+.pt-mix-color-footer {
+  height: 10px;
+  cursor: pointer;
+}
+
+.pt-mix-name-footer {
+  padding: 4px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 11px;
+  background: var(--pt-panel-2);
+  border-top: 1px solid var(--pt-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Toggleable Lyrics & AI Side Drawer inside Studio */
+.pt-side-drawer {
+  width: 310px;
+  flex-shrink: 0;
+  background: var(--pt-panel);
+  border-left: 1px solid var(--pt-border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pt-side-drawer.hidden {
+  display: none;
+}
+
+.pt-drawer-head {
+  padding: 6px 10px;
+  background: var(--pt-bg-deep);
+  border-bottom: 1px solid var(--pt-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+}
+
+.pt-drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pt-lyrics-readonly {
+  background: var(--pt-bg-deep);
+  border: 1px solid var(--pt-border);
+  border-radius: 3px;
+  padding: 8px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  max-height: 210px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.pt-ai-reply-box {
+  background: var(--pt-bg-deep);
+  border: 1px solid var(--pt-border);
+  border-radius: 3px;
+  padding: 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+/* Modals inside DAW */
+.pt-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.pt-modal-backdrop.hidden {
+  display: none;
+}
+
+.pt-modal-card {
+  background: var(--pt-panel);
+  color: var(--pt-text);
+  border: 1px solid var(--pt-border);
+  border-radius: 4px;
+  width: 100%;
+  max-width: 680px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+
+.pt-modal-head {
+  padding: 10px 14px;
+  background: var(--pt-bg-deep);
+  border-bottom: 1px solid var(--pt-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+}
+
+.pt-modal-body {
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pt-modal-foot {
+  padding: 10px 14px;
+  border-top: 1px solid var(--pt-border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pt-color-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
+}
+
+.pt-color-swatch {
+  height: 26px;
+  border-radius: 3px;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+
+.pt-color-swatch.selected {
+  border-color: #ffffff;
+}
+
+.pt-shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.pt-shortcut-table th,
+.pt-shortcut-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--pt-border);
+  text-align: left;
+}

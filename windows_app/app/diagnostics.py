@@ -128,6 +128,14 @@ def collect_diagnostics(
         for sub in ("ffmpeg.exe", "bin/ffmpeg.exe", "ffmpeg")
     )
 
+    try:
+        import importlib.util
+        sd_avail = importlib.util.find_spec("sounddevice") is not None
+        sf_avail = importlib.util.find_spec("soundfile") is not None
+        pb_avail = importlib.util.find_spec("pedalboard") is not None
+    except Exception:
+        sd_avail = sf_avail = pb_avail = False
+
     components = [
         {
             "name": "D: Root & Storage Guard",
@@ -160,6 +168,24 @@ def collect_diagnostics(
             "detail": "Optional in Milestone 1 (browser plays MP3/WAV/M4A natively).",
         },
         {
+            "name": "Studio DAW Audio I/O (sounddevice + soundfile)",
+            "status": "File present" if (sd_avail and sf_avail) else "Not configured",
+            "detail": (
+                "sounddevice + soundfile ready for Windows WASAPI/ASIO capture and 24/32f WAV bounce."
+                if (sd_avail and sf_avail)
+                else "Install pedalboard, sounddevice, and soundfile via Windows SETUP.bat / requirements.txt (never fakes ASIO)."
+            ),
+        },
+        {
+            "name": "Local VST3 Plugin Host (pedalboard)",
+            "status": "File present" if pb_avail else "Not configured",
+            "detail": (
+                "pedalboard ready to scan C:\\Program Files\\Common Files\\VST3 and run isolated vst_editor_worker."
+                if pb_avail
+                else "Built-in DSP plugins active; install pedalboard via SETUP.bat / requirements.txt for third-party Windows VST3 plugins."
+            ),
+        },
+        {
             "name": "BPM / Key Estimation (Milestone 2)",
             "status": "Not implemented",
             "detail": "Manual BPM & Key overrides active; automatic detection scheduled for Milestone 2.",
@@ -178,6 +204,11 @@ def collect_diagnostics(
             "name": "Offline Windows Acceptance",
             "status": "Offline acceptance not yet tested",
             "detail": "Requires verification on target Windows 11 PC with Wi-Fi/hotspot off.",
+        },
+        {
+            "name": "Windows 11 Studio Hardware & PTX Acceptance",
+            "status": "Offline acceptance not yet tested",
+            "detail": "NOT RUN yet on HP OMEN PC: requires real Apollo Twin USB capture, local VST3 native GUI test, and real Pro Tools .ptx import.",
         },
     ]
 

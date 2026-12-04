@@ -11,7 +11,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import (
     AppPaths,
@@ -20,10 +20,16 @@ from .config import (
     SERVER_PORT,
     apply_process_cache_env,
 )
+from .daw_engine import (
+    DawEngine,
+    DawError,
+    build_daw_ai_messages,
+)
 from .diagnostics import collect_diagnostics, format_text_report
 from .foobar_engine import FoobarError, FoobarPlaybackEngine
 from .llama_manager import LlamaError, LlamaServerManager, build_lyric_messages
 from .project_store import ProjectError, ProjectStore
+from .ptx_importer import parse_export_info_text, parse_ptx_binary
 
 
 def build_source_review_text(root: Path) -> str:
@@ -89,6 +95,7 @@ class SongwriterAppContext:
         self.store = ProjectStore(self.paths)
         self.llama = llama_mgr or LlamaServerManager(self.paths)
         self.foobar = foobar_engine or FoobarPlaybackEngine(self.paths)
+        self.daw = DawEngine(self.paths)
 
 
 def create_handler(ctx: SongwriterAppContext):
@@ -382,7 +389,74 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(404, {"error": str(exc)})
                 return
 
-            if path == "/" or path in ("/index.html", "/styles.css", "/app.js"):
+            # Isolated Studio DAW GET endpoints
+            if path == "/api/daw/devices":
+                self._send_json(200, ctx.daw.list_audio_devices())
+                return
+
+            if path == "/api/daw/plugins":
+                plugs = ctx.daw.scan_plugins()
+                plugs["plugins"] = list(plugs.get("builtinPlugins") or []) + list(plugs.get("vst3Plugins") or [])
+                plugs["vst3Count"] = len(plugs.get("vst3Plugins") or [])
+                self._send_json(200, plugs)
+                return
+
+            if path == "/api/daw/system-usage":
+                qs = parse_qs(parsed.query)
+                pid = (qs.get("projectId") or [None])[0]
+                self._send_json(200, ctx.daw.get_system_usage(project_id=pid, project_store=ctx.store))
+                return
+
+            m_daw_sess = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/session", path)
+            if m_daw_sess:
+                try:
+                    self._send_json(200, ctx.daw.load_session(m_daw_sess.group(1), project_store=ctx.store))
+                except DawError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_peaks = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/peaks", path)
+            if m_daw_peaks:
+                try:
+                    qs = parse_qs(parsed.query)
+                    rel = (qs.get("fileRelPath") or [""])[0]
+                    bins = int((qs.get("bins") or ["1200"])[0])
+                    fpath = ctx.daw.resolve_clip_path(m_daw_peaks.group(1), rel, project_store=ctx.store)
+                    self._send_json(200, ctx.daw.peak_cache.get_peaks(fpath, bins=bins))
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_sw = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/sample-window", path)
+            if m_daw_sw:
+                try:
+                    qs = parse_qs(parsed.query)
+                    rel = (qs.get("fileRelPath") or [""])[0]
+                    start_sec = float((qs.get("startSec") or ["0"])[0])
+                    dur_sec = float((qs.get("durationSec") or ["0.05"])[0])
+                    fpath = ctx.daw.resolve_clip_path(m_daw_sw.group(1), rel, project_store=ctx.store)
+                    self._send_json(200, ctx.daw.peak_cache.get_sample_window(fpath, start_sec, dur_sec))
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_aud = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/audio", path)
+            if m_daw_aud:
+                try:
+                    qs = parse_qs(parsed.query)
+                    rel = (qs.get("fileRelPath") or [""])[0]
+                    fpath = ctx.daw.resolve_clip_path(m_daw_aud.group(1), rel, project_store=ctx.store)
+                    self._serve_audio_with_range(fpath)
+                except (DawError, ProjectError) as exc:
+                    self._send_json(404, {"error": str(exc)})
+                return
+
+            m_daw_rec_st = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/record/status", path)
+            if m_daw_rec_st:
+                self._send_json(200, ctx.daw.get_recorder(m_daw_rec_st.group(1)).status())
+                return
+
+            if path == "/" or path in ("/index.html", "/styles.css", "/app.js", "/daw.css", "/daw.js", "/daw_shortcuts.js"):
                 self._serve_static("index.html" if path == "/" else path.lstrip("/"))
                 return
 
@@ -841,10 +915,221 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, {"cleaned_files": cleaned})
                 return
 
+            # Isolated Studio DAW POST endpoints
+            if path == "/api/daw/plugins":
+                try:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    extra_dirs = body.get("customDirs")
+                    plugs = ctx.daw.scan_plugins(extra_dirs=extra_dirs if isinstance(extra_dirs, list) else None)
+                    plugs["plugins"] = list(plugs.get("builtinPlugins") or []) + list(plugs.get("vst3Plugins") or [])
+                    plugs["vst3Count"] = len(plugs.get("vst3Plugins") or [])
+                    self._send_json(200, plugs)
+                except (DawError, ProjectError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_tracks = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/tracks", path)
+            if m_daw_tracks:
+                try:
+                    body = self._read_json_body()
+                    saved = ctx.daw.add_tracks(
+                        m_daw_tracks.group(1),
+                        track_type=str(body.get("type") or body.get("trackType") or "audio"),
+                        channel_format=str(body.get("channelFormat") or "mono"),
+                        count=int(body.get("count") or 1),
+                        base_name=body.get("namePrefix") or body.get("baseName"),
+                        project_store=ctx.store,
+                    )
+                    self._send_json(201, {"session": saved})
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_clip_up = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/clips/upload", path)
+            if m_daw_clip_up:
+                try:
+                    qs = parse_qs(parsed.query)
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0:
+                        raise DawError("Empty upload body.")
+                    if length > MAX_AUDIO_UPLOAD_BYTES:
+                        raise DawError("Audio file exceeds the 200 MB limit.")
+                    filename = unquote(self.headers.get("X-Filename") or "clip.wav")
+                    raw = self.rfile.read(length)
+                    track_id = (qs.get("trackId") or [None])[0] or None
+                    start_sec = float((qs.get("startSec") or ["0"])[0])
+                    res = ctx.daw.upload_clip_audio(
+                        m_daw_clip_up.group(1),
+                        filename,
+                        raw,
+                        track_id=track_id,
+                        start_sec=start_sec,
+                        project_store=ctx.store,
+                    )
+                    self._send_json(200, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_vst = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/vst3/open", path)
+            if m_daw_vst:
+                try:
+                    body = self._read_json_body()
+                    res = ctx.daw.open_vst3_editor(
+                        m_daw_vst.group(1),
+                        str(body.get("trackId") or ""),
+                        int(body.get("slotIndex") or 0),
+                        str(body.get("pluginPath") or ""),
+                        raw_state_b64=body.get("rawStateB64"),
+                        project_store=ctx.store,
+                    )
+                    if res.get("ok"):
+                        res["session"] = ctx.daw.load_session(m_daw_vst.group(1), project_store=ctx.store)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_rec_start = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/record/start", path)
+            if m_daw_rec_start:
+                try:
+                    body = self._read_json_body()
+                    pid = m_daw_rec_start.group(1)
+                    rec = ctx.daw.get_recorder(pid)
+                    st = rec.start(
+                        str(body.get("filename") or f"take_{pid}.wav"),
+                        sample_rate=int(body.get("sampleRate") or 48000),
+                        channels=int(body.get("channels") or 1),
+                        bit_depth=int(body.get("bitDepth") or 24),
+                        device_index=body.get("deviceIndex"),
+                        buffer_size=int(body.get("bufferSize") or 256),
+                        simulate_silent_if_no_device=bool(body.get("simulateSilentIfNoDevice")),
+                    )
+                    self._send_json(200, st)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_rec_stop = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/record/stop", path)
+            if m_daw_rec_stop:
+                try:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    pid = m_daw_rec_stop.group(1)
+                    rec = ctx.daw.get_recorder(pid)
+                    discard = bool(body.get("discard"))
+                    st = rec.stop(discard=discard)
+                    out_payload: dict[str, Any] = {"status": st}
+                    out_path_str = st.get("outputPath")
+                    if not discard and out_path_str and Path(out_path_str).is_file():
+                        out_bytes = Path(out_path_str).read_bytes()
+                        attached = ctx.daw.upload_clip_audio(
+                            pid,
+                            Path(out_path_str).name,
+                            out_bytes,
+                            track_id=body.get("trackId"),
+                            start_sec=float(body.get("startSec") or 0.0),
+                            project_store=ctx.store,
+                        )
+                        out_payload["session"] = attached["session"]
+                        out_payload["clip"] = attached["clip"]
+                    self._send_json(200, out_payload)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_rec_clear = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/record/clear-clip", path)
+            if m_daw_rec_clear:
+                ctx.daw.get_recorder(m_daw_rec_clear.group(1)).clear_clip()
+                self._send_json(200, ctx.daw.get_recorder(m_daw_rec_clear.group(1)).status())
+                return
+
+            m_daw_bounce = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/bounce", path)
+            if m_daw_bounce:
+                try:
+                    body = self._read_json_body()
+                    res = ctx.daw.bounce_to_disk(
+                        m_daw_bounce.group(1),
+                        output_filename=str(body.get("filename") or "Bounce.wav"),
+                        bit_depth=int(body.get("bitDepth") or 24),
+                        sample_rate=int(body["sampleRate"]) if body.get("sampleRate") else None,
+                        export_stems=bool(body.get("includeStems") or body.get("exportStems")),
+                        dry_stems=bool(body.get("dryStems")),
+                        project_store=ctx.store,
+                    )
+                    self._send_json(200, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_imp_nat = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/import-native", path)
+            if m_daw_imp_nat:
+                try:
+                    body = self._read_json_body()
+                    res = ctx.daw.import_native_session_items(
+                        m_daw_imp_nat.group(1),
+                        str(body.get("sourceProjectId") or ""),
+                        selected_track_ids=body.get("selectedTrackIds"),
+                        project_store=ctx.store,
+                    )
+                    self._send_json(200, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_imp_ptx = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/import-ptx", path)
+            if m_daw_imp_ptx:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0 or length > 50 * 1024 * 1024:
+                        raise DawError("Invalid .ptx / session text file size.")
+                    filename = unquote(self.headers.get("X-Filename") or "Session.ptx")
+                    audio_dir_raw = unquote(self.headers.get("X-Audio-Files-Dir") or "").strip()
+                    audio_dir = Path(audio_dir_raw) if audio_dir_raw and Path(audio_dir_raw).is_dir() else None
+                    raw = self.rfile.read(length)
+                    if filename.lower().endswith(".txt"):
+                        parsed_ptx = parse_export_info_text(raw.decode("utf-8", errors="replace"), audio_files_dir=audio_dir)
+                    else:
+                        parsed_ptx = parse_ptx_binary(raw, filename=filename, audio_files_dir=audio_dir)
+                    self._send_json(200, parsed_ptx)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_ai = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/ai-assist", path)
+            if m_daw_ai:
+                try:
+                    body = self._read_json_body()
+                    pid = m_daw_ai.group(1)
+                    sess = ctx.daw.load_session(pid, project_store=ctx.store)
+                    proj = ctx.store.load_project(pid)
+                    inst = proj.get("instrumental") or {}
+                    msgs = build_daw_ai_messages(
+                        prompt=str(body.get("prompt") or ""),
+                        session=sess,
+                        lyrics_text=str(body.get("lyricsText") or proj.get("lyricsText") or ""),
+                        song_title=str((proj.get("brief") or {}).get("title") or ""),
+                        bpm=str(inst.get("manualBpm") or inst.get("estimatedBpm") or sess.get("bpm") or ""),
+                        musical_key=str(inst.get("manualKey") or inst.get("estimatedKey") or ""),
+                    )
+                    res = ctx.llama.chat_completion(msgs, max_tokens=640, expected_alternatives=1, direct_mode=True)
+                    self._send_json(200, res)
+                except (DawError, ProjectError, LlamaError, ValueError) as exc:
+                    self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
+                return
+
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_PUT(self) -> None:
             parsed = urlparse(self.path)
+            m_daw_sess_put = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/session", parsed.path)
+            if m_daw_sess_put:
+                try:
+                    body = self._read_json_body()
+                    saved = ctx.daw.save_session(m_daw_sess_put.group(1), body)
+                    self._send_json(200, saved)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
             m_proj = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)", parsed.path)
             if m_proj:
                 try:

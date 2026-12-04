@@ -7,6 +7,7 @@
   <meta name="darkreader-lock" />
   <title>SongwriterAI Studio</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/daw.css" />
 </head>
 <body>
   <header class="topbar">
@@ -15,6 +16,7 @@
       <span class="brand">AI Songwriter Studio</span>
       <nav class="nav-tabs" aria-label="Workspace views">
         <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
+        <button class="nav-btn" data-tab="daw" type="button">Studio</button>
         <button class="nav-btn" data-tab="diagnostics" type="button">Diagnostics</button>
       </nav>
     </div>
@@ -465,6 +467,9 @@
     </div>
   </main>
 
+  <!-- ISOLATED PRO TOOLS 2021.6/2021.7 STUDIO DAW TAB -->
+  <section id="tab-daw" class="daw-shell hidden" aria-label="Studio DAW Workspace"></section>
+
   <!-- DIAGNOSTICS TAB -->
   <main id="tab-diagnostics" class="diagnostics-page hidden">
     <div class="diag-header">
@@ -765,6 +770,8 @@
     </div>
   </div>
 
+  <script src="/daw_shortcuts.js"></script>
+  <script src="/daw.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

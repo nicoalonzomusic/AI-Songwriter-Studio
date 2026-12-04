@@ -48,3 +48,17 @@ button:not(:disabled):not(.no-btn-box-hover):hover,
   box-shadow: none !important;
 }
 
+.studio-hover-box {
+  transition:
+    filter 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.studio-hover-box:hover {
+  filter: brightness(1.16);
+  box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
+}
+

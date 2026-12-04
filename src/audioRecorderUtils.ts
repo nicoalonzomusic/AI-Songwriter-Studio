@@ -1241,13 +1241,26 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
           noiseSuppression: false,
           autoGainControl: false,
           suppressLocalAudioPlayback: false,
+          channelCount: { ideal: 2 },
+          sampleRate: { ideal: 48000 },
+          sampleSize: { ideal: 24 },
+          googEchoCancellation: false,
+          googAutoGainControl: false,
+          googNoiseSuppression: false,
+          googHighpassFilter: false,
         },
         systemAudio: 'include',
         surfaceSwitching: 'include',
       },
       {
         video: true,
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 },
+          sampleRate: { ideal: 48000 },
+        },
       },
       { video: true, audio: true },
       { audio: true },
@@ -1260,6 +1273,9 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
           noiseSuppression: false,
           autoGainControl: false,
           suppressLocalAudioPlayback: false,
+          channelCount: { ideal: 2 },
+          sampleRate: { ideal: 48000 },
+          sampleSize: { ideal: 24 },
         },
         systemAudio: 'include',
       },
@@ -1271,15 +1287,31 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
     for (const opts of candidates) {
       try {
         const displayStream = await navigator.mediaDevices.getDisplayMedia(opts as MediaStreamConstraints);
-        if (displayStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+        const audioTracks = displayStream.getAudioTracks().filter((t) => t.readyState === 'live');
+        if (audioTracks.length > 0) {
+          // Force browser to disable hidden AGC/AEC/NR DSP on live digital screen audio tracks
+          for (const at of audioTracks) {
+            if (typeof at.applyConstraints === 'function') {
+              await at
+                .applyConstraints({
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  channelCount: { ideal: 2 },
+                  sampleRate: { ideal: 48000 },
+                  sampleSize: { ideal: 24 },
+                } as MediaTrackConstraints)
+                .catch(() => {});
+            }
+          }
           const releaseVideoSink = keepScreenVideoAliveHeadless(displayStream, env.isPhoneOrDeX);
           return {
             stream: displayStream,
             sourceLabel: env.isSamsungDeX
-              ? `DeX / Screen Audio: ${displayStream.getAudioTracks()[0]?.label || 'System Audio'}`
+              ? `DeX / Screen Audio: ${audioTracks[0]?.label || 'System Audio'}`
               : env.isWindowsPc
-              ? `PC Screen Audio: ${displayStream.getAudioTracks()[0]?.label || 'System Audio'}`
-              : displayStream.getAudioTracks()[0]?.label || 'Screen / System Audio',
+              ? `PC Screen Audio: ${audioTracks[0]?.label || 'System Audio'}`
+              : audioTracks[0]?.label || 'Screen / System Audio',
             env,
             releaseVideoSink,
           };
@@ -1309,7 +1341,15 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
     try {
       const s = await navigator.mediaDevices.getUserMedia({
         audio: dev.deviceId
-          ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+          ? {
+              deviceId: { ideal: dev.deviceId },
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              channelCount: { ideal: 2 },
+              sampleRate: { ideal: 48000 },
+              sampleSize: { ideal: 24 },
+            }
           : true,
       });
       if (s && s.getAudioTracks().some((t) => t.readyState === 'live')) {
@@ -1486,8 +1526,35 @@ export function sanitizeCaptureChunkInPlace(
   channels: Float32Array[],
   dcState: CaptureDcFilterState,
   sampleRate = 48000,
-  applyFadeIn = false
+  applyFadeIn = false,
+  digitalPassthrough = false
 ): void {
+  if (digitalPassthrough) {
+    // Screen / system digital capture: preserve exact source fidelity (zero high-pass coloration, zero -1dB compression)
+    // Only guard against NaN / hard overflow > 0.996 and apply a micro 1.5ms fade-in on frame 0 to prevent click
+    const fadeSamples = applyFadeIn ? Math.min(channels[0]?.length || 0, Math.round(sampleRate * 0.0015)) : 0;
+    const knee = 0.996;
+    const headroom = 0.003;
+    for (let ch = 0; ch < channels.length; ch++) {
+      const arr = channels[ch];
+      if (!arr) continue;
+      for (let i = 0; i < arr.length; i++) {
+        let out = arr[i];
+        if (!Number.isFinite(out)) out = 0;
+        const abs = out < 0 ? -out : out;
+        if (abs > knee) {
+          const compressed = knee + headroom * Math.tanh((abs - knee) / headroom);
+          out = out < 0 ? -compressed : compressed;
+        }
+        if (fadeSamples > 1 && i < fadeSamples) {
+          out *= 0.5 * (1 - Math.cos((Math.PI * i) / (fadeSamples - 1)));
+        }
+        arr[i] = out;
+      }
+    }
+    return;
+  }
+
   const dcCoeff = 0.996;
   const knee = 0.9;
   const ceiling = 0.985;
@@ -1748,13 +1815,40 @@ export function spliceAudioChunks(
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = '';
+  const chunkSize = 0x4000;
+  const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
-    binary += String.fromCharCode.apply(null, Array.from(slice));
+    parts.push(String.fromCharCode.apply(null, slice as unknown as number[]));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
+}
+
+let sharedDecodeAudioCtx: AudioContext | null = null;
+
+function getSharedDecodeAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedDecodeAudioCtx || sharedDecodeAudioCtx.state === 'closed') {
+    sharedDecodeAudioCtx = new AudioCtx();
+  }
+  return sharedDecodeAudioCtx;
+}
+
+/**
+ * Decode an audio File/Blob ONCE using a shared singleton AudioContext (eliminates duplicate multi-decode latency).
+ */
+export async function decodeAudioFileOnce(file: Blob): Promise<AudioBuffer | null> {
+  const ctx = getSharedDecodeAudioContext();
+  if (!ctx) return null;
+  try {
+    const buf = await file.arrayBuffer();
+    return await ctx.decodeAudioData(buf);
+  } catch {
+    return null;
+  }
 }
 
 export function encodeMono16BitWav(samples: Float32Array, sampleRate: number): Uint8Array {
@@ -1769,6 +1863,7 @@ export function encodeMono16BitWav(samples: Float32Array, sampleRate: number): U
   writeStr(8, 'WAVE');
   writeStr(12, 'fmt ');
   dv.setUint32(16, 16, true);
+  writeStr(20 === 20 ? 20 : 20, '');
   dv.setUint16(20, 1, true);
   dv.setUint16(22, 1, true);
   dv.setUint32(24, sampleRate, true);
@@ -1788,6 +1883,81 @@ export function encodeMono16BitWav(samples: Float32Array, sampleRate: number): U
   return new Uint8Array(buf);
 }
 
+const DIRECT_GEMINI_SUPPORTED_AUDIO_MIMES = new Set([
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/aiff',
+  'audio/aac',
+  'audio/ogg',
+  'audio/flac',
+  'audio/mp4',
+  'audio/webm',
+]);
+
+function inferDirectAudioMimeType(file: File): string {
+  const extMatch = file.name.match(/\.([a-z0-9]+)$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '';
+  const extMimeMap: Record<string, string> = {
+    wav: 'audio/wav',
+    mp3: 'audio/mp3',
+    mpeg: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    mp4: 'audio/mp4',
+    aac: 'audio/aac',
+    ogg: 'audio/ogg',
+    oga: 'audio/ogg',
+    opus: 'audio/ogg',
+    flac: 'audio/flac',
+    webm: 'audio/webm',
+    aiff: 'audio/aiff',
+    aif: 'audio/aiff',
+  };
+  return file.type && file.type.startsWith('audio/')
+    ? file.type.split(';')[0].trim()
+    : extMimeMap[ext] || 'audio/wav';
+}
+
+export async function buildCompactAiAudioPayloadFromBuffer(
+  file: File,
+  decoded: AudioBuffer | null,
+  maxBytes = 3_000_000
+): Promise<CompactAudioPayload | null> {
+  try {
+    const inferredMime = inferDirectAudioMimeType(file);
+    if (file.size > 0 && file.size <= maxBytes && DIRECT_GEMINI_SUPPORTED_AUDIO_MIMES.has(inferredMime)) {
+      const ab = await file.arrayBuffer();
+      return {
+        audioBase64: uint8ToBase64(new Uint8Array(ab)),
+        audioMimeType: inferredMime === 'audio/x-wav' || inferredMime === 'audio/wave' ? 'audio/wav' : inferredMime,
+      };
+    }
+    if (!decoded) return null;
+    const srcSr = decoded.sampleRate || 44100;
+    const targetSr = 16000;
+    const maxWindowSec = Math.min(decoded.duration || 0, 45);
+    const targetLen = Math.max(1024, Math.floor(maxWindowSec * targetSr));
+    const monoOut = new Float32Array(targetLen);
+    const c0 = decoded.getChannelData(0);
+    const c1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null;
+    const ratio = srcSr / targetSr;
+    const srcAvail = decoded.length;
+    for (let i = 0; i < targetLen; i++) {
+      const srcIdx = Math.min(srcAvail - 1, Math.floor(i * ratio));
+      monoOut[i] = c1 ? (c0[srcIdx] + c1[srcIdx]) * 0.5 : c0[srcIdx];
+    }
+    const wavBytes = encodeMono16BitWav(monoOut, targetSr);
+    return {
+      audioBase64: uint8ToBase64(wavBytes),
+      audioMimeType: 'audio/wav',
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Prepare compact base64 audio bytes strictly for AI multimodal inspection & lyric generation.
  * Never alters or replaces the original lossless File used for playback and export.
@@ -1797,79 +1967,16 @@ export async function buildCompactAiAudioPayload(
   maxBytes = 3_000_000
 ): Promise<CompactAudioPayload | null> {
   try {
-    const extMatch = file.name.match(/\.([a-z0-9]+)$/i);
-    const ext = extMatch ? extMatch[1].toLowerCase() : '';
-    const extMimeMap: Record<string, string> = {
-      wav: 'audio/wav',
-      mp3: 'audio/mp3',
-      mpeg: 'audio/mpeg',
-      m4a: 'audio/mp4',
-      mp4: 'audio/mp4',
-      aac: 'audio/aac',
-      ogg: 'audio/ogg',
-      oga: 'audio/ogg',
-      opus: 'audio/ogg',
-      flac: 'audio/flac',
-      webm: 'audio/webm',
-      aiff: 'audio/aiff',
-      aif: 'audio/aiff',
-    };
-    const inferredMime =
-      file.type && file.type.startsWith('audio/')
-        ? file.type.split(';')[0].trim()
-        : extMimeMap[ext] || 'audio/wav';
-
-    const directGeminiSupported = new Set([
-      'audio/wav',
-      'audio/x-wav',
-      'audio/wave',
-      'audio/mp3',
-      'audio/mpeg',
-      'audio/aiff',
-      'audio/aac',
-      'audio/ogg',
-      'audio/flac',
-      'audio/mp4',
-      'audio/webm',
-    ]);
-
-    if (file.size > 0 && file.size <= maxBytes && directGeminiSupported.has(inferredMime)) {
+    const inferredMime = inferDirectAudioMimeType(file);
+    if (file.size > 0 && file.size <= maxBytes && DIRECT_GEMINI_SUPPORTED_AUDIO_MIMES.has(inferredMime)) {
       const ab = await file.arrayBuffer();
       return {
         audioBase64: uint8ToBase64(new Uint8Array(ab)),
         audioMimeType: inferredMime === 'audio/x-wav' || inferredMime === 'audio/wave' ? 'audio/wav' : inferredMime,
       };
     }
-
-    const AudioCtx =
-      typeof window !== 'undefined'
-        ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        : undefined;
-    if (!AudioCtx) return null;
-    const ctx = new AudioCtx();
-    try {
-      const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
-      const srcSr = decoded.sampleRate || 44100;
-      const targetSr = 16000;
-      const maxWindowSec = Math.min(decoded.duration || 0, 45);
-      const targetLen = Math.max(1024, Math.floor(maxWindowSec * targetSr));
-      const monoOut = new Float32Array(targetLen);
-      const c0 = decoded.getChannelData(0);
-      const c1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null;
-      const ratio = srcSr / targetSr;
-      const srcAvail = decoded.length;
-      for (let i = 0; i < targetLen; i++) {
-        const srcIdx = Math.min(srcAvail - 1, Math.floor(i * ratio));
-        monoOut[i] = c1 ? (c0[srcIdx] + c1[srcIdx]) * 0.5 : c0[srcIdx];
-      }
-      const wavBytes = encodeMono16BitWav(monoOut, targetSr);
-      return {
-        audioBase64: uint8ToBase64(wavBytes),
-        audioMimeType: 'audio/wav',
-      };
-    } finally {
-      ctx.close?.().catch(() => {});
-    }
+    const decoded = await decodeAudioFileOnce(file);
+    return await buildCompactAiAudioPayloadFromBuffer(file, decoded, maxBytes);
   } catch {
     return null;
   }

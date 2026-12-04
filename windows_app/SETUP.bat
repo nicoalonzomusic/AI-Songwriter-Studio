@@ -329,6 +329,31 @@ if exist "%FB_EXE%" (
     echo       Place foobar2000-x64_v2*.exe ^(from https://www.foobar2000.org/windows^) and optional foo_beefweb*.fb2k-component in "%ROOT%\downloads\" and re-run SETUP.bat.
 )
 
+REM 9. Install Studio DAW audio & VST3 packages (pedalboard, sounddevice, soundfile, numpy) strictly onto D:
+if exist "%PY_EXE%" (
+    if exist "%ROOT%\requirements.txt" (
+        echo.
+        echo [Studio DAW] Checking pedalboard, sounddevice, soundfile, and numpy on D:...
+        "%PY_EXE%" -c "import pedalboard, sounddevice, soundfile, numpy" >nul 2>&1
+        if errorlevel 1 (
+            if exist "%ROOT%\downloads\wheels" (
+                echo Installing Studio DAW audio packages from offline "%ROOT%\downloads\wheels"...
+                "%PY_EXE%" -m pip install --no-index --find-links "%ROOT%\downloads\wheels" --cache-dir "%PIP_CACHE_DIR%" -r "%ROOT%\requirements.txt"
+            ) else (
+                echo Installing Studio DAW audio packages ^(pedalboard, sounddevice, soundfile, numpy^) using cache on D:...
+                "%PY_EXE%" -m pip install --cache-dir "%PIP_CACHE_DIR%" pedalboard sounddevice soundfile numpy
+            )
+            if errorlevel 1 (
+                echo [WARN] Optional Studio DAW pip packages not installed yet ^(built-in DSP & WAV capture fallback remain available; stage offline wheels in downloads\wheels\ or run with internet once^).
+            ) else (
+                echo [OK] Studio DAW packages ^(pedalboard, sounddevice, soundfile, numpy^) installed on D:.
+            )
+        ) else (
+            echo [OK] Studio DAW packages ^(pedalboard, sounddevice, soundfile, numpy^) already ready.
+        )
+    )
+)
+
 echo.
 if "%SETUP_FAILED%"=="1" (
     echo ============================================================

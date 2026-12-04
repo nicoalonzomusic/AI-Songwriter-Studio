@@ -74,6 +74,24 @@
       "purpose": "Audio decoding and signal conversion for BPM/key/reference analysis in Milestones 2+."
     }
   ],
+  "studio_daw_pip_dependencies": [
+    {
+      "name": "pedalboard",
+      "purpose": "Local Windows VST3 plugin scanning, native VST3 GUI subprocess hosting, and offline DSP rendering."
+    },
+    {
+      "name": "sounddevice",
+      "purpose": "Real Windows WASAPI/WDM/ASIO audio interface enumeration and low-latency lock-free ring capture."
+    },
+    {
+      "name": "soundfile",
+      "purpose": "Multiformat PCM/WAV inspection and 24-bit/32-bit float audio file I/O."
+    },
+    {
+      "name": "numpy",
+      "purpose": "Fast audio sample buffer processing for VST3 rendering and bounce."
+    }
+  ],
   "planned_future_pip_dependencies": [
     { "milestone": 2, "packages": ["numpy", "scipy", "librosa", "soundfile"] },
     { "milestone": 3, "packages": ["torch (CPU)", "transformers", "CLAP checkpoint"] },

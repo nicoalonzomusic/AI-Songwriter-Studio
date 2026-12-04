@@ -4076,7 +4076,12 @@
         btn.classList.add("active");
         const tab = btn.dataset.tab;
         el("tab-studio").classList.toggle("hidden", tab !== "studio");
+        const dawEl = el("tab-daw");
+        if (dawEl) dawEl.classList.toggle("hidden", tab !== "daw");
         el("tab-diagnostics").classList.toggle("hidden", tab !== "diagnostics");
+        if (window.SongwriterDaw && typeof window.SongwriterDaw.onTabChange === "function") {
+          window.SongwriterDaw.onTabChange(tab);
+        }
         if (tab === "diagnostics") refreshDiagnostics();
       });
     });

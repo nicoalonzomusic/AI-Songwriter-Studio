@@ -32,27 +32,39 @@ import {
   DetailedWaveformData,
   analyzeMonoAudioDsp,
   computeBpmGridOriginFromOnsets,
-  extractDetailedWaveformFromFile,
+  extractDetailedWaveformFromAudioBuffer,
+  formatBarBeatLabel,
   parseAudioFilenameMetadata,
   snapTimeToBpmGrid,
+  summarizeWaveformContour,
 } from './audioAnalysis';
 import {
   MAX_AUDIO_REFERENCES,
   RecorderSessionState,
   TimelineClip,
-  buildCompactAiAudioPayload,
+  buildCompactAiAudioPayloadFromBuffer,
+  decodeAudioFileOnce,
   decodeAudioFileToTimelineClip,
 } from './audioRecorderUtils';
 import {
+  AudioReferenceFullscreenModal,
   BeatStarsWaveformBar,
   MainInstrumentalFullscreenModal,
   MainInstrumentalMarker,
   MarkerEditorModal,
 } from './MainInstrumentalPlayerModals';
+import {
+  AudioPluginDescriptor,
+  AudioPluginSlotState,
+  BuiltInPluginEngineId,
+  createEmptyInsertSlots,
+  extractPluginsFromFileList,
+} from './audioPlugins';
+import { StudioDawWorkspace } from './StudioDawWorkspace';
 
 const MAX_IMAGE_REFERENCES = 24;
 
-type MainTab = 'preview' | 'setup' | 'tests' | 'files';
+type MainTab = 'preview' | 'studio' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
 
 interface PreviewCustomButton {
@@ -665,55 +677,54 @@ function isPreviewAudioFile(file: File): boolean {
   );
 }
 
-async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis> {
-  const AudioCtx =
-    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) {
+function analyzeAudioBufferFast(decoded: AudioBuffer | null, file: File): PreviewAudioAnalysis {
+  if (!decoded) {
     return {
       estimatedBpm: null,
       bpmConfidence: 0,
       bpmCandidates: [],
       estimatedKey: '',
       keyConfidence: 0,
-      vibeSummary: `Uploaded audio (${file.name})`,
+      vibeSummary: `Uploaded reference (${file.name})`,
     };
   }
-  let ctx: AudioContext | null = null;
-  try {
-    const buf = await file.arrayBuffer();
-    ctx = new AudioCtx();
-    const decoded = await ctx.decodeAudioData(buf);
-    const sr = decoded.sampleRate || 44100;
-    const channels = decoded.numberOfChannels || 1;
-    const total = decoded.length;
-    const dur = decoded.duration || 0;
-    if (total < 1024) {
-      return {
-        estimatedBpm: null,
-        bpmConfidence: 0,
-        bpmCandidates: [],
-        estimatedKey: '',
-        keyConfidence: 0,
-        vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)`,
-      };
-    }
-
-    const c0 = decoded.getChannelData(0);
-    const c1 = channels > 1 ? decoded.getChannelData(1) : null;
-    const mono = new Float32Array(total);
-    for (let i = 0; i < total; i++) {
-      mono[i] = c1 ? (c0[i] + c1[i]) * 0.5 : c0[i];
-    }
-
-    const res = analyzeMonoAudioDsp(mono, sr, channels, dur);
+  const sr = decoded.sampleRate || 44100;
+  const channels = decoded.numberOfChannels || 1;
+  const total = decoded.length;
+  const dur = decoded.duration || 0;
+  if (total < 1024) {
     return {
-      estimatedBpm: res.estimatedBpm,
-      bpmConfidence: res.bpmConfidence,
-      bpmCandidates: res.bpmCandidates,
-      estimatedKey: res.estimatedKey,
-      keyConfidence: res.keyConfidence,
-      vibeSummary: res.vibeSummary,
+      estimatedBpm: null,
+      bpmConfidence: 0,
+      bpmCandidates: [],
+      estimatedKey: '',
+      keyConfidence: 0,
+      vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)`,
     };
+  }
+  const c0 = decoded.getChannelData(0);
+  const c1 = channels > 1 ? decoded.getChannelData(1) : null;
+  const mono = new Float32Array(total);
+  if (c1) {
+    for (let i = 0; i < total; i++) mono[i] = (c0[i] + c1[i]) * 0.5;
+  } else {
+    mono.set(c0);
+  }
+  const res = analyzeMonoAudioDsp(mono, sr, channels, dur);
+  return {
+    estimatedBpm: res.estimatedBpm,
+    bpmConfidence: res.bpmConfidence,
+    bpmCandidates: res.bpmCandidates,
+    estimatedKey: res.estimatedKey,
+    keyConfidence: res.keyConfidence,
+    vibeSummary: res.vibeSummary,
+  };
+}
+
+async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis> {
+  try {
+    const decoded = await decodeAudioFileOnce(file);
+    return analyzeAudioBufferFast(decoded, file);
   } catch {
     return {
       estimatedBpm: null,
@@ -723,10 +734,6 @@ async function analyzePreviewAudioFile(file: File): Promise<PreviewAudioAnalysis
       keyConfidence: 0,
       vibeSummary: `Uploaded reference (${file.name})`,
     };
-  } finally {
-    if (ctx && typeof ctx.close === 'function') {
-      ctx.close().catch(() => {});
-    }
   }
 }
 
@@ -1232,9 +1239,21 @@ export default function App() {
     startX: 0,
     startScrollLeft: 0,
   });
+  const dockButtonsAreaRef = useRef<HTMLDivElement | null>(null);
   const dockChipsRowRef = useRef<HTMLDivElement | null>(null);
   const dockScrollTrackRef = useRef<HTMLDivElement | null>(null);
   const dockCardRef = useRef<HTMLDivElement | null>(null);
+  const dockWheelAnimRef = useRef<{
+    rafId: number | null;
+    targetScrollLeft: number;
+    currentScrollLeft: number;
+    lastTs: number;
+  }>({
+    rafId: null,
+    targetScrollLeft: 0,
+    currentScrollLeft: 0,
+    lastTs: 0,
+  });
   const [dockMinimized, setDockMinimized] = useState<boolean>(false);
   const [magicCirclePos, setMagicCirclePos] = useState<{ left: number; top: number } | null>(null);
   const [isDraggingMagic, setIsDraggingMagic] = useState<boolean>(false);
@@ -1394,6 +1413,70 @@ export default function App() {
   audioRefActionModalRef.current = audioRefActionModalRefId;
   const refRecorderSessionsRef = useRef<Record<string, RecorderSessionState>>({});
   const refUploadLabelContainerRef = useRef<HTMLDivElement | null>(null);
+  const [audioRefFullscreenId, setAudioRefFullscreenId] = useState<string | null>(null);
+  const [audioRefPluginSlotsMap, setAudioRefPluginSlotsMap] = useState<Record<string, AudioPluginSlotState[]>>({});
+  const [osInstalledPlugins, setOsInstalledPlugins] = useState<AudioPluginDescriptor[]>([]);
+  const [browserLoadedPlugins, setBrowserLoadedPlugins] = useState<AudioPluginDescriptor[]>(() => {
+    try {
+      const raw = localStorage.getItem('songwriter_browser_plugins_v1');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return arr;
+      }
+    } catch {}
+    return [];
+  });
+
+  const refreshInstalledOsPlugins = useCallback(() => {
+    fetch('/api/audio-plugins/installed')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || !Array.isArray(data.plugins)) return;
+        const engineMap: Record<string, BuiltInPluginEngineId> = {
+          eq3: 'eq3',
+          dyn3: 'dyn3',
+          dverb: 'dverb',
+          mod_delay: 'moddelay',
+          saturation: 'saturation',
+          pitch_tune: 'pitchtune',
+          maxim_limiter: 'maxim',
+          gain_util: 'eq3',
+        };
+        const mapped: AudioPluginDescriptor[] = data.plugins.map((p: Record<string, any>) => ({
+          id: String(p.id || `os_${Math.random()}`),
+          name: String(p.name || 'Plugin'),
+          vendor: String(p.vendor || 'Installed'),
+          format: (['VST3', 'AAX', 'AU', 'VST2', 'CLAP', 'BuiltIn'].includes(String(p.format))
+            ? p.format
+            : 'VST3') as AudioPluginDescriptor['format'],
+          category: String(p.category || 'Studio Effect'),
+          engine: engineMap[String(p.dspEngine || '')] || 'eq3',
+          path: typeof p.location === 'string' ? p.location : undefined,
+          source: 'os-scan',
+        }));
+        setOsInstalledPlugins(mapped);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshInstalledOsPlugins();
+  }, [refreshInstalledOsPlugins]);
+
+  const handleImportPluginFolderFiles = useCallback((files: FileList) => {
+    const parsed = extractPluginsFromFileList(files);
+    if (parsed.length === 0) return;
+    setBrowserLoadedPlugins((prev) => {
+      const merged = new Map<string, AudioPluginDescriptor>();
+      for (const p of prev) merged.set(`${p.format}:${p.name.toLowerCase()}`, p);
+      for (const p of parsed) merged.set(`${p.format}:${p.name.toLowerCase()}`, p);
+      const next = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+      try {
+        localStorage.setItem('songwriter_browser_plugins_v1', JSON.stringify(next.slice(0, 250)));
+      } catch {}
+      return next;
+    });
+  }, []);
   const [editingMainInstVibe, setEditingMainInstVibe] = useState<boolean>(false);
   const [mainInstVibeDraft, setMainInstVibeDraft] = useState<string>('');
   const [editingRefVibeId, setEditingRefVibeId] = useState<string | null>(null);
@@ -1697,7 +1780,11 @@ export default function App() {
     const sw = row.scrollWidth || 0;
     const cw = row.clientWidth || 0;
     if (sw <= cw + 1) {
-      setDockScrollMetrics({ widthPct: 100, leftPct: 0 });
+      setDockScrollMetrics((prev) =>
+        Math.abs(prev.widthPct - 100) < 0.01 && Math.abs(prev.leftPct) < 0.01
+          ? prev
+          : { widthPct: 100, leftPct: 0 }
+      );
       return;
     }
     const visibleRatio = Math.max(0.18, Math.min(1, cw / sw));
@@ -1705,13 +1792,108 @@ export default function App() {
     const scrollRatio = Math.max(0, Math.min(1, (row.scrollLeft || 0) / maxScroll));
     const widthPct = visibleRatio * 100;
     const leftPct = scrollRatio * (100 - widthPct);
-    setDockScrollMetrics({ widthPct, leftPct });
+    setDockScrollMetrics((prev) =>
+      Math.abs(prev.widthPct - widthPct) < 0.01 && Math.abs(prev.leftPct - leftPct) < 0.01
+        ? prev
+        : { widthPct, leftPct }
+    );
   };
 
   useEffect(() => {
     const raf = requestAnimationFrame(syncDockScroll);
     return () => cancelAnimationFrame(raf);
-  }, [customButtons, activeLyricistIds, lyricists, activeTab, setupOpen, setupWidth]);
+  }, [
+    customButtons,
+    activeLyricistIds,
+    lyricists,
+    activeTab,
+    setupOpen,
+    setupWidth,
+    dockWidth,
+    viewportWidth,
+    dockMinimized,
+    lyricsPreviewFullscreen,
+  ]);
+
+  useEffect(() => {
+    const buttonsEl = dockButtonsAreaRef.current;
+    const trackEl = dockScrollTrackRef.current;
+    if (!buttonsEl && !trackEl) return;
+
+    const handleDockWheel = (e: WheelEvent) => {
+      // Never scroll the AI Songwriter Studio screen up/down when wheeling inside the AI buttons area or its scrollbar
+      e.preventDefault();
+      e.stopPropagation();
+      const row = dockChipsRowRef.current;
+      if (!row) return;
+      const sw = row.scrollWidth || 0;
+      const cw = row.clientWidth || 0;
+      const maxScroll = Math.max(0, sw - cw);
+      if (maxScroll <= 0) return;
+
+      const pageW = Math.max(240, cw || 400);
+      const modeScale = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? pageW * 0.85 : 1;
+      const dx = (e.deltaX || 0) * modeScale;
+      const dy = (e.deltaY || 0) * modeScale;
+      const rawDelta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+      if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) < 0.01) return;
+
+      const anim = dockWheelAnimRef.current;
+      if (anim.rafId === null) {
+        anim.currentScrollLeft = row.scrollLeft || 0;
+        anim.targetScrollLeft = row.scrollLeft || 0;
+        anim.lastTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      }
+      anim.targetScrollLeft = Math.max(0, Math.min(maxScroll, anim.targetScrollLeft + rawDelta));
+
+      if (anim.rafId === null) {
+        const tick = (now: number) => {
+          const liveRow = dockChipsRowRef.current;
+          if (!liveRow || dockDragRef.current.dragging) {
+            anim.rafId = null;
+            return;
+          }
+          const liveMax = Math.max(0, (liveRow.scrollWidth || 0) - (liveRow.clientWidth || 0));
+          anim.targetScrollLeft = Math.max(0, Math.min(liveMax, anim.targetScrollLeft));
+          const dt = Math.max(0.001, Math.min(0.05, (now - anim.lastTs) / 1000));
+          anim.lastTs = now;
+          const diff = anim.targetScrollLeft - anim.currentScrollLeft;
+          if (Math.abs(diff) <= 0.35) {
+            anim.currentScrollLeft = anim.targetScrollLeft;
+            liveRow.scrollLeft = anim.targetScrollLeft;
+            syncDockScroll();
+            anim.rafId = null;
+            return;
+          }
+          const alpha = 1 - Math.exp(-dt * 15);
+          anim.currentScrollLeft += diff * alpha;
+          liveRow.scrollLeft = anim.currentScrollLeft;
+          syncDockScroll();
+          anim.rafId = requestAnimationFrame(tick);
+        };
+        anim.rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (buttonsEl) {
+      buttonsEl.addEventListener('wheel', handleDockWheel, { passive: false });
+    }
+    if (trackEl) {
+      trackEl.addEventListener('wheel', handleDockWheel, { passive: false });
+    }
+    return () => {
+      if (buttonsEl) {
+        buttonsEl.removeEventListener('wheel', handleDockWheel);
+      }
+      if (trackEl) {
+        trackEl.removeEventListener('wheel', handleDockWheel);
+      }
+      if (dockWheelAnimRef.current.rafId !== null) {
+        cancelAnimationFrame(dockWheelAnimRef.current.rafId);
+        dockWheelAnimRef.current.rafId = null;
+      }
+    };
+  }, [activeTab, dockMinimized, lyricsPreviewFullscreen]);
 
   useEffect(() => {
     if (!isResizingSetup) return;
@@ -3014,18 +3196,28 @@ export default function App() {
       (hasBpmArg || !hasKeyArg) &&
       Number.isFinite(parsedBpm) &&
       parsedBpm >= 30 &&
-      parsedBpm <= 260 &&
-      mainInstWaveformData &&
-      !isManualGridOriginRef.current
+      parsedBpm <= 260
     ) {
-      const aligned = computeBpmGridOriginFromOnsets(
-        mainInstWaveformData.kickOnsetEnv,
-        mainInstWaveformData.snareOnsetEnv,
-        mainInstWaveformData.onsetRateHz,
-        parsedBpm,
-        mainInstWaveformData.durationSec || duration || 100
-      );
-      setMainInstGridOriginSec(aligned);
+      let nextOrigin = mainInstGridOriginSec || 0;
+      if (mainInstWaveformData && !isManualGridOriginRef.current) {
+        nextOrigin = computeBpmGridOriginFromOnsets(
+          mainInstWaveformData.kickOnsetEnv,
+          mainInstWaveformData.snareOnsetEnv,
+          mainInstWaveformData.onsetRateHz,
+          parsedBpm,
+          mainInstWaveformData.durationSec || duration || 100
+        );
+        setMainInstGridOriginSec(nextOrigin);
+      }
+      if (bpmGridActive) {
+        const durMax = Math.max(duration || mainInstWaveformData?.durationSec || 0, 0.1);
+        setMainMarkers((prev) =>
+          prev.map((m) => ({
+            ...m,
+            timeSec: snapTimeToBpmGrid(m.timeSec, Math.max(durMax, m.timeSec), parsedBpm, bpmGridDivision, nextOrigin),
+          }))
+        );
+      }
     }
   };
 
@@ -3175,12 +3367,28 @@ export default function App() {
         };
       });
 
+      const effBpmNum = (() => {
+        const n = Number(effBpm);
+        return Number.isFinite(n) && n >= 30 && n <= 260 ? n : null;
+      })();
+      const gridOriginVal = Number((mainInstGridOriginSec || 0).toFixed(5));
+      const fmtClockPrecise = (sec: number) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const mins = Math.floor(s / 60);
+        const rem = s - mins * 60;
+        const secs = Math.floor(rem);
+        const ms = Math.floor((rem - secs) * 1000);
+        return `${mins}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+      };
+
       const sortedMarkersPayload = [...mainMarkersRef.current]
         .sort((a, b) => a.timeSec - b.timeSec)
         .map((m) => ({
           id: m.id,
-          timeSec: Number(m.timeSec.toFixed(3)),
+          timeSec: Number(m.timeSec.toFixed(4)),
           timeClock: formatClock(m.timeSec),
+          timeClockPrecise: fmtClockPrecise(m.timeSec),
+          barBeat: effBpmNum ? formatBarBeatLabel(m.timeSec, effBpmNum, gridOriginVal) : '',
           title: m.title.trim(),
           promptText: m.promptText.trim(),
         }));
@@ -3209,6 +3417,14 @@ export default function App() {
           ...(attachBase64 ? { imageBase64: attachBase64, mimeType: imgItem.mimeType || 'image/jpeg' } : {}),
         };
       });
+
+      const liveMainCompact = mainAudioCompactRef.current;
+      const waveformContourSummary = summarizeWaveformContour(
+        mainInstWaveformData,
+        duration || mainInstWaveformData?.durationSec || 0,
+        effBpmNum,
+        gridOriginVal
+      );
 
       const payload = {
         mode: apiMode,
@@ -3252,20 +3468,36 @@ export default function App() {
           effectiveKey: effKey,
           currentTimeSec: Number((currentTime || 0).toFixed(3)),
           durationSec: Number((duration || 0).toFixed(3)),
+          gridActive: bpmGridActive,
+          gridManuallySynced: isManualGridOriginRef.current,
+          gridOriginSec: gridOriginVal,
+          gridDivision: bpmGridDivision,
+          playheadBarBeat: effBpmNum ? formatBarBeatLabel(currentTime || 0, effBpmNum, gridOriginVal) : '',
+          waveformChannelMode: mainInstWaveformData ? (mainInstWaveformData.isStereo ? 'Stereo' : 'Mono') : '',
+          waveformContour: waveformContourSummary,
+          ...(audioUrl && liveMainCompact?.audioBase64
+            ? { audioBase64: liveMainCompact.audioBase64, audioMimeType: liveMainCompact.audioMimeType || 'audio/wav' }
+            : {}),
           markers: sortedMarkersPayload,
         },
-        audioReferences: audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => ({
-          id: r.id,
-          name: r.name,
-          vibeSummary: r.vibeSummary,
-          userLockedVibe: Boolean(r.userLockedVibe),
-          userClearedVibe: Boolean(r.userClearedVibe),
-          estimatedBpm: r.estimatedBpm ?? null,
-          estimatedKey: r.estimatedKey ?? '',
-          detectedLyrics: r.detectedLyrics || '',
-          lyricsText: r.lyricsText || '',
-          ...(r.audioBase64 ? { audioBase64: r.audioBase64, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
-        })),
+        audioReferences: audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => {
+          const activePlugins = (audioRefPluginSlotsMap[r.id] || [])
+            .filter((s) => s.plugin && !s.bypassed)
+            .map((s) => `${s.slotLabel}: ${s.plugin!.name} (${s.plugin!.format})`);
+          return {
+            id: r.id,
+            name: r.name,
+            vibeSummary: r.vibeSummary,
+            userLockedVibe: Boolean(r.userLockedVibe),
+            userClearedVibe: Boolean(r.userClearedVibe),
+            estimatedBpm: r.estimatedBpm ?? null,
+            estimatedKey: r.estimatedKey ?? '',
+            detectedLyrics: r.detectedLyrics || '',
+            lyricsText: r.lyricsText || '',
+            ...(activePlugins.length > 0 ? { activePlugins } : {}),
+            ...(r.audioBase64 ? { audioBase64: r.audioBase64, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
+          };
+        }),
         imageReference: imageRef
           ? {
               index1Based: safeImageIndex + 1,
@@ -3463,93 +3695,106 @@ export default function App() {
     const filesToAdd = validFiles.slice(0, remainingSlots);
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
-    const analyzed: PreviewAudioRef[] = [];
-    const compactPayloads: Array<{
-      id: string;
-      file: File;
-      localVibe: string;
-      filenameHints: AudioFilenameMetadata;
-      compact: { audioBase64: string; audioMimeType: string } | null;
-    }> = [];
-    for (let i = 0; i < filesToAdd.length; i++) {
-      const file = filesToAdd[i];
-      const url = URL.createObjectURL(file);
+
+    // Step 1 (<2ms): Display uploaded Audio Reference cards IMMEDIATELY without blocking on AudioBuffer decode
+    const stagedItems = filesToAdd.map((file, i) => {
       const id = `ref_${baseTs}_${i}`;
+      const url = URL.createObjectURL(file);
       const fnMeta = parseAudioFilenameMetadata(file.name);
-      const [analysis, compact, detailedWave] = await Promise.all([
-        analyzePreviewAudioFile(file),
-        buildCompactAiAudioPayload(file),
-        extractDetailedWaveformFromFile(file, 200, fnMeta.bpm),
-      ]);
       if (initialRecorderSession && i === 0) {
         refRecorderSessionsRef.current[id] = initialRecorderSession;
       }
-      analyzed.push({
+      const placeholder: PreviewAudioRef = {
         id,
         name: file.name,
         url,
         file,
-        vibeSummary: analysis.vibeSummary,
-        estimatedBpm: fnMeta.bpm ?? analysis.estimatedBpm,
-        estimatedKey: fnMeta.key || analysis.estimatedKey,
+        vibeSummary: [fnMeta.bpm ? `${fnMeta.bpm} BPM` : '', fnMeta.key || ''].filter(Boolean).join(' · ') || 'Loading audio...',
+        estimatedBpm: fnMeta.bpm ?? null,
+        estimatedKey: fnMeta.key || '',
         lyricsText: '',
         detectedLyrics: '',
-        audioBase64: compact?.audioBase64,
-        audioMimeType: compact?.audioMimeType,
-        aiAnalyzing: Boolean(compact?.audioBase64),
-        waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : [],
-        waveformData: detailedWave,
+        aiAnalyzing: true,
+        waveformPeaks: [],
+        waveformData: null,
         currentTime: 0,
-        duration: detailedWave?.durationSec || 0,
-      });
-      compactPayloads.push({ id, file, localVibe: analysis.vibeSummary, filenameHints: fnMeta, compact });
-    }
-    setAudioRefs((prev) => [...prev, ...analyzed].slice(0, MAX_AUDIO_REFERENCES));
+        duration: 0,
+      };
+      return { id, file, fnMeta, placeholder };
+    });
+
+    setAudioRefs((prev) => [...prev, ...stagedItems.map((s) => s.placeholder)].slice(0, MAX_AUDIO_REFERENCES));
     if (skippedExtra > 0) {
       setRefError(`Maximum ${MAX_AUDIO_REFERENCES} audio references allowed (${skippedExtra} extra skipped).`);
     } else if (validFiles.length < rawFiles.length) {
       setRefError('Some non-audio files were skipped.');
     }
 
-    for (const item of compactPayloads) {
-      if (!item.compact?.audioBase64) continue;
-      fetch('/api/preview/analyze-audio', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: item.compact.audioBase64,
-          mimeType: item.compact.audioMimeType || 'audio/wav',
-          fileName: item.file.name,
-          localTelemetry: item.localVibe,
-          filenameHints: item.filenameHints,
-        }),
-      })
-        .then(async (r) => (r.ok ? r.json() : null))
-        .then((aiData) => {
-          setAudioRefs((prev) =>
-            prev.map((r) => {
-              if (r.id !== item.id) return r;
-              const detLyric = typeof aiData?.detectedLyrics === 'string' ? aiData.detectedLyrics.trim() : '';
-              if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
-                return { ...r, detectedLyrics: detLyric || r.detectedLyrics, aiAnalyzing: false };
-              }
-              return {
-                ...r,
-                vibeSummary: aiData.vibeSummary.trim(),
-                estimatedBpm: item.filenameHints.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
-                estimatedKey: item.filenameHints.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
-                detectedLyrics: detLyric || r.detectedLyrics,
-                aiAnalyzing: false,
-              };
-            })
-          );
+    // Step 2: Single-decode once per file concurrently (skipping heavy beat-grid FFT for Audio References) + stream AI analysis
+    await Promise.all(
+      stagedItems.map(async ({ id, file, fnMeta }) => {
+        const decoded = await decodeAudioFileOnce(file);
+        const analysis = analyzeAudioBufferFast(decoded, file);
+        const detailedWave = decoded
+          ? extractDetailedWaveformFromAudioBuffer(decoded, 200, fnMeta.bpm, { skipOnsetGrid: true })
+          : null;
+        const compact = await buildCompactAiAudioPayloadFromBuffer(file, decoded);
+
+        setAudioRefs((prev) =>
+          prev.map((r) => {
+            if (r.id !== id) return r;
+            return {
+              ...r,
+              vibeSummary: r.userLockedVibe || r.userClearedVibe ? r.vibeSummary : analysis.vibeSummary,
+              estimatedBpm: fnMeta.bpm ?? analysis.estimatedBpm,
+              estimatedKey: fnMeta.key || analysis.estimatedKey,
+              audioBase64: compact?.audioBase64 ?? r.audioBase64,
+              audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
+              aiAnalyzing: Boolean(compact?.audioBase64),
+              waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
+              waveformData: detailedWave ?? r.waveformData,
+              duration: detailedWave?.durationSec || r.duration,
+            };
+          })
+        );
+
+        if (!compact?.audioBase64) return;
+        fetch('/api/preview/analyze-audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: compact.audioBase64,
+            mimeType: compact.audioMimeType || 'audio/wav',
+            fileName: file.name,
+            localTelemetry: analysis.vibeSummary,
+            filenameHints: fnMeta,
+          }),
         })
-        .catch(() => {
-          setAudioRefs((prev) =>
-            prev.map((r) => (r.id === item.id ? { ...r, aiAnalyzing: false } : r))
-          );
-        });
-    }
+          .then(async (resp) => (resp.ok ? resp.json() : null))
+          .then((aiData) => {
+            setAudioRefs((prev) =>
+              prev.map((r) => {
+                if (r.id !== id) return r;
+                const detLyric = typeof aiData?.detectedLyrics === 'string' ? aiData.detectedLyrics.trim() : '';
+                if (!aiData || typeof aiData.vibeSummary !== 'string' || !aiData.vibeSummary.trim() || r.userLockedVibe || r.userClearedVibe) {
+                  return { ...r, detectedLyrics: detLyric || r.detectedLyrics, aiAnalyzing: false };
+                }
+                return {
+                  ...r,
+                  vibeSummary: aiData.vibeSummary.trim(),
+                  estimatedBpm: fnMeta.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
+                  estimatedKey: fnMeta.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
+                  detectedLyrics: detLyric || r.detectedLyrics,
+                  aiAnalyzing: false,
+                };
+              })
+            );
+          })
+          .catch(() => {
+            setAudioRefs((prev) => prev.map((r) => (r.id === id ? { ...r, aiAnalyzing: false } : r)));
+          });
+      })
+    );
   };
 
   const replaceEditedAudioReference = async (
@@ -3563,11 +3808,12 @@ export default function App() {
     if (oldEl && !oldEl.paused) oldEl.pause();
     const newUrl = URL.createObjectURL(editedFile);
     const fnMetaEdit = parseAudioFilenameMetadata(editedFile.name);
-    const [analysis, compact, detailedWave] = await Promise.all([
-      analyzePreviewAudioFile(editedFile),
-      buildCompactAiAudioPayload(editedFile),
-      extractDetailedWaveformFromFile(editedFile, 200, fnMetaEdit.bpm),
-    ]);
+    const decoded = await decodeAudioFileOnce(editedFile);
+    const analysis = analyzeAudioBufferFast(decoded, editedFile);
+    const detailedWave = decoded
+      ? extractDetailedWaveformFromAudioBuffer(decoded, 200, fnMetaEdit.bpm, { skipOnsetGrid: true })
+      : null;
+    const compact = await buildCompactAiAudioPayloadFromBuffer(editedFile, decoded);
     setAudioRefs((prev) =>
       prev.map((r) => {
         if (r.id !== targetRefId) return r;
@@ -3595,7 +3841,6 @@ export default function App() {
       })
     );
     if (compact?.audioBase64) {
-      const fnMeta = parseAudioFilenameMetadata(editedFile.name);
       fetch('/api/preview/analyze-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3604,7 +3849,7 @@ export default function App() {
           mimeType: compact.audioMimeType || 'audio/wav',
           fileName: editedFile.name,
           localTelemetry: analysis.vibeSummary,
-          filenameHints: fnMeta,
+          filenameHints: fnMetaEdit,
         }),
       })
         .then(async (r) => (r.ok ? r.json() : null))
@@ -3619,8 +3864,8 @@ export default function App() {
               return {
                 ...r,
                 vibeSummary: aiData.vibeSummary.trim(),
-                estimatedBpm: fnMeta.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
-                estimatedKey: fnMeta.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
+                estimatedBpm: fnMetaEdit.bpm ?? (aiData.estimatedBpm !== undefined ? aiData.estimatedBpm : r.estimatedBpm),
+                estimatedKey: fnMetaEdit.key || (typeof aiData.estimatedKey === 'string' && aiData.estimatedKey ? aiData.estimatedKey : r.estimatedKey),
                 detectedLyrics: detLyric || r.detectedLyrics,
                 aiAnalyzing: false,
               };
@@ -3803,6 +4048,13 @@ export default function App() {
     }
     delete refRecorderSessionsRef.current[item.id];
     if (audioRefActionModalRefId === item.id) setAudioRefActionModalRefId(null);
+    if (audioRefFullscreenId === item.id) setAudioRefFullscreenId(null);
+    setAudioRefPluginSlotsMap((prev) => {
+      if (!(item.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[item.id];
+      return copy;
+    });
     if (playingRefId === item.id) {
       setPlayingRefId(null);
       setRefPaused(true);
@@ -3989,11 +4241,13 @@ export default function App() {
       }
     }
 
-    const [analysis, compact, detailedWaveform] = await Promise.all([
-      analyzePreviewAudioFile(file),
-      buildCompactAiAudioPayload(file),
-      extractDetailedWaveformFromFile(file, 480, fnMeta.bpm),
-    ]);
+    const decoded = await decodeAudioFileOnce(file);
+    if (mainAudioSeqRef.current !== seq) return;
+    const analysis = analyzeAudioBufferFast(decoded, file);
+    const detailedWaveform = decoded
+      ? extractDetailedWaveformFromAudioBuffer(decoded, 480, fnMeta.bpm, { skipOnsetGrid: false })
+      : null;
+    const compact = await buildCompactAiAudioPayloadFromBuffer(file, decoded);
     if (mainAudioSeqRef.current !== seq) return;
     mainAudioCompactRef.current = compact;
     if (detailedWaveform) {
@@ -4240,9 +4494,20 @@ export default function App() {
     const rawPos = getMainLivePlaybackTime();
     const maxSec = duration > 0 ? duration : rawPos;
     const pos = Math.max(0, Math.min(maxSec, rawPos));
+    const nextOrigin = Number(pos.toFixed(5));
+    const effBpm = getEffectiveGridBpm() || 120;
+    const durMax = Math.max(maxSec, mainInstWaveformData?.durationSec || 0, 100);
     isManualGridOriginRef.current = true;
-    setMainInstGridOriginSec(Number(pos.toFixed(5)));
+    setMainInstGridOriginSec(nextOrigin);
     setBpmGridActive(true);
+    setMainMarkers((prev) =>
+      prev.length === 0
+        ? prev
+        : prev.map((m) => ({
+            ...m,
+            timeSec: snapTimeToBpmGrid(m.timeSec, durMax, effBpm, bpmGridDivision, nextOrigin),
+          }))
+    );
   };
 
   const handleToggleBpmGrid = async () => {
@@ -4250,11 +4515,31 @@ export default function App() {
     setBpmGridActive(nextActive);
     if (!nextActive) return;
 
-    if (isManualGridOriginRef.current) return;
-
     const effBpm = getEffectiveGridBpm() || 120;
+    const durMax = Math.max(duration || mainInstWaveformData?.durationSec || 0, 100);
+    if (isManualGridOriginRef.current) {
+      const originSnap = mainInstGridOriginSec || 0;
+      setMainMarkers((prev) =>
+        prev.length === 0
+          ? prev
+          : prev.map((m) => ({
+              ...m,
+              timeSec: snapTimeToBpmGrid(m.timeSec, durMax, effBpm, bpmGridDivision, originSnap),
+            }))
+      );
+      return;
+    }
+
     const localOrigin = computeOriginForBpm(effBpm);
     setMainInstGridOriginSec(localOrigin);
+    setMainMarkers((prev) =>
+      prev.length === 0
+        ? prev
+        : prev.map((m) => ({
+            ...m,
+            timeSec: snapTimeToBpmGrid(m.timeSec, durMax, effBpm, bpmGridDivision, localOrigin),
+          }))
+    );
 
     const compact = mainAudioCompactRef.current;
     const seqSnap = mainAudioSeqRef.current;
@@ -4281,6 +4566,14 @@ export default function App() {
             const aiMod = aiGrid.downbeatOffsetSec % barSec;
             if (Math.abs(aiMod - localOrigin) <= 0.05) {
               setMainInstGridOriginSec(aiMod);
+              setMainMarkers((prev) =>
+                prev.length === 0
+                  ? prev
+                  : prev.map((m) => ({
+                      ...m,
+                      timeSec: snapTimeToBpmGrid(m.timeSec, durMax, effBpm, bpmGridDivision, aiMod),
+                    }))
+              );
             }
           }
         }
@@ -4725,12 +5018,17 @@ export default function App() {
   return (
     <div
       className={`${
-        activeTab === 'preview' && isPreviewViewportLocked ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
+        activeTab === 'studio' || (activeTab === 'preview' && isPreviewViewportLocked)
+          ? 'h-dvh max-h-dvh overflow-hidden'
+          : 'min-h-screen'
       } bg-[#0e0e10] text-zinc-50 flex flex-col`}
     >
       {/* Compact Dark Top Bar */}
       <header className="h-11 border-b border-zinc-800 bg-[#141417] px-4 flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
+          <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
+            AI Songwriter Studio
+          </span>
           {activeTab === 'preview' && (
             <button
               type="button"
@@ -4745,13 +5043,11 @@ export default function App() {
               {setupOpen ? 'Hide Setup' : 'Song Setup'}
             </button>
           )}
-          <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
-            AI Songwriter Studio
-          </span>
           <nav className="flex items-center gap-1 overflow-x-auto">
             {(
               [
-                ['preview', 'Studio Preview'],
+                ['preview', 'Lyrics'],
+                ['studio', 'Studio'],
                 ['setup', 'Setup & Downloads'],
                 ['tests', 'Tests & Diagnostics'],
                 ['files', 'Source Files'],
@@ -4850,7 +5146,7 @@ export default function App() {
 
                 <div className="shrink-0">
                   {preview.title.trim() ? (
-                    <div className="w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 flex items-center justify-between gap-1.5 text-xs text-zinc-100">
+                    <div className="studio-hover-box transition w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 flex items-center justify-between gap-1.5 text-xs text-zinc-100">
                       <span className="truncate">{preview.title.trim()}</span>
                       <button
                         type="button"
@@ -4879,7 +5175,7 @@ export default function App() {
                           e.currentTarget.blur();
                         }
                       }}
-                      className="w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                      className="studio-hover-box transition w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
                     />
                   )}
                 </div>
@@ -4899,7 +5195,7 @@ export default function App() {
                   <div className="pt-1.5 space-y-1">
                     {!audioUrl && (
                       <>
-                        <label className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
+                        <label className="studio-hover-box transition flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
                           <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                           <span className="flex flex-col items-center text-center leading-tight">
                             <span>Upload Audio</span>
@@ -4912,7 +5208,7 @@ export default function App() {
                       </>
                     )}
                     {audioUrl && (
-                      <div className="bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5">
+                      <div className="studio-hover-box transition bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
@@ -5053,7 +5349,7 @@ export default function App() {
                             BPM
                           </label>
                           {hasBpmLock ? (
-                            <div className="mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
+                            <div className="studio-hover-box transition mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
                               <span className="font-mono truncate">{`${preview.manualBpm.trim()} BPM`}</span>
                               <button
                                 type="button"
@@ -5083,7 +5379,7 @@ export default function App() {
                                   e.currentTarget.blur();
                                 }
                               }}
-                              className="mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                              className="studio-hover-box transition mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
                             />
                           )}
                         </div>
@@ -5092,7 +5388,7 @@ export default function App() {
                             Key
                           </label>
                           {hasKeyLock ? (
-                            <div className="mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
+                            <div className="studio-hover-box transition mt-0.5 w-full min-h-[26px] bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-zinc-100">
                               <span className="font-mono truncate">{preview.manualKey.trim()}</span>
                               <button
                                 type="button"
@@ -5122,7 +5418,7 @@ export default function App() {
                                   e.currentTarget.blur();
                                 }
                               }}
-                              className="mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                              className="studio-hover-box transition mt-0.5 w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
                             />
                           )}
                         </div>
@@ -5165,11 +5461,13 @@ export default function App() {
                             }
                             className={
                               audioRefs.length >= MAX_AUDIO_REFERENCES
-                                ? 'w-3.5 h-3.5 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed'
-                                : 'w-3.5 h-3.5 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer'
+                                ? 'w-[9px] h-[9px] p-0 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed leading-none'
+                                : 'w-[9px] h-[9px] p-0 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer leading-none'
                             }
                           >
-                            <Plus className="w-2 h-2" />
+                            <svg width="5" height="5" viewBox="0 0 10 10" fill="none" aria-hidden="true" className="block">
+                              <path d="M5 1.5V8.5M1.5 5H8.5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+                            </svg>
                           </button>
                           <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400">
                             {audioRefs.length}/{MAX_AUDIO_REFERENCES}
@@ -5186,7 +5484,7 @@ export default function App() {
                           e.preventDefault();
                           setRefActionChooserOpen(true);
                         }}
-                        className="flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer"
+                        className="studio-hover-box transition flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                         <span className="flex flex-col items-center text-center leading-tight">
@@ -5237,7 +5535,17 @@ export default function App() {
                         {audioRefs.map((ref) => {
                           const isRefPlaying = playingRefId === ref.id && !refPaused;
                           return (
-                            <div key={ref.id} className="bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5">
+                            <div
+                              key={ref.id}
+                              onDoubleClick={(e) => {
+                                if ((e.target as HTMLElement)?.closest('button, input, textarea')) return;
+                                const curEl = refAudioMapRef.current[ref.id];
+                                if (curEl && !curEl.paused) curEl.pause();
+                                setAudioRefFullscreenId(ref.id);
+                              }}
+                              title="Double-click to open Fullscreen Audio Reference Preview & Plugin Inserts"
+                              className="studio-hover-box transition bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5 cursor-pointer"
+                            >
                               <audio
                                 ref={(node) => {
                                   refAudioMapRef.current[ref.id] = node;
@@ -5456,11 +5764,13 @@ export default function App() {
                             }
                             className={
                               imageRefs.length >= MAX_IMAGE_REFERENCES
-                                ? 'w-3.5 h-3.5 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed'
-                                : 'w-3.5 h-3.5 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer'
+                                ? 'w-[9px] h-[9px] p-0 rounded-full border border-zinc-800 bg-[#141417] text-zinc-600 opacity-45 inline-flex items-center justify-center cursor-not-allowed leading-none'
+                                : 'w-[9px] h-[9px] p-0 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer leading-none'
                             }
                           >
-                            <Plus className="w-2 h-2" />
+                            <svg width="5" height="5" viewBox="0 0 10 10" fill="none" aria-hidden="true" className="block">
+                              <path d="M5 1.5V8.5M1.5 5H8.5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+                            </svg>
                           </button>
                           <span className="text-[11px] font-mono tabular-nums font-medium text-zinc-400">
                             {safeImageIndex + 1}/{imageRefs.length}
@@ -5481,7 +5791,7 @@ export default function App() {
                     {imageRefs.length === 0 && (
                       <label
                         title={`Upload up to ${MAX_IMAGE_REFERENCES} images (${imageRefs.length}/${MAX_IMAGE_REFERENCES})`}
-                        className="w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0"
+                        className="studio-hover-box transition w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                         <span className="flex flex-col items-center text-center leading-tight">
@@ -5600,7 +5910,7 @@ export default function App() {
                                 }
                               }}
                               title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen"
-                              className={`relative aspect-square w-full h-full rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none ${
+                              className={`studio-hover-box transition relative aspect-square w-full h-full rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none ${
                                 artworkCrop.zoom > 1
                                   ? isDraggingArtwork
                                     ? 'cursor-grabbing'
@@ -5637,13 +5947,15 @@ export default function App() {
                                 e.stopPropagation();
                                 handleRemoveImage();
                               }}
-                              className={`transition-opacity absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-black/80 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-20 ${
+                              className={`transition-opacity absolute top-1.5 right-1.5 w-3 h-3 p-0 rounded-full bg-black/85 border border-zinc-600 text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 flex items-center justify-center cursor-pointer z-20 ${
                                 sidebarImgHoverZone === 'corner'
                                   ? 'opacity-100 pointer-events-auto'
                                   : 'opacity-0 pointer-events-none'
                               }`}
                             >
-                              <X className="w-3 h-3" />
+                              <svg width="6" height="6" viewBox="0 0 10 10" fill="none" aria-hidden="true" className="block">
+                                <path d="M2 2L8 8M8 2L2 8" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+                              </svg>
                             </button>
                             {imageRefs.length > 1 && (
                               <>
@@ -6245,7 +6557,7 @@ export default function App() {
               {/* BOTTOM FLOATING CO-WRITER DROPDOWN DOCK (independent resize width, hidden during fullscreen Preview) */}
               {!lyricsPreviewFullscreen && (
               <div
-                style={{ maxWidth: dockWidth ? `${dockWidth}px` : '760px' }}
+                style={{ maxWidth: dockWidth ? `${dockWidth}px` : '816px' }}
                 className="w-full mx-auto space-y-2 shrink-0"
               >
                 {cowriterDropdownOpen && !dockMinimized && (
@@ -6410,17 +6722,10 @@ export default function App() {
                     >
                       <X className="w-3 h-3" />
                     </button>
-                    <div className="flex items-center gap-2 pb-1.5 pr-4">
+                    <div ref={dockButtonsAreaRef} className="flex items-center gap-2 pb-1.5 pr-4">
                     <div
                       ref={dockChipsRowRef}
                       onScroll={syncDockScroll}
-                      onWheel={(e) => {
-                        const row = dockChipsRowRef.current;
-                        if (row && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                          row.scrollLeft = Math.max(0, (row.scrollLeft || 0) + e.deltaY);
-                          syncDockScroll();
-                        }
-                      }}
                       className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                     >
                       <button
@@ -6515,6 +6820,10 @@ export default function App() {
                       const row = dockChipsRowRef.current;
                       const track = dockScrollTrackRef.current;
                       if (!row || !track) return;
+                      if (dockWheelAnimRef.current.rafId !== null) {
+                        cancelAnimationFrame(dockWheelAnimRef.current.rafId);
+                        dockWheelAnimRef.current.rafId = null;
+                      }
                       const sw = row.scrollWidth || 0;
                       const cw = row.clientWidth || 0;
                       if (sw <= cw) return;
@@ -6526,6 +6835,8 @@ export default function App() {
                         row.scrollLeft = ratio * Math.max(0, sw - cw);
                         syncDockScroll();
                       }
+                      dockWheelAnimRef.current.currentScrollLeft = row.scrollLeft || 0;
+                      dockWheelAnimRef.current.targetScrollLeft = row.scrollLeft || 0;
                       dockDragRef.current = {
                         dragging: true,
                         startX: ev.clientX,
@@ -6537,6 +6848,10 @@ export default function App() {
                       const row = dockChipsRowRef.current;
                       const track = dockScrollTrackRef.current;
                       if (!row || !track || !ev.touches.length) return;
+                      if (dockWheelAnimRef.current.rafId !== null) {
+                        cancelAnimationFrame(dockWheelAnimRef.current.rafId);
+                        dockWheelAnimRef.current.rafId = null;
+                      }
                       const sw = row.scrollWidth || 0;
                       const cw = row.clientWidth || 0;
                       if (sw <= cw) return;
@@ -6548,6 +6863,8 @@ export default function App() {
                         row.scrollLeft = ratio * Math.max(0, sw - cw);
                         syncDockScroll();
                       }
+                      dockWheelAnimRef.current.currentScrollLeft = row.scrollLeft || 0;
+                      dockWheelAnimRef.current.targetScrollLeft = row.scrollLeft || 0;
                       dockDragRef.current = {
                         dragging: true,
                         startX: clientX,
@@ -6555,7 +6872,7 @@ export default function App() {
                       };
                       setDockTrackDragging(true);
                     }}
-                    className={`relative w-full h-3 flex items-center select-none touch-none ${
+                    className={`relative w-full h-3.5 flex items-center select-none touch-none ${
                       dockTrackDragging ? 'cursor-grabbing' : 'cursor-grab'
                     }`}
                   >
@@ -6922,7 +7239,7 @@ export default function App() {
               setMainInstFullscreenOpen(true);
             }}
             title="Click bar background or top-right square to open Main Instrumental Fullscreen Preview"
-            className="relative min-h-[54px] border-t border-zinc-800 bg-[#141417] pl-5 sm:pl-9 pr-10 sm:pr-14 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden cursor-pointer"
+            className="relative min-h-[54px] border-t border-zinc-800 bg-[#141417] pl-5 sm:pl-9 pr-8 sm:pr-11 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden cursor-pointer"
           >
             {/* Far Top-Right Corner Fullscreen Square Icon Logo */}
             <button
@@ -6984,7 +7301,7 @@ export default function App() {
               }}
             />
 
-            <div className="flex items-center gap-2 min-w-0 max-w-[140px] sm:max-w-[215px] shrink">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 disabled={!audioUrl}
@@ -7006,7 +7323,7 @@ export default function App() {
                 {isPlaying ? <Pause className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" /> : <Play className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" />}
                 <span>{isPlaying ? 'Pause' : 'Play'}</span>
               </button>
-              <span className="text-xs text-zinc-400 truncate min-w-0">{audioName}</span>
+              <span className="text-xs text-zinc-400 whitespace-nowrap ml-2 sm:ml-6" title={audioName}>{audioName}</span>
             </div>
 
             <div
@@ -7020,7 +7337,7 @@ export default function App() {
                 footerPointerDownBlockedRef.current = true;
               }}
               onClick={(e) => e.stopPropagation()}
-              className="flex-1 flex items-end gap-1.5 sm:gap-2.5 min-w-[110px] max-w-2xl"
+              className="flex-1 flex items-end gap-1.5 sm:gap-2.5 min-w-[70px] max-w-2xl"
             >
               <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 pb-0.5">{formatClock(currentTime)}</span>
               <BeatStarsWaveformBar
@@ -7060,7 +7377,7 @@ export default function App() {
                   footerPointerDownBlockedRef.current = true;
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className="flex items-center gap-1.5 text-[11px] text-zinc-400"
+                className="flex items-center gap-1.5 text-[11px] text-zinc-400 mr-2 sm:mr-6"
               >
                 <span>Vol</span>
                 <input
@@ -7106,7 +7423,7 @@ export default function App() {
                 }}
                 title={audioUrl ? 'Add Section Marker at current playhead timestamp' : 'Upload Main Instrumental to add markers'}
                 aria-label="Add Section Marker at playhead"
-                className="w-7 h-7 rounded border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 hover:border-zinc-500 text-zinc-200 disabled:opacity-40 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed shrink-0"
+                className="w-7 h-7 mr-2 sm:mr-4 rounded border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 hover:border-zinc-500 text-zinc-200 disabled:opacity-40 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed shrink-0"
               >
                 <Flag className="w-3.5 h-3.5" />
               </button>
@@ -7203,7 +7520,7 @@ export default function App() {
                     <Mic className="w-4 h-4 text-red-400 shrink-0" />
                     <span>Record Audio</span>
                   </button>
-                  <label className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-zinc-400 hover:bg-[#26262c] cursor-pointer text-center">
+                  <label className="studio-hover-box transition flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-zinc-400 hover:bg-[#26262c] cursor-pointer text-center">
                     <FolderOpen className="w-4 h-4 text-zinc-300 shrink-0" />
                     <span>Upload Audio</span>
                     <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
@@ -7284,6 +7601,42 @@ export default function App() {
             onToggleGrid={handleToggleBpmGrid}
             onChangeGridDivision={handleChangeBpmGridDivision}
           />
+
+          {/* AUDIO REFERENCE FULLSCREEN WAVEFORM PREVIEW + PRO TOOLS 2021 PLUGIN INSERTS RACK */}
+          {(() => {
+            const activeFsRef = audioRefFullscreenId
+              ? audioRefs.find((r) => r.id === audioRefFullscreenId) || null
+              : null;
+            return (
+              <AudioReferenceFullscreenModal
+                open={Boolean(activeFsRef)}
+                audioName={activeFsRef?.name || ''}
+                audioUrl={activeFsRef?.url || null}
+                initialDuration={activeFsRef?.duration || 0}
+                peaks={activeFsRef?.waveformPeaks || []}
+                waveformData={activeFsRef?.waveformData || null}
+                estimatedBpm={activeFsRef?.estimatedBpm ?? null}
+                estimatedKey={activeFsRef?.estimatedKey || ''}
+                pluginSlots={
+                  activeFsRef
+                    ? audioRefPluginSlotsMap[activeFsRef.id] || createEmptyInsertSlots()
+                    : createEmptyInsertSlots()
+                }
+                installedPlugins={osInstalledPlugins}
+                browserPlugins={browserLoadedPlugins}
+                onChangePluginSlots={(nextSlots) => {
+                  if (!activeFsRef) return;
+                  setAudioRefPluginSlotsMap((prev) => ({
+                    ...prev,
+                    [activeFsRef.id]: nextSlots,
+                  }));
+                }}
+                onImportPluginFolderFiles={handleImportPluginFolderFiles}
+                onRefreshInstalledPlugins={refreshInstalledOsPlugins}
+                onClose={() => setAudioRefFullscreenId(null)}
+              />
+            );
+          })()}
 
           {/* SECTION MARKER EDITOR MODAL (Optional Title + Unrestricted Single AI Prompt Square; OK Always Clickable) */}
           <MarkerEditorModal
@@ -8758,6 +9111,31 @@ export default function App() {
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 1B: ISOLATED PRO TOOLS 2021 STUDIO DAW */}
+      {activeTab === 'studio' && (
+        <StudioDawWorkspace
+          songTitle={preview.title || ''}
+          bpmText={manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : '120')}
+          musicalKey={manualKeyDraft || preview.manualKey || detectedKey || 'C'}
+          lyricsSheets={sheets.map((s) => ({
+            id: s.id,
+            sheetNumber: s.sheetNumber,
+            title: s.title,
+            lyricsText: s.lyricsText,
+          }))}
+          mainInstrumentalUrl={audioUrl}
+          mainInstrumentalFile={mainAudioFile}
+          mainInstrumentalName={audioName}
+          audioReferences={audioRefs.map((r) => ({
+            id: r.id,
+            name: r.name,
+            url: r.url,
+            file: r.file,
+          }))}
+          availablePlugins={[...osInstalledPlugins, ...browserLoadedPlugins]}
+        />
       )}
 
       {/* TAB 2: SETUP & DOWNLOADS */}

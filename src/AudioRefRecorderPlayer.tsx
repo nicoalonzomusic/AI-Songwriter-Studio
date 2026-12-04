@@ -6,7 +6,6 @@ import {
   Hand,
   Magnet,
   Maximize2,
-  Minimize2,
   Pencil,
   Redo2,
   RotateCcw,
@@ -1323,12 +1322,35 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
       }
     }
 
-    // Unlock/create interactive capture AudioContext cleanly
+    // Unlock/create interactive capture AudioContext cleanly matching screen source sample rate when empty
+    const screenTrackSr = preAcquiredScreenCap?.stream?.getAudioTracks?.()?.[0]?.getSettings?.()?.sampleRate;
+    const desiredSr =
+      useScreen && clipsRef.current.length === 0 && typeof screenTrackSr === 'number' && screenTrackSr >= 22050
+        ? screenTrackSr
+        : undefined;
+    if (
+      recCtxRef.current &&
+      recCtxRef.current.state !== 'closed' &&
+      desiredSr &&
+      clipsRef.current.length === 0 &&
+      recCtxRef.current.sampleRate !== desiredSr
+    ) {
+      try {
+        await recCtxRef.current.close().catch(() => {});
+      } catch {}
+      recCtxRef.current = null;
+    }
     if (!recCtxRef.current || recCtxRef.current.state === 'closed') {
       try {
-        recCtxRef.current = new AudioCtx({ latencyHint: 'interactive' });
+        recCtxRef.current = new AudioCtx(
+          desiredSr ? { latencyHint: 'interactive', sampleRate: desiredSr } : { latencyHint: 'interactive' }
+        );
       } catch {
-        recCtxRef.current = new AudioCtx();
+        try {
+          recCtxRef.current = new AudioCtx({ latencyHint: 'interactive' });
+        } catch {
+          recCtxRef.current = new AudioCtx();
+        }
       }
     }
     if (recCtxRef.current.state === 'suspended') {
@@ -1429,7 +1451,11 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
       const audioTracks = stream.getAudioTracks();
       const hasVideo = stream.getVideoTracks().length > 0;
       const audioOnlyStream = hasVideo && audioTracks.length > 0 ? new MediaStream(audioTracks) : stream;
-      const trackChannels = Math.min(2, Math.max(1, audioTracks[0]?.getSettings?.().channelCount || 1));
+      const reportedCh = audioTracks[0]?.getSettings?.().channelCount;
+      // Preserve stereo for Screen/System audio even when Chromium omits channelCount in getSettings()
+      const trackChannels = useScreen
+        ? Math.min(2, Math.max(2, reportedCh || 2))
+        : Math.min(2, Math.max(1, reportedCh || 1));
 
       disconnectCaptureNodes();
       const source = ctx.createMediaStreamSource(audioOnlyStream);
@@ -1450,8 +1476,8 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
             MediaRecorder.isTypeSupported(m)
           );
           const mrOpts: MediaRecorderOptions = mrMime
-            ? { mimeType: mrMime, audioBitsPerSecond: 256000 }
-            : { audioBitsPerSecond: 256000 };
+            ? { mimeType: mrMime, audioBitsPerSecond: 510000 }
+            : { audioBitsPerSecond: 510000 };
           const mr = new MediaRecorder(audioOnlyStream, mrOpts);
           mr.ondataavailable = (ev) => {
             if (ev.data && ev.data.size > 0) recEncodedChunksRef.current.push(ev.data);
@@ -1474,8 +1500,14 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
         const blockLen = incoming[0]?.length || 0;
         if (blockLen <= 0) return;
 
-        // Sanitize cleanly: 1st-order DC block + soft-knee peak limiter + 6ms cosine take fade-in (zero pops/clicks/clipping!)
-        sanitizeCaptureChunkInPlace(incoming, recDcStateRef.current, activeSr, isFirstChunk);
+        // Screen/system digital capture passes through untouched; mic takes get 1st-order DC block + soft-knee peak guard
+        sanitizeCaptureChunkInPlace(
+          incoming,
+          recDcStateRef.current,
+          activeSr,
+          isFirstChunk,
+          activeModeRef.current === 'screen'
+        );
         isFirstChunk = false;
 
         let p = 0;
@@ -1555,6 +1587,7 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
             numberOfInputs: 1,
             numberOfOutputs: 1,
             channelCount: trackChannels,
+            channelCountMode: 'max',
           });
           wNode.port.onmessage = (ev: MessageEvent) => {
             const chans = ev.data as Float32Array[];
@@ -1684,13 +1717,13 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
         playGainRef.current = ctx.createGain();
         playAnalyserRef.current = ctx.createAnalyser();
         playAnalyserRef.current.fftSize = 256;
-        // Transparent brickwall safety limiter prevents digital clipping / harsh distortion on hot takes
+        // Transparent true-peak safety guard (-0.2 dBFS hard knee) so source dynamics play back unaltered
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -1.5;
-        limiter.knee.value = 4.0;
-        limiter.ratio.value = 16.0;
+        limiter.threshold.value = -0.2;
+        limiter.knee.value = 0.0;
+        limiter.ratio.value = 20.0;
         limiter.attack.value = 0.001;
-        limiter.release.value = 0.08;
+        limiter.release.value = 0.05;
         playLimiterRef.current = limiter;
         playGainRef.current.connect(playAnalyserRef.current);
         playAnalyserRef.current.connect(limiter);
@@ -3482,19 +3515,17 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
           >
             <Redo2 className={isFullscreen ? 'w-3 h-3' : 'w-2.5 h-2.5'} />
           </button>
-          <button
-            type="button"
-            onClick={() => setIsFullscreen((v) => !v)}
-            aria-label={isFullscreen ? 'Exit Fullscreen Preview' : 'Open Fullscreen Preview'}
-            title={isFullscreen ? 'Exit fullscreen preview back to sidebar' : 'Expand Recording Player to fullscreen Pro Tools edit window'}
-            className={`${isFullscreen ? 'w-6 h-6' : 'w-4 h-4'} rounded border border-zinc-600 bg-[#202024] text-zinc-200 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0`}
-          >
-            {isFullscreen ? (
-              <Minimize2 className="w-3 h-3" />
-            ) : (
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((v) => !v)}
+              aria-label="Open Fullscreen Preview"
+              title="Expand Recording Player to fullscreen Pro Tools edit window"
+              className="w-4 h-4 rounded border border-zinc-600 bg-[#202024] text-zinc-200 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
+            >
               <Square className="w-2.5 h-2.5" />
-            )}
-          </button>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleCancel}
