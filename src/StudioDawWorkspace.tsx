@@ -3013,8 +3013,10 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
                         style={{
                           height: rowHeight,
                           background: selected ? themePalette.panel2 : themePalette.strip,
-                          borderColor: themePalette.border,
-                          borderLeft: `6px solid ${trk.color}`,
+                          borderBottomColor: themePalette.border,
+                          borderLeftColor: trk.color,
+                          borderLeftWidth: 6,
+                          borderLeftStyle: 'solid',
                         }}
                         className="px-1.5 py-1 border-b flex flex-col justify-between cursor-pointer"
                       >
@@ -3277,8 +3279,12 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
                     width: stripWidth,
                     minWidth: stripWidth,
                     background: selected ? themePalette.panel2 : tIdx % 2 === 0 ? themePalette.strip : themePalette.stripAlt,
-                    borderColor: selected ? '#60a5fa' : themePalette.border,
-                    borderTop: `5px solid ${trk.color}`,
+                    borderRightColor: selected ? '#60a5fa' : themePalette.border,
+                    borderBottomColor: selected ? '#60a5fa' : themePalette.border,
+                    borderLeftColor: selected ? '#60a5fa' : themePalette.border,
+                    borderTopColor: trk.color,
+                    borderTopWidth: 5,
+                    borderTopStyle: 'solid',
                   }}
                   className="h-full border rounded-sm flex flex-col justify-between p-1 overflow-y-auto shrink-0"
                 >
