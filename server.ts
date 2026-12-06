@@ -1077,6 +1077,7 @@ async function startServer() {
     const started = Date.now();
     try {
       const body = req.body || {};
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
       const mode = String(body.mode || 'continue').toLowerCase().trim();
       const numAlternatives = Math.max(1, Math.min(3, Number(body.numAlternatives || 1) || 1));
       const brief = (body.brief && typeof body.brief === 'object' ? body.brief : {}) as Record<string, any>;
@@ -1620,6 +1621,7 @@ async function startServer() {
         .join('\n\n');
 
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        ...(requestedModel ? { model: requestedModel } : {}),
         contents: {
           parts: [...imageParts, ...audioParts, { text: userPrompt }],
         },

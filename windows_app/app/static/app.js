@@ -28,6 +28,11 @@
     playingRefId: null,
     refAudioMap: {},
     customButtons: [],
+    defaultAiButtons: {},
+    editingCustomButtonId: null,
+    editingButtonTarget: null,
+    aiBtnHoldMenu: null,
+    aiBtnHoldTriggered: false,
     lastEditorSelection: null,
     syncDockScrollbar: null,
     dockMinimized: false,
@@ -779,12 +784,153 @@
     renderLyricistModalList();
   }
 
+  const DEFAULT_AI_BUTTON_SPECS = [
+    {
+      id: "continue",
+      defaultLabel: "Continue",
+      defaultInstruction:
+        "Continue the lyrics directly following the cursor / last line written with 1 to 2 cohesive rhyming lines fitting the song BPM, Key, and context (do NOT repeat existing lyrics).",
+    },
+    {
+      id: "rewrite",
+      defaultLabel: "Rewrite Selection",
+      defaultInstruction:
+        "Rewrite the selected lyric passage (or polish the current draft if none is selected) keeping rhyming flow, BPM/Key fit, and locked lines intact.",
+    },
+    {
+      id: "rhymes",
+      defaultLabel: "Suggest Rhymes",
+      defaultInstruction:
+        "Write crisp, singable rhyming lines or rhyme pairs fitting the selected text or last line, paced for the song BPM and Key.",
+    },
+    {
+      id: "hook",
+      defaultLabel: "Write Hook",
+      defaultInstruction:
+        "Write a memorable, rhyming [Hook] or [Chorus] section (2 to 4 lines) matching the song brief, prior lyrics, BPM, and Key.",
+    },
+    {
+      id: "shorten",
+      defaultLabel: "Shorten",
+      defaultInstruction:
+        "Write a tighter, shorter version of the selected text (or current lyrics if none selected) preserving rhymes, core imagery, and locked lines.",
+    },
+    {
+      id: "emotion",
+      defaultLabel: "Adjust Emotion",
+      defaultInstruction:
+        "Adjust the emotional intensity and depth of the selected text (or current lyrics if none selected) toward the song emotional direction within BPM and Key.",
+    },
+  ];
+
+  function createInitialDefaultAiButtonsMap() {
+    const out = {};
+    for (const spec of DEFAULT_AI_BUTTON_SPECS) {
+      out[spec.id] = {
+        id: spec.id,
+        defaultLabel: spec.defaultLabel,
+        defaultInstruction: spec.defaultInstruction,
+        label: spec.defaultLabel,
+        instruction: spec.defaultInstruction,
+        edited: false,
+        deleted: false,
+        history: [],
+      };
+    }
+    return out;
+  }
+
+  function loadDefaultAiButtonsState() {
+    const base = createInitialDefaultAiButtonsMap();
+    try {
+      const ls = typeof window !== "undefined" ? window.localStorage : null;
+      const raw = ls ? ls.getItem("songwriter_default_ai_buttons") : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          for (const spec of DEFAULT_AI_BUTTON_SPECS) {
+            const saved = parsed[spec.id];
+            if (!saved || typeof saved !== "object") continue;
+            base[spec.id] = {
+              ...base[spec.id],
+              label:
+                typeof saved.label === "string" && saved.label.trim()
+                  ? saved.label.trim().slice(0, 64)
+                  : spec.defaultLabel,
+              instruction:
+                typeof saved.instruction === "string" ? saved.instruction : spec.defaultInstruction,
+              edited: Boolean(saved.edited),
+              deleted: Boolean(saved.deleted),
+              history: Array.isArray(saved.history) ? saved.history.slice(-40) : [],
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore unavailable storage
+    }
+    state.defaultAiButtons = base;
+    return base;
+  }
+
+  function saveDefaultAiButtonsState() {
+    try {
+      const ls = typeof window !== "undefined" ? window.localStorage : null;
+      if (ls) {
+        ls.setItem("songwriter_default_ai_buttons", JSON.stringify(state.defaultAiButtons || {}));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function syncDefaultAiButtonChipDom() {
+    const defMap = state.defaultAiButtons || {};
+    document.querySelectorAll(".dock-chip").forEach((btn) => {
+      const action = btn.dataset?.action || btn.getAttribute?.("data-action") || "";
+      if (!action || !defMap[action]) return;
+      const entry = defMap[action];
+      btn.textContent = entry.label || entry.defaultLabel || action;
+      btn.classList?.toggle?.("hidden", Boolean(entry.deleted));
+      btn.title = entry.edited
+        ? `${entry.label}: ${entry.instruction} (Click and hold to Edit, Reset, Delete, or Undo)`
+        : `${entry.label} (Click and hold for options)`;
+    });
+    if (typeof state.syncDockScrollbar === "function") {
+      state.syncDockScrollbar();
+    }
+  }
+
+  function normalizeCustomButtonEntry(b) {
+    if (!b || typeof b !== "object") return null;
+    const label = String(b.label || "").trim().slice(0, 64);
+    if (!label) return null;
+    const instruction = typeof b.instruction === "string" ? b.instruction : "";
+    const initialLabel =
+      typeof b.initialLabel === "string" && b.initialLabel.trim()
+        ? b.initialLabel.trim().slice(0, 64)
+        : label;
+    const initialInstruction =
+      typeof b.initialInstruction === "string" ? b.initialInstruction : instruction;
+    return {
+      ...b,
+      label,
+      instruction,
+      initialLabel,
+      initialInstruction,
+      edited: Boolean(b.edited),
+      history: Array.isArray(b.history) ? b.history.slice(-40) : [],
+    };
+  }
+
   async function refreshCustomButtons() {
     try {
       const data = await apiJson("/api/custom-buttons");
-      state.customButtons = Array.isArray(data.buttons) ? data.buttons : [];
+      state.customButtons = Array.isArray(data.buttons)
+        ? data.buttons.map(normalizeCustomButtonEntry).filter(Boolean)
+        : [];
     } catch {
-      state.customButtons = state.customButtons || [];
+      state.customButtons = (state.customButtons || []).map(normalizeCustomButtonEntry).filter(Boolean);
     }
     renderCustomButtons();
   }
@@ -2555,23 +2701,103 @@
     el("cowriterDropdown")?.classList.add("hidden");
     el("btnToggleCowriterDropdown")?.setAttribute("aria-expanded", "false");
     state.editingCustomButtonId = null;
+    state.editingButtonTarget = null;
     const submitBtn = el("btnAddCustomAiButton");
     if (submitBtn) submitBtn.textContent = "+ Add Button";
     const errEl = el("customButtonsError");
     if (errEl) errEl.classList.add("hidden");
   }
 
-  function openCustomButtonEditor(btnData) {
-    if (!btnData || !btnData.id) return;
-    state.editingCustomButtonId = btnData.id;
+  function hideAiButtonHoldMenu() {
+    state.aiBtnHoldMenu = null;
+    el("aiButtonHoldMenu")?.classList.add("hidden");
+  }
+
+  function getHeldAiButtonRecord(kind, id) {
+    if (kind === "default") {
+      const item = state.defaultAiButtons?.[id];
+      return item && !item.deleted ? item : null;
+    }
+    return (state.customButtons || []).find((b) => b.id === id) || null;
+  }
+
+  function showAiButtonHoldMenuFor(targetEl, kind, id) {
+    const menuEl = el("aiButtonHoldMenu");
+    const rec = getHeldAiButtonRecord(kind, id);
+    if (!menuEl || !rec) return;
+    state.aiBtnHoldMenu = { kind, id };
+    const rect =
+      targetEl && typeof targetEl.getBoundingClientRect === "function"
+        ? targetEl.getBoundingClientRect()
+        : { left: 24, top: 200 };
+    const vw = Number(window.innerWidth) || 1280;
+    const menuLeft = Math.max(8, Math.min(vw - 240, Number(rect.left) || 24));
+    const menuTop = Math.max(46, (Number(rect.top) || 200) - 6);
+    menuEl.style.left = `${menuLeft}px`;
+    menuEl.style.top = `${menuTop}px`;
+
+    const resetBtn = el("btnAiHoldReset");
+    const undoBtn = el("btnAiHoldUndo");
+    const canReset = Boolean(rec.edited);
+    const canUndo = Array.isArray(rec.history) && rec.history.length > 0;
+    if (resetBtn) resetBtn.classList.toggle("hidden", !canReset);
+    if (undoBtn) undoBtn.disabled = !canUndo;
+
+    menuEl.classList.remove("hidden");
+  }
+
+  function attachAiButtonHoldHandlers(btnEl, getTargetInfo) {
+    if (!btnEl || typeof btnEl.addEventListener !== "function") return;
+    let holdTimer = null;
+    let origin = null;
+
+    const clearTimer = () => {
+      if (holdTimer !== null) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      origin = null;
+    };
+
+    btnEl.addEventListener("mousedown", (e) => {
+      if (e && typeof e.button === "number" && e.button !== 0) return;
+      clearTimer();
+      state.aiBtnHoldTriggered = false;
+      origin = { x: Number(e?.clientX || 0), y: Number(e?.clientY || 0) };
+      const info = typeof getTargetInfo === "function" ? getTargetInfo() : null;
+      if (!info) return;
+      holdTimer = setTimeout(() => {
+        holdTimer = null;
+        origin = null;
+        state.aiBtnHoldTriggered = true;
+        showAiButtonHoldMenuFor(btnEl, info.kind, info.id);
+      }, 420);
+    });
+    btnEl.addEventListener("mousemove", (e) => {
+      if (!origin || holdTimer === null) return;
+      const dx = Number(e?.clientX || 0) - origin.x;
+      const dy = Number(e?.clientY || 0) - origin.y;
+      if (Math.hypot(dx, dy) > 8) {
+        clearTimer();
+      }
+    });
+    btnEl.addEventListener("mouseup", clearTimer);
+    btnEl.addEventListener("mouseleave", clearTimer);
+  }
+
+  function openAiButtonEditor(target) {
+    if (!target || !target.id) return;
+    hideAiButtonHoldMenu();
+    state.editingButtonTarget = { kind: target.kind, id: target.id };
+    state.editingCustomButtonId = target.kind === "custom" ? target.id : null;
     const labelEl = el("inputCustomBtnLabel");
     const instrEl = el("inputCustomBtnInstruction");
     const submitBtn = el("btnAddCustomAiButton");
     const manageList = el("customButtonsManageList");
     const errEl = el("customButtonsError");
-    if (labelEl) labelEl.value = btnData.label || "";
+    if (labelEl) labelEl.value = target.label || "";
     if (instrEl) {
-      instrEl.value = btnData.instruction || "";
+      instrEl.value = target.instruction || "";
       if (instrEl.style) {
         instrEl.style.height = "auto";
         const h = Number(instrEl.scrollHeight || 0);
@@ -2582,6 +2808,159 @@
     if (manageList) manageList.classList.add("hidden");
     if (errEl) errEl.classList.add("hidden");
     openDropdown();
+  }
+
+  function openCustomButtonEditor(btnData) {
+    if (!btnData || !btnData.id) return;
+    openAiButtonEditor({
+      kind: "custom",
+      id: btnData.id,
+      label: btnData.label || "",
+      instruction: btnData.instruction || "",
+    });
+  }
+
+  async function handleResetHeldAiButton() {
+    const target = state.aiBtnHoldMenu;
+    if (!target) return;
+    if (target.kind === "default") {
+      const item = state.defaultAiButtons?.[target.id];
+      if (!item) return;
+      const snapshot = {
+        label: item.label,
+        instruction: item.instruction,
+        edited: Boolean(item.edited),
+      };
+      item.history = [...(item.history || []), snapshot].slice(-40);
+      item.label = item.defaultLabel;
+      item.instruction = item.defaultInstruction;
+      item.edited = false;
+      saveDefaultAiButtonsState();
+      syncDefaultAiButtonChipDom();
+    } else {
+      const item = (state.customButtons || []).find((b) => b.id === target.id);
+      if (!item) return;
+      const snapshot = {
+        label: item.label,
+        instruction: item.instruction,
+        edited: Boolean(item.edited),
+      };
+      const nextHistory = [...(item.history || []), snapshot].slice(-40);
+      const resetLabel = item.initialLabel || item.label;
+      const resetInstr =
+        typeof item.initialInstruction === "string" ? item.initialInstruction : item.instruction || "";
+      try {
+        const resp = await apiJson(`/api/custom-buttons/${target.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            label: resetLabel,
+            instruction: resetInstr,
+            initialLabel: resetLabel,
+            initialInstruction: resetInstr,
+            edited: false,
+            history: nextHistory,
+          }),
+        });
+        if (Array.isArray(resp.buttons)) {
+          state.customButtons = resp.buttons.map(normalizeCustomButtonEntry).filter(Boolean);
+        } else {
+          item.label = resetLabel;
+          item.instruction = resetInstr;
+          item.edited = false;
+          item.history = nextHistory;
+        }
+      } catch {
+        item.label = resetLabel;
+        item.instruction = resetInstr;
+        item.edited = false;
+        item.history = nextHistory;
+      }
+      renderCustomButtons();
+    }
+    hideAiButtonHoldMenu();
+  }
+
+  async function handleDeleteHeldAiButton() {
+    const target = state.aiBtnHoldMenu;
+    if (!target) return;
+    if (target.kind === "default") {
+      const item = state.defaultAiButtons?.[target.id];
+      if (item) {
+        item.deleted = true;
+        saveDefaultAiButtonsState();
+        syncDefaultAiButtonChipDom();
+      }
+    } else {
+      try {
+        const resp = await apiJson(`/api/custom-buttons/${target.id}`, { method: "DELETE" });
+        state.customButtons = Array.isArray(resp.buttons)
+          ? resp.buttons.map(normalizeCustomButtonEntry).filter(Boolean)
+          : (state.customButtons || []).filter((b) => b.id !== target.id);
+      } catch {
+        state.customButtons = (state.customButtons || []).filter((b) => b.id !== target.id);
+      }
+      renderCustomButtons();
+    }
+    if (
+      state.editingButtonTarget &&
+      state.editingButtonTarget.kind === target.kind &&
+      state.editingButtonTarget.id === target.id
+    ) {
+      closeDropdown();
+    }
+    hideAiButtonHoldMenu();
+  }
+
+  async function handleUndoHeldAiButton() {
+    const target = state.aiBtnHoldMenu;
+    if (!target) return;
+    if (target.kind === "default") {
+      const item = state.defaultAiButtons?.[target.id];
+      if (!item || !Array.isArray(item.history) || item.history.length === 0) return;
+      const snap = item.history[item.history.length - 1];
+      item.history = item.history.slice(0, -1);
+      item.label = snap.label;
+      item.instruction = snap.instruction;
+      item.edited = Boolean(snap.edited);
+      saveDefaultAiButtonsState();
+      syncDefaultAiButtonChipDom();
+    } else {
+      const item = (state.customButtons || []).find((b) => b.id === target.id);
+      if (!item || !Array.isArray(item.history) || item.history.length === 0) return;
+      const snap = item.history[item.history.length - 1];
+      const nextHistory = item.history.slice(0, -1);
+      try {
+        const resp = await apiJson(`/api/custom-buttons/${target.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            label: snap.label,
+            instruction: snap.instruction,
+            initialLabel: item.initialLabel || item.label,
+            initialInstruction:
+              typeof item.initialInstruction === "string" ? item.initialInstruction : item.instruction || "",
+            edited: Boolean(snap.edited),
+            history: nextHistory,
+          }),
+        });
+        if (Array.isArray(resp.buttons)) {
+          state.customButtons = resp.buttons.map(normalizeCustomButtonEntry).filter(Boolean);
+        } else {
+          item.label = snap.label;
+          item.instruction = snap.instruction;
+          item.edited = Boolean(snap.edited);
+          item.history = nextHistory;
+        }
+      } catch {
+        item.label = snap.label;
+        item.instruction = snap.instruction;
+        item.edited = Boolean(snap.edited);
+        item.history = nextHistory;
+      }
+      renderCustomButtons();
+    }
+    hideAiButtonHoldMenu();
   }
 
   function renderSuggestions() {
@@ -3541,9 +3920,17 @@
         chip.className = "dock-chip dock-custom-chip";
         chip.textContent = btnData.label || "Custom";
         chip.title = btnData.instruction
-          ? `${btnData.label}: ${btnData.instruction} (Right-click to edit)`
-          : `${btnData.label} (Right-click to edit)`;
-        chip.addEventListener("click", () => {
+          ? `${btnData.label}: ${btnData.instruction} (Click and hold or right-click to edit)`
+          : `${btnData.label} (Click and hold or right-click to edit)`;
+        attachAiButtonHoldHandlers(chip, () => ({ kind: "custom", id: btnData.id }));
+        chip.addEventListener("click", (e) => {
+          if (state.aiBtnHoldTriggered) {
+            state.aiBtnHoldTriggered = false;
+            if (typeof e?.preventDefault === "function") e.preventDefault();
+            if (typeof e?.stopPropagation === "function") e.stopPropagation();
+            return;
+          }
+          hideAiButtonHoldMenu();
           const anchor = computeLineInsertAnchor(getActiveEditor());
           state.activeMode = "custom";
           requestAi("custom", {
@@ -3564,7 +3951,7 @@
 
     if (manageList) {
       manageList.innerHTML = "";
-      manageList.classList.toggle("hidden", items.length === 0 || Boolean(state.editingCustomButtonId));
+      manageList.classList.toggle("hidden", items.length === 0 || Boolean(state.editingButtonTarget));
       for (const btnData of items) {
         const pill = document.createElement("span");
         pill.className = "custom-btn-manage-pill";
@@ -3994,7 +4381,12 @@
       restoreSetupViewState();
     }
     el("studioLayout").classList.toggle("setup-collapsed", !state.setupOpen);
-    el("btnToggleSetup").setAttribute("aria-expanded", state.setupOpen ? "true" : "false");
+    const toggleBtn = el("btnToggleSetup");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", state.setupOpen ? "true" : "false");
+      toggleBtn.textContent = state.setupOpen ? "Hide Setup" : "Setup";
+      toggleBtn.classList?.toggle?.("active", Boolean(state.setupOpen));
+    }
     const isNarrow = window.innerWidth <= 960;
     el("drawerBackdrop").classList.toggle("hidden", !(isNarrow && state.setupOpen));
     applySetupWidth(state.setupWidth);
@@ -6279,19 +6671,64 @@
         return;
       }
       if (errEl) errEl.classList.add("hidden");
-      const editId = state.editingCustomButtonId || null;
+      const editTarget = state.editingButtonTarget || (state.editingCustomButtonId ? { kind: "custom", id: state.editingCustomButtonId } : null);
       try {
-        if (editId) {
+        if (editTarget?.kind === "default") {
+          const item = state.defaultAiButtons?.[editTarget.id];
+          if (item) {
+            item.history = [
+              ...(item.history || []),
+              { label: item.label, instruction: item.instruction, edited: Boolean(item.edited) },
+            ].slice(-40);
+            item.label = label;
+            item.instruction = instruction;
+            item.edited = true;
+            saveDefaultAiButtonsState();
+            syncDefaultAiButtonChipDom();
+          }
+        } else if (editTarget?.kind === "custom") {
+          const editId = editTarget.id;
+          const existing = (state.customButtons || []).find((b) => b.id === editId);
+          const nextHistory = [
+            ...((existing && existing.history) || []),
+            existing
+              ? { label: existing.label, instruction: existing.instruction, edited: Boolean(existing.edited) }
+              : null,
+          ]
+            .filter(Boolean)
+            .slice(-40);
+          const initLabel = existing?.initialLabel || existing?.label || label;
+          const initInstr =
+            existing && typeof existing.initialInstruction === "string"
+              ? existing.initialInstruction
+              : existing?.instruction || instruction;
           const resp = await apiJson(`/api/custom-buttons/${editId}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ label, instruction }),
+            body: JSON.stringify({
+              label,
+              instruction,
+              initialLabel: initLabel,
+              initialInstruction: initInstr,
+              edited: true,
+              history: nextHistory,
+            }),
           });
           if (Array.isArray(resp.buttons)) {
-            state.customButtons = resp.buttons;
+            state.customButtons = resp.buttons.map(normalizeCustomButtonEntry).filter(Boolean);
           } else {
             state.customButtons = (state.customButtons || []).map((b) =>
-              b.id === editId ? { ...b, label, instruction } : b
+              b.id === editId
+                ? {
+                    ...b,
+                    label,
+                    instruction,
+                    initialLabel: initLabel,
+                    initialInstruction: initInstr,
+                    edited: true,
+                    history: nextHistory,
+                  }
+                : b
             );
           }
         } else {
@@ -6300,7 +6737,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ label, instruction }),
           });
-          state.customButtons = [...(state.customButtons || []), created];
+          const normalized = normalizeCustomButtonEntry(created);
+          if (normalized) {
+            state.customButtons = [...(state.customButtons || []), normalized];
+          }
         }
         if (labelEl) labelEl.value = "";
         if (instrEl) {
@@ -6308,6 +6748,7 @@
           if (instrEl.style) instrEl.style.height = "";
         }
         state.editingCustomButtonId = null;
+        state.editingButtonTarget = null;
         renderCustomButtons();
         closeDropdown();
       } catch (err) {
@@ -6335,10 +6776,12 @@
     });
 
     el("btnToggleCowriterDropdown").addEventListener("click", () => {
+      hideAiButtonHoldMenu();
       const dropdown = el("cowriterDropdown");
-      if (dropdown.classList.contains("hidden") || state.editingCustomButtonId) {
-        if (state.editingCustomButtonId) {
+      if (dropdown.classList.contains("hidden") || state.editingButtonTarget || state.editingCustomButtonId) {
+        if (state.editingButtonTarget || state.editingCustomButtonId) {
           state.editingCustomButtonId = null;
+          state.editingButtonTarget = null;
           const labelEl = el("inputCustomBtnLabel");
           const instrEl = el("inputCustomBtnInstruction");
           if (labelEl) labelEl.value = "";
@@ -6529,8 +6972,31 @@
     }
 
     document.querySelectorAll(".dock-chip").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      const action = btn.dataset?.action || "";
+      if (action) {
+        attachAiButtonHoldHandlers(btn, () => ({ kind: "default", id: action }));
+      }
+      btn.addEventListener("click", (e) => {
+        if (state.aiBtnHoldTriggered) {
+          state.aiBtnHoldTriggered = false;
+          if (typeof e?.preventDefault === "function") e.preventDefault();
+          if (typeof e?.stopPropagation === "function") e.stopPropagation();
+          return;
+        }
+        hideAiButtonHoldMenu();
         const mode = btn.dataset.action || "continue";
+        const editedEntry = state.defaultAiButtons?.[mode];
+        if (editedEntry && editedEntry.edited) {
+          state.activeMode = "custom";
+          const anchor = computeLineInsertAnchor(getActiveEditor());
+          requestAi("custom", {
+            ...anchor,
+            sheetId: state.activeSheetId,
+            buttonLabel: editedEntry.label || mode,
+            buttonInstruction: editedEntry.instruction || "",
+          });
+          return;
+        }
         state.activeMode = mode;
         document.querySelectorAll(".mode-chip").forEach((b) => {
           b.classList.toggle("active", b.dataset.mode === mode);
@@ -6551,6 +7017,35 @@
           instruction: labelMap[mode] || mode,
         });
       });
+    });
+
+    el("btnAiHoldEdit")?.addEventListener("click", () => {
+      const target = state.aiBtnHoldMenu;
+      if (!target) return;
+      const rec = getHeldAiButtonRecord(target.kind, target.id);
+      if (!rec) return;
+      openAiButtonEditor({
+        kind: target.kind,
+        id: target.id,
+        label: rec.label || "",
+        instruction: rec.instruction || "",
+      });
+    });
+    el("btnAiHoldReset")?.addEventListener("click", () => handleResetHeldAiButton());
+    el("btnAiHoldDelete")?.addEventListener("click", () => handleDeleteHeldAiButton());
+    el("btnAiHoldUndo")?.addEventListener("click", () => handleUndoHeldAiButton());
+    document.addEventListener("mousedown", (e) => {
+      if (!state.aiBtnHoldMenu) return;
+      const menuEl = el("aiButtonHoldMenu");
+      if (menuEl && e?.target && typeof menuEl.contains === "function" && menuEl.contains(e.target)) {
+        return;
+      }
+      hideAiButtonHoldMenu();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e?.key === "Escape" && state.aiBtnHoldMenu) {
+        hideAiButtonHoldMenu();
+      }
     });
 
     el("btnDockSend").addEventListener("click", () => {
@@ -9447,6 +9942,8 @@
 
   document.addEventListener("DOMContentLoaded", async () => {
     loadSavedSetupViewState();
+    loadDefaultAiButtonsState();
+    syncDefaultAiButtonChipDom();
     applySetupVisibility();
     wireEvents();
     await refreshFoobarEngineStatus();

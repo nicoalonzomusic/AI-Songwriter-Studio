@@ -1234,6 +1234,10 @@ def create_handler(ctx: SongwriterAppContext):
                         m_cbtn_put.group(1),
                         str(body.get("label") or ""),
                         str(body.get("instruction") or ""),
+                        edited=bool(body["edited"]) if "edited" in body else None,
+                        history=body.get("history") if isinstance(body.get("history"), list) else None,
+                        initial_label=str(body["initialLabel"]) if isinstance(body.get("initialLabel"), str) else None,
+                        initial_instruction=str(body["initialInstruction"]) if isinstance(body.get("initialInstruction"), str) else None,
                     )
                     self._send_json(200, {"button": updated, "buttons": ctx.store.list_custom_buttons()})
                 except ProjectError as exc:

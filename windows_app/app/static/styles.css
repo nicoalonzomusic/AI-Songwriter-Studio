@@ -3657,3 +3657,59 @@ body.is-lyrics-fullscreen .studio-layout {
     grid-template-columns: 1fr;
   }
 }
+
+.dock-chip {
+  user-select: none;
+}
+
+.btn-setup-toggle {
+  white-space: nowrap;
+}
+
+.ai-btn-hold-menu {
+  position: fixed;
+  z-index: 110;
+  transform: translateY(-100%);
+  background: var(--dock);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ai-btn-hold-item {
+  background: transparent;
+  color: var(--text);
+  border: none;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ai-btn-hold-item:hover:not(:disabled) {
+  background: var(--panel-alt);
+  color: #ffffff;
+}
+
+.ai-btn-hold-item:disabled {
+  color: var(--text-muted);
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-btn-hold-danger {
+  color: #fca5a5;
+}
+
+.ai-btn-hold-danger:hover:not(:disabled) {
+  background: rgba(127, 29, 29, 0.5);
+  color: #fecaca;
+}
+

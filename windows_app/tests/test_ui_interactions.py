@@ -312,7 +312,7 @@ class TestUiPlaceholdersUnlockAndContextMenu(unittest.TestCase):
             )
             self.assertIn('title="Create a custom AI button"', tsx)
             self.assertIn("openPreviewCustomButtonEditor", tsx)
-            self.assertIn("editingCustomButtonId ? 'OK' : '+ Add Button'", tsx)
+            self.assertIn("editingButtonTarget ? 'OK' : '+ Add Button'", tsx)
             self.assertNotIn("previewSuggestions", tsx)
             self.assertIn(
                 '<span>Upload Artwork</span>\n                            <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(Any Image)</span>',
@@ -346,7 +346,7 @@ class TestUiPlaceholdersUnlockAndContextMenu(unittest.TestCase):
                 "activeLyricistIds",
                 "bg-[#27272c] text-[#71717a]",
                 "cursor-col-resize",
-                "Resize Song Setup sidebar",
+                "Resize Setup sidebar",
                 "summarizePreviewPersonality",
                 "Active Lyricists in AI context",
             ):
@@ -666,6 +666,11 @@ function reg(tag, id, extra = {}) {
   ["input", "inputCustomBtnLabel"], ["textarea", "inputCustomBtnInstruction"],
   ["button", "btnAddCustomAiButton"], ["div", "customButtonsError", { hidden: true }],
   ["div", "customButtonsManageList", { hidden: true }],
+  ["div", "aiButtonHoldMenu", { hidden: true }],
+  ["button", "btnAiHoldEdit", { textContent: "Edit" }],
+  ["button", "btnAiHoldReset", { hidden: true, textContent: "Reset" }],
+  ["button", "btnAiHoldDelete", { textContent: "Delete" }],
+  ["button", "btnAiHoldUndo", { textContent: "Undo" }],
   ["div", "dockDirectError", { hidden: true }],
   ["div", "aiError", { hidden: true }], ["div", "aiThinking", { hidden: true }],
   ["div", "suggestionsWrap", { hidden: true }], ["div", "suggestionsList"], ["button", "btnClearSuggestions"],
@@ -3302,6 +3307,444 @@ vm.runInNewContext(appJsCode, sandbox);
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_setup_header_labels_styling_metadata_and_ai_button_hold_edit_reset_delete_undo(self) -> None:
+        win_root = Path(__file__).resolve().parents[1]
+        repo_root = win_root.parent
+        html = (win_root / "app" / "static" / "index.html").read_text(encoding="utf-8")
+        css = (win_root / "app" / "static" / "styles.css").read_text(encoding="utf-8")
+        app_js = (win_root / "app" / "static" / "app.js").read_text(encoding="utf-8")
+        meta = json.loads((repo_root / "metadata.json").read_text(encoding="utf-8"))
+        tsx = (repo_root / "src" / "App.tsx").read_text(encoding="utf-8")
+
+        # 1. AI Studio microphone launch permission prompt suppressed cleanly
+        self.assertEqual(meta.get("requestFramePermissions"), [])
+        self.assertIn("MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API", meta.get("majorCapabilities", []))
+
+        # 2. Setup / Hide Setup labels and unselected styling across Cloud Preview and Windows UI
+        self.assertIn("{setupOpen ? 'Hide Setup' : 'Setup'}", tsx)
+        self.assertIn("<span className=\"text-xs font-semibold text-zinc-100\">Setup</span>", tsx)
+        self.assertNotIn("Song Setup</span>", tsx)
+        self.assertIn("'text-zinc-400 hover:text-zinc-200 border border-transparent'", tsx)
+        self.assertIn('id="btnToggleSetup" class="nav-btn btn-setup-toggle active"', html)
+        self.assertIn('<span class="group-title">Setup</span>', html)
+        self.assertNotIn('>Song Setup<', html)
+        self.assertIn(".ai-btn-hold-menu", css)
+        hold_block = html.split('id="aiButtonHoldMenu"', 1)[1].split("</div>", 1)[0]
+        idx_edit = hold_block.index(">Edit<")
+        idx_reset = hold_block.index(">Reset<")
+        idx_delete = hold_block.index(">Delete<")
+        idx_undo = hold_block.index(">Undo<")
+        self.assertTrue(idx_edit < idx_reset < idx_delete < idx_undo)
+
+        # 3. Live Node DOM test for Setup button text/active class + click-and-hold Edit/Reset/Delete/Undo on BOTH default and custom AI buttons
+        _MockUiLlamaHandler.recorded_modes.clear()
+        mock_llama = ThreadingHTTPServer(("127.0.0.1", 0), _MockUiLlamaHandler)
+        mock_port = mock_llama.server_address[1]
+        threading.Thread(target=mock_llama.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                paths = AppPaths.from_root(Path(tmp) / "SongwriterAI")
+                paths.ensure_managed_dirs()
+                paths.llama_dir.mkdir(parents=True, exist_ok=True)
+                (paths.llama_dir / "llama-server.exe").write_bytes(b"stub")
+                paths.default_model_path().write_bytes(b"GGUF-stub")
+                shutil.copytree(win_root / "app" / "static", paths.static_dir, dirs_exist_ok=True)
+
+                llama_mgr = LlamaServerManager(paths, host="127.0.0.1", port=mock_port)
+                server, ctx = create_server(paths=paths, host="127.0.0.1", port=0, llama_mgr=llama_mgr)
+                base_url = f"http://127.0.0.1:{server.server_port}"
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    script = rf"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const baseUrl = {json.dumps(base_url)};
+
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {{
+      const next = force === undefined ? !set.has(c) : Boolean(force);
+      if (next) set.add(c); else set.delete(c);
+      return next;
+    }},
+  }};
+}}
+
+function fakeMatchesSelector(el, sel) {{
+  return sel.split(",").map((s) => s.trim()).some((part) => {{
+    if (part.startsWith("#")) return el.id === part.slice(1);
+    if (part.startsWith(".")) return el.classList.contains(part.slice(1));
+    return false;
+  }});
+}}
+
+class FakeElement {{
+  constructor(tag, id = "") {{
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.classList = makeClassList();
+    this.style = {{ setProperty: () => {{}} }};
+    this.dataset = {{}};
+    this.attributes = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.value = "";
+    this.textContent = "";
+    this.title = "";
+    this.disabled = false;
+    this.paused = true;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.clientWidth = 480;
+    this.scrollWidth = 480;
+  }}
+  set className(val) {{
+    this.classList = makeClassList();
+    String(val || "").split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+  }}
+  appendChild(c) {{ this.children.push(c); return c; }}
+  append(...items) {{ items.forEach((i) => this.appendChild(i)); }}
+  set innerHTML(v) {{ if (v === "") this.children = []; }}
+  addEventListener(type, fn) {{
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }}
+  async dispatch(type, ev = {{}}) {{
+    const e = {{ type, target: this, currentTarget: this, preventDefault() {{}}, stopPropagation() {{}}, ...ev }};
+    for (const h of this.listeners[type] || []) await h(e);
+  }}
+  setAttribute(k, v) {{
+    this.attributes[k] = String(v);
+    if (k.startsWith("data-")) this.dataset[k.slice(5)] = String(v);
+  }}
+  getAttribute(k) {{ return this.attributes[k] ?? null; }}
+  focus() {{}}
+  blur() {{}}
+  closest(sel) {{ return fakeMatchesSelector(this, sel) ? this : null; }}
+  contains(node) {{ return node === this || this.children.some((c) => c.contains && c.contains(node)); }}
+  getBoundingClientRect() {{ return {{ left: 120, top: 620, width: 90, height: 28 }}; }}
+  querySelectorAll() {{ return []; }}
+  querySelector() {{ return null; }}
+}}
+
+const byId = {{}};
+function reg(tag, id, extra = {{}}) {{
+  const el = new FakeElement(tag, id);
+  if (extra.hidden) el.classList.add("hidden");
+  if (extra.value !== undefined) el.value = extra.value;
+  if (extra.textContent !== undefined) el.textContent = extra.textContent;
+  Object.entries(extra.attrs || {{}}).forEach(([k, v]) => el.setAttribute(k, v));
+  byId[id] = el;
+  return el;
+}}
+
+[
+  ["button", "btnToggleSetup"], ["button", "btnCloseSetup"], ["div", "drawerBackdrop", {{ hidden: true }}],
+  ["div", "studioLayout"], ["aside", "panelSetup"], ["div", "setupResizeHandle"], ["select", "projectSelect"], ["button", "btnNewProject"],
+  ["div", "projectError", {{ hidden: true }}],
+  ["input", "briefTitle"], ["div", "titleLockItem", {{ hidden: true }}], ["span", "titleLockText"],
+  ["button", "btnClearTitleLock", {{ hidden: true }}],
+  ["input", "inputManualBpm"], ["input", "inputManualKey"],
+  ["div", "bpmLockItem", {{ hidden: true }}], ["span", "bpmLockText"], ["button", "btnClearBpmLock", {{ hidden: true }}],
+  ["div", "keyLockItem", {{ hidden: true }}], ["span", "keyLockText"], ["button", "btnClearKeyLock", {{ hidden: true }}],
+  ["section", "centerStage"], ["div", "lyricColumn"], ["div", "sheetsStage"],
+  ["div", "sheetCard-sheet-1"], ["div", "sheetBar-sheet-1"],
+  ["button", "btnAddLyricSheet"], ["span", "sheetCountBadge", {{ textContent: "2/3" }}],
+  ["button", "lyricWidthResizeHandle"], ["div", "dockAnchor"],
+  ["details", "mainInstDetails"], ["details", "refDetails"], ["details", "imgDetails"], ["div", "mainInstCard", {{ hidden: true }}],
+  ["button", "btnMainCardPlayPause"], ["span", "mainCardName"], ["button", "btnMainCardLyrics"],
+  ["span", "mainCardTimeCurrent", {{ textContent: "00:00" }}], ["input", "mainCardSeekSlider", {{ value: "0" }}],
+  ["span", "mainCardTimeDuration", {{ textContent: "00:00" }}],
+  ["button", "mainCardVibeBtn"], ["textarea", "mainCardVibeInput", {{ hidden: true }}],
+  ["label", "audioUploadLabel"], ["input", "audioFileInput"], ["button", "btnRemoveAudio", {{ hidden: true }}], ["div", "audioStatus"],
+  ["span", "refCountBadge", {{ hidden: true }}], ["input", "refFileInput"], ["label", "refUploadLabel"], ["div", "refStatus"], ["div", "refList"],
+  ["div", "refActionChooser", {{ hidden: true }}], ["button", "btnRefChooserClose"], ["button", "btnRefChooseRecord"], ["button", "btnRefChooseUpload"],
+  ["div", "refRecorderCard", {{ hidden: true }}], ["span", "refRecDot"], ["span", "refRecClock"],
+  ["button", "btnRefRecZoomReset", {{ hidden: true }}], ["span", "refRecScreenTag", {{ hidden: true }}], ["button", "btnRefRecUndo"], ["button", "btnRefRecRedo"], ["button", "btnRefRecClose"],
+  ["div", "refRecWaveWrap"], ["canvas", "refRecCanvas"], ["div", "refRecEmptyHint"], ["div", "refRecTrimStartHandle", {{ hidden: true }}], ["div", "refRecTrimEndHandle", {{ hidden: true }}],
+  ["input", "refRecZoomPan", {{ hidden: true }}],
+  ["div", "refRecTrimMeta", {{ hidden: true }}], ["span", "refRecTrimKept"], ["span", "refRecTrimRange"], ["div", "refRecError", {{ hidden: true }}],
+  ["button", "btnRefRecPunch", {{ hidden: true }}], ["button", "btnRefRecScreenAudio"], ["circle", "refRecScreenCircle"], ["button", "btnRefRecCenter"], ["button", "btnRefRecDone"],
+  ["div", "refRecContextMenu", {{ hidden: true }}], ["button", "btnRefCtxCut"], ["button", "btnRefCtxCrossfade"], ["button", "btnRefCtxDelete"],
+  ["label", "imgUploadLabel"], ["input", "imgFileInput"], ["button", "btnRemoveImg", {{ hidden: true }}], ["div", "imgStatus"],
+  ["div", "artworkThumbStage", {{ hidden: true }}], ["button", "artworkThumbBtn", {{ hidden: true }}], ["img", "artworkThumbImg"], ["div", "imgVibeText", {{ hidden: true }}],
+  ["div", "artworkModal", {{ hidden: true }}], ["button", "btnCloseArtworkModal"], ["div", "artworkFullStage"], ["img", "artworkFullImg"],
+  ["div", "artworkModalTopMeta", {{ hidden: true }}],
+  ["div", "artworkModalTitleRow"], ["button", "artworkModalTitle"], ["input", "artworkModalTitleInput", {{ hidden: true }}],
+  ["div", "artworkModalMetaList"], ["div", "artworkModalFilenameRow"], ["div", "artworkModalFilename"],
+  ["div", "artworkModalDescRow"], ["div", "artworkModalVibe"], ["button", "artworkModalDescText"],
+  ["textarea", "artworkModalDescInput", {{ hidden: true }}], ["span", "artworkModalDims", {{ hidden: true }}],
+  ["div", "lyricistModal", {{ hidden: true }}], ["button", "btnCloseLyricistModal"],
+  ["div", "lyricistListView"], ["button", "btnStartCreateLyricist"],
+  ["div", "lyricistEmpty"], ["div", "lyricistList", {{ hidden: true }}], ["div", "lyricistLimitHint", {{ hidden: true }}],
+  ["div", "lyricistFormView", {{ hidden: true }}], ["button", "btnLyricistBack"],
+  ["h2", "lyricistFormTitle", {{ textContent: "Create a Lyricist" }}],
+  ["input", "inputLyricistName"], ["button", "btnPersonalityHelp"],
+  ["span", "personalityCharCount", {{ textContent: "0/240" }}], ["div", "personalityHelpBox", {{ hidden: true }}],
+  ["textarea", "inputLyricistPersonality"], ["span", "lyricistRefsCount", {{ hidden: true }}],
+  ["button", "btnBrowseLyricist"], ["button", "btnNewLyricistLyrics"],
+  ["div", "lyricistRefsList", {{ hidden: true }}], ["div", "lyricistFormError", {{ hidden: true }}],
+  ["button", "btnSaveLyricist", {{ textContent: "Create Lyricist" }}],
+  ["div", "lyricistBrowseView", {{ hidden: true }}], ["button", "btnBrowseBack"],
+  ["div", "browseLyricsError", {{ hidden: true }}],
+  ["button", "btnBrowseTabLyrics"], ["button", "btnBrowseTabSongs"],
+  ["button", "btnBrowseUploadFiles"], ["input", "inputLyricistTxtFiles"], ["input", "inputBrowseSearch"],
+  ["div", "browseLyricsTabPanel"], ["div", "browseCardsGrid"],
+  ["button", "btnAddOrWriteNewLyrics"],
+  ["div", "browseSongsTabPanel", {{ hidden: true }}], ["div", "browseSongsEmpty"],
+  ["div", "browseSongsGrid", {{ hidden: true }}],
+  ["button", "btnBrowseConfirmApply", {{ textContent: "Apply" }}],
+  ["div", "lyricistNewLyricsView", {{ hidden: true }}], ["button", "btnNewLyricsBack"],
+  ["h2", "newLyricsViewTitle", {{ textContent: "Add lyrics" }}],
+  ["textarea", "inputNewRefText"], ["div", "newLyricsError", {{ hidden: true }}],
+  ["button", "btnNewLyricsConfirmOk", {{ textContent: "OK" }}],
+  ["textarea", "lyricsEditor"], ["div", "lockedBar", {{ hidden: true }}], ["span", "lockedCount"], ["div", "lockedList"],
+  ["button", "btnUndo"], ["button", "btnRedo"], ["button", "btnSave"], ["span", "saveStatus"],
+  ["button", "btnLockSelection"], ["button", "btnLyricsPreview"], ["button", "btnExportTxt"], ["div", "headerLyricistBar", {{ hidden: true }}],
+  ["div", "lyricContextMenu", {{ hidden: true }}],
+  ["button", "ctxCut"], ["button", "ctxCopy"], ["button", "ctxPaste"], ["button", "ctxSelectAll"],
+  ["button", "ctxGenerateNext"], ["button", "ctxRewriteSelection"], ["button", "ctxSuggestRhymes"], ["button", "ctxLockLine"],
+  ["div", "cowriterDock"], ["button", "btnMinimizeDock"], ["button", "floatingMagicDockBtn", {{ hidden: true }}],
+  ["div", "cowriterDropdown", {{ hidden: true }}], ["button", "btnToggleCowriterDropdown"], ["button", "btnCloseDropdown"],
+  ["input", "inputCustomBtnLabel"], ["textarea", "inputCustomBtnInstruction"],
+  ["button", "btnAddCustomAiButton"], ["div", "customButtonsError", {{ hidden: true }}], ["div", "customButtonsManageList", {{ hidden: true }}],
+  ["div", "aiButtonHoldMenu", {{ hidden: true }}],
+  ["button", "btnAiHoldEdit", {{ textContent: "Edit" }}],
+  ["button", "btnAiHoldReset", {{ hidden: true, textContent: "Reset" }}],
+  ["button", "btnAiHoldDelete", {{ textContent: "Delete" }}],
+  ["button", "btnAiHoldUndo", {{ textContent: "Undo" }}],
+  ["div", "dockDirectError", {{ hidden: true }}], ["div", "aiError", {{ hidden: true }}], ["div", "aiThinking", {{ hidden: true }}],
+  ["div", "suggestionsWrap", {{ hidden: true }}], ["div", "suggestionsList"], ["button", "btnClearSuggestions"],
+  ["div", "dockChipsRow"], ["span", "dockCustomChips"], ["div", "dockScrollTrack"], ["div", "dockScrollThumb"],
+  ["button", "btnOpenLyricist", {{ textContent: "+ Lyricist" }}],
+  ["input", "aiInstruction"], ["button", "btnDockSend"], ["span", "llamaBadge"],
+  ["audio", "audioPlayer"], ["button", "btnPlayPause"], ["span", "btnPlayPauseIcon"], ["span", "btnPlayPauseLabel"],
+  ["span", "playerTrackName"], ["input", "seekBar"], ["span", "timeCurrent"], ["span", "timeDuration"], ["input", "volumeBar", {{ value: "1" }}], ["button", "btnToggleLoop"],
+  ["div", "tab-studio"], ["div", "tab-diagnostics", {{ hidden: true }}], ["tbody", "diagTableBody"], ["pre", "diagReportPre"],
+  ["div", "diagActionMessage", {{ hidden: true }}], ["button", "btnCopyDiagTop"], ["button", "btnCopyDiag"],
+  ["button", "btnRefreshDiag"], ["button", "btnExportSourceReview"], ["button", "btnTestInference"], ["button", "btnCleanTemp"],
+  ["div", "exportModal", {{ hidden: true }}], ["button", "btnCloseExportModal"], ["button", "btnExportModeZip"], ["button", "btnExportModeSeparate"],
+  ["div", "exportArchiveField"], ["input", "inputExportArchiveName"], ["select", "selectExportTextFormat", {{ value: "txt" }}],
+  ["input", "inputExportCustomExt", {{ hidden: true }}], ["input", "exportSelectAll"], ["span", "exportSelectedSummary"],
+  ["div", "exportItemsList"], ["div", "exportModalError", {{ hidden: true }}], ["button", "btnCancelExport"], ["button", "btnConfirmExport"]
+].forEach(([t, id, ex]) => reg(t, id, ex));
+
+const dockChips = ["continue", "rewrite", "rhymes", "hook", "shorten", "emotion"].map((action) => {{
+  const b = new FakeElement("button");
+  b.setAttribute("data-action", action);
+  b.classList.add("dock-chip");
+  return b;
+}});
+
+const s1Actions = new FakeElement("div");
+const s1Wrap = new FakeElement("div");
+s1Wrap.appendChild(byId["lyricsEditor"]);
+byId["sheetCard-sheet-1"].append(byId["sheetBar-sheet-1"], s1Wrap);
+byId["sheetsStage"].appendChild(byId["sheetCard-sheet-1"]);
+
+const docListeners = {{}};
+const lsStore = {{}};
+const fakeDocument = {{
+  activeElement: null,
+  body: {{ classList: makeClassList(), appendChild: () => {{}} }},
+  getElementById: (id) => byId[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {{
+    if (sel === ".dock-chip, #btnDockSend") return [...dockChips, byId["btnDockSend"]];
+    if (sel === ".dock-chip") return dockChips;
+    return [];
+  }},
+  addEventListener: (type, fn) => {{
+    if (!docListeners[type]) docListeners[type] = [];
+    docListeners[type].push(fn);
+  }},
+}};
+
+const fakeWindow = {{
+  innerWidth: 1280,
+  innerHeight: 800,
+  localStorage: {{
+    getItem: (k) => (k in lsStore ? lsStore[k] : null),
+    setItem: (k, v) => {{ lsStore[k] = String(v); }},
+    removeItem: (k) => {{ delete lsStore[k]; }},
+  }},
+  location: {{ href: baseUrl }},
+  addEventListener: () => {{}},
+}};
+
+const aiCalls = [];
+const realFetch = globalThis.fetch;
+const wrappedFetch = async (url, init) => {{
+  const resolved = String(url).startsWith("http") ? url : `${{baseUrl}}${{url}}`;
+  if (String(url).includes("/api/lyrics/generate")) {{
+    aiCalls.push(JSON.parse(init.body));
+  }}
+  return realFetch(resolved, init);
+}};
+
+const context = {{
+  window: fakeWindow,
+  document: fakeDocument,
+  navigator: {{ clipboard: {{ writeText: async () => {{}}, readText: async () => "" }} }},
+  fetch: wrappedFetch,
+  URL,
+  FormData: globalThis.FormData,
+  Blob: globalThis.Blob,
+  File: globalThis.File,
+  alert: () => {{}},
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  requestAnimationFrame: (fn) => setTimeout(fn, 0),
+}};
+
+vm.createContext(context);
+vm.runInContext(fs.readFileSync({json.dumps(str(win_root / "app" / "static" / "app.js"))}, "utf8"), context);
+
+(async () => {{
+  for (const h of docListeners["DOMContentLoaded"] || []) await h({{ type: "DOMContentLoaded" }});
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Verify Setup / Hide Setup label and active class toggles cleanly
+  assert.strictEqual(byId["btnToggleSetup"].textContent, "Hide Setup");
+  assert.strictEqual(byId["btnToggleSetup"].classList.contains("active"), true);
+  await byId["btnToggleSetup"].dispatch("click");
+  assert.strictEqual(byId["btnToggleSetup"].textContent, "Setup");
+  assert.strictEqual(byId["btnToggleSetup"].classList.contains("active"), false);
+  await byId["btnToggleSetup"].dispatch("click");
+  assert.strictEqual(byId["btnToggleSetup"].textContent, "Hide Setup");
+  assert.strictEqual(byId["btnToggleSetup"].classList.contains("active"), true);
+
+  // Hold-click on untouched default button ("Continue"): Reset hidden, Undo disabled, AI NOT triggered on mouse release!
+  const continueChip = dockChips[0];
+  await continueChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await continueChip.dispatch("mouseup");
+  await continueChip.dispatch("click");
+  assert.strictEqual(aiCalls.length, 0);
+  assert.strictEqual(byId["aiButtonHoldMenu"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, true);
+
+  // Edit default button -> opens editor pre-filled -> OK updates button & shows Reset + enables Undo
+  await byId["btnAiHoldEdit"].dispatch("click");
+  assert.strictEqual(byId["cowriterDropdown"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["inputCustomBtnLabel"].value, "Continue");
+  assert.ok(byId["inputCustomBtnInstruction"].value.length > 20);
+  assert.strictEqual(byId["btnAddCustomAiButton"].textContent, "OK");
+
+  byId["inputCustomBtnLabel"].value = "Continue Nocturnal";
+  byId["inputCustomBtnInstruction"].value = "Write two moody nocturnal rhyming bars.";
+  await byId["btnAddCustomAiButton"].dispatch("click");
+  assert.strictEqual(byId["cowriterDropdown"].classList.contains("hidden"), true);
+  assert.strictEqual(continueChip.textContent, "Continue Nocturnal");
+
+  // Click edited default button -> sends mode: "custom" with edited label & instruction
+  await continueChip.dispatch("click");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.strictEqual(aiCalls.length, 1);
+  assert.strictEqual(aiCalls[0].mode, "custom");
+  assert.strictEqual(aiCalls[0].buttonLabel, "Continue Nocturnal");
+  assert.strictEqual(aiCalls[0].buttonInstruction, "Write two moody nocturnal rhyming bars.");
+
+  // Hold edited default button -> Reset visible & Undo enabled -> Reset restores factory default "Continue"
+  await continueChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await continueChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, false);
+  await byId["btnAiHoldReset"].dispatch("click");
+  assert.strictEqual(continueChip.textContent, "Continue");
+  assert.strictEqual(byId["aiButtonHoldMenu"].classList.contains("hidden"), true);
+
+  // Hold reset default button -> Reset hidden again, Undo enabled -> Undo restores "Continue Nocturnal"!
+  await continueChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await continueChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, false);
+  await byId["btnAiHoldUndo"].dispatch("click");
+  assert.strictEqual(continueChip.textContent, "Continue Nocturnal");
+
+  // Delete default button -> hides default chip cleanly
+  await continueChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await continueChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), false);
+  await byId["btnAiHoldDelete"].dispatch("click");
+  assert.strictEqual(continueChip.classList.contains("hidden"), true);
+
+  // Create Custom Button -> hold Reset hidden -> Edit -> hold Reset visible -> Reset -> Undo -> Delete
+  await byId["btnToggleCowriterDropdown"].dispatch("click");
+  byId["inputCustomBtnLabel"].value = "Midnight Hook";
+  byId["inputCustomBtnInstruction"].value = "Craft a hypnotic midnight hook.";
+  await byId["btnAddCustomAiButton"].dispatch("click");
+  assert.strictEqual(byId["dockCustomChips"].children.length, 1);
+  let customChip = byId["dockCustomChips"].children[0];
+  assert.strictEqual(customChip.textContent, "Midnight Hook");
+
+  await customChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await customChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, true);
+
+  await byId["btnAiHoldEdit"].dispatch("click");
+  byId["inputCustomBtnLabel"].value = "Neon Hook";
+  byId["inputCustomBtnInstruction"].value = "Craft a bright neon hook.";
+  await byId["btnAddCustomAiButton"].dispatch("click");
+  customChip = byId["dockCustomChips"].children[0];
+  assert.strictEqual(customChip.textContent, "Neon Hook");
+
+  await customChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await customChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), false);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, false);
+
+  await byId["btnAiHoldReset"].dispatch("click");
+  customChip = byId["dockCustomChips"].children[0];
+  assert.strictEqual(customChip.textContent, "Midnight Hook");
+
+  await customChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await customChip.dispatch("mouseup");
+  assert.strictEqual(byId["btnAiHoldReset"].classList.contains("hidden"), true);
+  assert.strictEqual(byId["btnAiHoldUndo"].disabled, false);
+  await byId["btnAiHoldUndo"].dispatch("click");
+  customChip = byId["dockCustomChips"].children[0];
+  assert.strictEqual(customChip.textContent, "Neon Hook");
+
+  await customChip.dispatch("mousedown", {{ button: 0, clientX: 120, clientY: 620 }});
+  await new Promise((r) => setTimeout(r, 470));
+  await customChip.dispatch("mouseup");
+  await byId["btnAiHoldDelete"].dispatch("click");
+  assert.strictEqual(byId["dockCustomChips"].children.length, 0);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+                    proc = subprocess.run(
+                        ["node", "-e", script],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+                    self.assertEqual(ctx.store.list_custom_buttons(), [])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+        finally:
+            mock_llama.shutdown()
+            mock_llama.server_close()
 
 
 

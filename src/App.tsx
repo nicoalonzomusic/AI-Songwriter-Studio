@@ -66,11 +66,102 @@ const MAX_IMAGE_REFERENCES = 24;
 
 type MainTab = 'preview' | 'studio' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
+type DefaultAiMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion';
+
+interface AiButtonHistorySnapshot {
+  label: string;
+  instruction: string;
+  edited: boolean;
+}
+
+interface DefaultAiButtonState {
+  id: DefaultAiMode;
+  defaultLabel: string;
+  defaultInstruction: string;
+  label: string;
+  instruction: string;
+  edited: boolean;
+  deleted: boolean;
+  history: AiButtonHistorySnapshot[];
+}
 
 interface PreviewCustomButton {
   id: string;
   label: string;
   instruction: string;
+  initialLabel?: string;
+  initialInstruction?: string;
+  edited?: boolean;
+  history?: AiButtonHistorySnapshot[];
+}
+
+const DEFAULT_AI_BUTTON_SPECS: Array<{
+  id: DefaultAiMode;
+  defaultLabel: string;
+  defaultInstruction: string;
+}> = [
+  {
+    id: 'continue',
+    defaultLabel: 'Continue',
+    defaultInstruction:
+      'Continue the lyrics directly following the cursor / last line written with 1 to 2 cohesive rhyming lines fitting the song BPM, Key, and context (do NOT repeat existing lyrics).',
+  },
+  {
+    id: 'rewrite',
+    defaultLabel: 'Rewrite Selection',
+    defaultInstruction:
+      'Rewrite the selected lyric passage (or polish the current draft if none is selected) keeping rhyming flow, BPM/Key fit, and locked lines intact.',
+  },
+  {
+    id: 'rhymes',
+    defaultLabel: 'Suggest Rhymes',
+    defaultInstruction:
+      'Write crisp, singable rhyming lines or rhyme pairs fitting the selected text or last line, paced for the song BPM and Key.',
+  },
+  {
+    id: 'hook',
+    defaultLabel: 'Write Hook',
+    defaultInstruction:
+      'Write a memorable, rhyming [Hook] or [Chorus] section (2 to 4 lines) matching the song brief, prior lyrics, BPM, and Key.',
+  },
+  {
+    id: 'shorten',
+    defaultLabel: 'Shorten',
+    defaultInstruction:
+      'Write a tighter, shorter version of the selected text (or current lyrics if none selected) preserving rhymes, core imagery, and locked lines.',
+  },
+  {
+    id: 'emotion',
+    defaultLabel: 'Adjust Emotion',
+    defaultInstruction:
+      'Adjust the emotional intensity and depth of the selected text (or current lyrics if none selected) toward the song emotional direction within BPM and Key.',
+  },
+];
+
+function createInitialDefaultAiButtons(): DefaultAiButtonState[] {
+  return DEFAULT_AI_BUTTON_SPECS.map((spec) => ({
+    id: spec.id,
+    defaultLabel: spec.defaultLabel,
+    defaultInstruction: spec.defaultInstruction,
+    label: spec.defaultLabel,
+    instruction: spec.defaultInstruction,
+    edited: false,
+    deleted: false,
+    history: [],
+  }));
+}
+
+function normalizeHistorySnapshots(raw: unknown): AiButtonHistorySnapshot[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      label: typeof item.label === 'string' ? item.label : '',
+      instruction: typeof item.instruction === 'string' ? item.instruction : '',
+      edited: Boolean(item.edited),
+    }))
+    .filter((item) => item.label.trim().length > 0)
+    .slice(-40);
 }
 
 interface BundleFileInfo {
@@ -1208,23 +1299,89 @@ export default function App() {
   const [titleDraft, setTitleDraft] = useState<string>('');
   const [lyricists, setLyricists] = useState<PreviewLyricist[]>([]);
   const [activeLyricistIds, setActiveLyricistIds] = useState<string[]>([]);
+  const [defaultAiButtons, setDefaultAiButtons] = useState<DefaultAiButtonState[]>(() => {
+    const base = createInitialDefaultAiButtons();
+    try {
+      const raw = window.localStorage.getItem('songwriter_default_ai_buttons');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const byId = new Map<string, Record<string, unknown>>();
+          for (const entry of parsed) {
+            if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).id === 'string') {
+              byId.set(String((entry as Record<string, unknown>).id), entry as Record<string, unknown>);
+            }
+          }
+          return base.map((defItem) => {
+            const saved = byId.get(defItem.id);
+            if (!saved) return defItem;
+            const label =
+              typeof saved.label === 'string' && saved.label.trim()
+                ? saved.label.trim().slice(0, 64)
+                : defItem.defaultLabel;
+            const instruction =
+              typeof saved.instruction === 'string' ? saved.instruction : defItem.defaultInstruction;
+            return {
+              ...defItem,
+              label,
+              instruction,
+              edited: Boolean(saved.edited),
+              deleted: Boolean(saved.deleted),
+              history: normalizeHistorySnapshots(saved.history),
+            };
+          });
+        }
+      }
+    } catch {}
+    return base;
+  });
   const [customButtons, setCustomButtons] = useState<PreviewCustomButton[]>(() => {
     try {
       const raw = window.localStorage.getItem('songwriter_custom_buttons');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          return parsed.filter((b) => b && typeof b.label === 'string' && b.label.trim());
+          return parsed
+            .filter((b) => b && typeof b.label === 'string' && b.label.trim())
+            .map((b) => ({
+              id: String(b.id || `cbtn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+              label: String(b.label).trim().slice(0, 64),
+              instruction: typeof b.instruction === 'string' ? b.instruction : '',
+              initialLabel:
+                typeof b.initialLabel === 'string' && b.initialLabel.trim()
+                  ? b.initialLabel.trim().slice(0, 64)
+                  : String(b.label).trim().slice(0, 64),
+              initialInstruction:
+                typeof b.initialInstruction === 'string'
+                  ? b.initialInstruction
+                  : typeof b.instruction === 'string'
+                  ? b.instruction
+                  : '',
+              edited: Boolean(b.edited),
+              history: normalizeHistorySnapshots(b.history),
+            }));
         }
       }
     } catch {}
     return [];
   });
-  const [editingCustomButtonId, setEditingCustomButtonId] = useState<string | null>(null);
+  const [editingButtonTarget, setEditingButtonTarget] = useState<{ kind: 'default' | 'custom'; id: string } | null>(
+    null
+  );
   const [customBtnLabelDraft, setCustomBtnLabelDraft] = useState<string>('');
   const [customBtnInstrDraft, setCustomBtnInstrDraft] = useState<string>('');
   const [customBtnError, setCustomBtnError] = useState<string | null>(null);
   const customBtnInstrRef = useRef<HTMLTextAreaElement | null>(null);
+  const [aiBtnHoldMenu, setAiBtnHoldMenu] = useState<{
+    kind: 'default' | 'custom';
+    id: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const aiBtnHoldTimerRef = useRef<number | null>(null);
+  const aiBtnHoldOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const aiBtnHoldTriggeredRef = useRef<boolean>(false);
+  const aiBtnHoldMenuRef = useRef<HTMLDivElement | null>(null);
   const [lastPreviewSelection, setLastPreviewSelection] = useState<{ selStart: number; selEnd: number }>({
     selStart: 0,
     selEnd: 0,
@@ -1727,9 +1884,46 @@ export default function App() {
 
   useEffect(() => {
     try {
+      window.localStorage.setItem('songwriter_default_ai_buttons', JSON.stringify(defaultAiButtons));
+    } catch {}
+  }, [defaultAiButtons]);
+
+  useEffect(() => {
+    try {
       window.localStorage.setItem('songwriter_custom_buttons', JSON.stringify(customButtons));
     } catch {}
   }, [customButtons]);
+
+  useEffect(() => {
+    if (!aiBtnHoldMenu) return;
+    const handleOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (aiBtnHoldMenuRef.current && target && aiBtnHoldMenuRef.current.contains(target)) {
+        return;
+      }
+      setAiBtnHoldMenu(null);
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setAiBtnHoldMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [aiBtnHoldMenu]);
+
+  useEffect(() => {
+    return () => {
+      if (aiBtnHoldTimerRef.current !== null) {
+        window.clearTimeout(aiBtnHoldTimerRef.current);
+        aiBtnHoldTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -1803,6 +1997,7 @@ export default function App() {
     const raf = requestAnimationFrame(syncDockScroll);
     return () => cancelAnimationFrame(raf);
   }, [
+    defaultAiButtons,
     customButtons,
     activeLyricistIds,
     lyricists,
@@ -2624,14 +2819,15 @@ export default function App() {
 
   const closePreviewCowriterPopup = () => {
     setCowriterDropdownOpen(false);
-    setEditingCustomButtonId(null);
+    setEditingButtonTarget(null);
     setCustomBtnError(null);
   };
 
   const togglePreviewCowriterCreatePopup = () => {
-    if (!cowriterDropdownOpen || editingCustomButtonId) {
-      if (editingCustomButtonId) {
-        setEditingCustomButtonId(null);
+    setAiBtnHoldMenu(null);
+    if (!cowriterDropdownOpen || editingButtonTarget) {
+      if (editingButtonTarget) {
+        setEditingButtonTarget(null);
         setCustomBtnLabelDraft('');
         setCustomBtnInstrDraft('');
         if (customBtnInstrRef.current) {
@@ -2645,13 +2841,166 @@ export default function App() {
     }
   };
 
-  const openPreviewCustomButtonEditor = (cb: PreviewCustomButton) => {
-    setEditingCustomButtonId(cb.id);
-    setCustomBtnLabelDraft(cb.label || '');
-    setCustomBtnInstrDraft(cb.instruction || '');
+  const openPreviewButtonEditor = (target: {
+    kind: 'default' | 'custom';
+    id: string;
+    label: string;
+    instruction: string;
+  }) => {
+    setAiBtnHoldMenu(null);
+    setEditingButtonTarget({ kind: target.kind, id: target.id });
+    setCustomBtnLabelDraft(target.label || '');
+    setCustomBtnInstrDraft(target.instruction || '');
     setCustomBtnError(null);
     setCowriterDropdownOpen(true);
     requestAnimationFrame(() => resizeCustomBtnInstrTextarea(customBtnInstrRef.current));
+  };
+
+  const openPreviewCustomButtonEditor = (cb: PreviewCustomButton) => {
+    openPreviewButtonEditor({
+      kind: 'custom',
+      id: cb.id,
+      label: cb.label || '',
+      instruction: cb.instruction || '',
+    });
+  };
+
+  const cancelAiBtnHoldTimer = () => {
+    if (aiBtnHoldTimerRef.current !== null) {
+      window.clearTimeout(aiBtnHoldTimerRef.current);
+      aiBtnHoldTimerRef.current = null;
+    }
+    aiBtnHoldOriginRef.current = null;
+  };
+
+  const startAiBtnHold = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    kind: 'default' | 'custom',
+    id: string
+  ) => {
+    if (e.button !== 0) return;
+    cancelAiBtnHoldTimer();
+    aiBtnHoldTriggeredRef.current = false;
+    aiBtnHoldOriginRef.current = { x: e.clientX, y: e.clientY };
+    const rect = e.currentTarget.getBoundingClientRect();
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
+    const menuLeft = Math.max(8, Math.min(vw - 230, rect.left));
+    const menuTop = Math.max(46, rect.top - 6);
+    aiBtnHoldTimerRef.current = window.setTimeout(() => {
+      aiBtnHoldTimerRef.current = null;
+      aiBtnHoldOriginRef.current = null;
+      aiBtnHoldTriggeredRef.current = true;
+      setAiBtnHoldMenu({
+        kind,
+        id,
+        left: menuLeft,
+        top: menuTop,
+      });
+    }, 420);
+  };
+
+  const moveAiBtnHold = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (!aiBtnHoldOriginRef.current || aiBtnHoldTimerRef.current === null) return;
+    const dx = e.clientX - aiBtnHoldOriginRef.current.x;
+    const dy = e.clientY - aiBtnHoldOriginRef.current.y;
+    if (Math.hypot(dx, dy) > 8) {
+      cancelAiBtnHoldTimer();
+    }
+  };
+
+  const handleResetHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    if (kind === 'default') {
+      setDefaultAiButtons((prev) =>
+        prev.map((item) => {
+          if (item.id !== id) return item;
+          const snapshot: AiButtonHistorySnapshot = {
+            label: item.label,
+            instruction: item.instruction,
+            edited: item.edited,
+          };
+          return {
+            ...item,
+            label: item.defaultLabel,
+            instruction: item.defaultInstruction,
+            edited: false,
+            history: [...item.history, snapshot].slice(-40),
+          };
+        })
+      );
+    } else {
+      setCustomButtons((prev) =>
+        prev.map((item) => {
+          if (item.id !== id) return item;
+          const snapshot: AiButtonHistorySnapshot = {
+            label: item.label,
+            instruction: item.instruction,
+            edited: Boolean(item.edited),
+          };
+          const resetLabel =
+            typeof item.initialLabel === 'string' && item.initialLabel.trim()
+              ? item.initialLabel
+              : item.label;
+          const resetInstr =
+            typeof item.initialInstruction === 'string' ? item.initialInstruction : item.instruction;
+          return {
+            ...item,
+            label: resetLabel,
+            instruction: resetInstr,
+            edited: false,
+            history: [...(item.history || []), snapshot].slice(-40),
+          };
+        })
+      );
+    }
+    setAiBtnHoldMenu(null);
+  };
+
+  const handleDeleteHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    if (kind === 'default') {
+      setDefaultAiButtons((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, deleted: true } : item))
+      );
+    } else {
+      setCustomButtons((prev) => prev.filter((item) => item.id !== id));
+    }
+    if (editingButtonTarget && editingButtonTarget.kind === kind && editingButtonTarget.id === id) {
+      closePreviewCowriterPopup();
+    }
+    setAiBtnHoldMenu(null);
+  };
+
+  const handleUndoHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    if (kind === 'default') {
+      setDefaultAiButtons((prev) =>
+        prev.map((item) => {
+          if (item.id !== id || !item.history.length) return item;
+          const prevSnap = item.history[item.history.length - 1];
+          return {
+            ...item,
+            label: prevSnap.label,
+            instruction: prevSnap.instruction,
+            edited: prevSnap.edited,
+            history: item.history.slice(0, -1),
+          };
+        })
+      );
+    } else {
+      setCustomButtons((prev) =>
+        prev.map((item) => {
+          const hist = item.history || [];
+          if (item.id !== id || !hist.length) return item;
+          const prevSnap = hist[hist.length - 1];
+          return {
+            ...item,
+            label: prevSnap.label,
+            instruction: prevSnap.instruction,
+            edited: prevSnap.edited,
+            history: hist.slice(0, -1),
+          };
+        })
+      );
+    }
+    setAiBtnHoldMenu(null);
   };
 
   const handleAddPreviewCustomButton = () => {
@@ -2662,21 +3011,63 @@ export default function App() {
       return;
     }
     setCustomBtnError(null);
-    if (editingCustomButtonId) {
+    if (editingButtonTarget?.kind === 'default') {
+      const targetId = editingButtonTarget.id;
+      setDefaultAiButtons((prev) =>
+        prev.map((item) => {
+          if (item.id !== targetId) return item;
+          const snapshot: AiButtonHistorySnapshot = {
+            label: item.label,
+            instruction: item.instruction,
+            edited: item.edited,
+          };
+          return {
+            ...item,
+            label,
+            instruction,
+            edited: true,
+            history: [...item.history, snapshot].slice(-40),
+          };
+        })
+      );
+    } else if (editingButtonTarget?.kind === 'custom') {
+      const targetId = editingButtonTarget.id;
       setCustomButtons((prev) =>
-        prev.map((item) =>
-          item.id === editingCustomButtonId ? { ...item, label, instruction } : item
-        )
+        prev.map((item) => {
+          if (item.id !== targetId) return item;
+          const snapshot: AiButtonHistorySnapshot = {
+            label: item.label,
+            instruction: item.instruction,
+            edited: Boolean(item.edited),
+          };
+          return {
+            ...item,
+            label,
+            instruction,
+            initialLabel:
+              typeof item.initialLabel === 'string' && item.initialLabel.trim()
+                ? item.initialLabel
+                : item.label,
+            initialInstruction:
+              typeof item.initialInstruction === 'string' ? item.initialInstruction : item.instruction,
+            edited: true,
+            history: [...(item.history || []), snapshot].slice(-40),
+          };
+        })
       );
     } else {
       const created: PreviewCustomButton = {
         id: `cbtn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         label,
         instruction,
+        initialLabel: label,
+        initialInstruction: instruction,
+        edited: false,
+        history: [],
       };
       setCustomButtons((prev) => [...prev, created]);
     }
-    setEditingCustomButtonId(null);
+    setEditingButtonTarget(null);
     setCustomBtnLabelDraft('');
     setCustomBtnInstrDraft('');
     if (customBtnInstrRef.current) {
@@ -5032,15 +5423,20 @@ export default function App() {
           {activeTab === 'preview' && (
             <button
               type="button"
+              aria-expanded={setupOpen}
               onClick={() => {
                 if (setupOpen && setupAsideRef.current) {
                   setupScrollTopRef.current = setupAsideRef.current.scrollTop;
                 }
                 setSetupOpen((v) => !v);
               }}
-              className="px-2.5 py-1 text-xs font-semibold rounded bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500 cursor-pointer whitespace-nowrap"
+              className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
+                setupOpen
+                  ? 'bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500'
+                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+              }`}
             >
-              {setupOpen ? 'Hide Setup' : 'Song Setup'}
+              {setupOpen ? 'Hide Setup' : 'Setup'}
             </button>
           )}
           <nav className="flex items-center gap-1 overflow-x-auto">
@@ -5129,7 +5525,7 @@ export default function App() {
                 className={`bg-[#141417] border-r border-zinc-800 px-2.5 pt-2 pb-2 flex flex-col gap-1.5 min-h-0 ${isPreviewViewportLocked ? 'overflow-hidden' : 'overflow-y-auto'}`}
               >
                 <div className="flex items-center justify-between shrink-0">
-                  <span className="text-xs font-semibold text-zinc-100">Song Setup</span>
+                  <span className="text-xs font-semibold text-zinc-100">Setup</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -6011,7 +6407,7 @@ export default function App() {
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="Resize Song Setup sidebar"
+                aria-label="Resize Setup sidebar"
                 onMouseDown={(e) => {
                   e.preventDefault();
                   setupResizeRef.current = { resizing: true, startX: e.clientX, startWidth: effectiveSetupWidth };
@@ -6613,7 +7009,7 @@ export default function App() {
                             {customBtnError}
                           </div>
                         )}
-                        {!editingCustomButtonId && customButtons.length > 0 && (
+                        {!editingButtonTarget && customButtons.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {customButtons.map((cb) => (
                               <span
@@ -6642,7 +7038,7 @@ export default function App() {
                             onClick={handleAddPreviewCustomButton}
                             className="px-4 py-1.5 text-xs font-semibold rounded bg-zinc-100 text-zinc-950 hover:bg-zinc-200 cursor-pointer whitespace-nowrap"
                           >
-                            {editingCustomButtonId ? 'OK' : '+ Add Button'}
+                            {editingButtonTarget ? 'OK' : '+ Add Button'}
                           </button>
                         </div>
                       </div>
@@ -6663,6 +7059,71 @@ export default function App() {
                     </button>
                   </div>
                 )}
+
+                {aiBtnHoldMenu && !dockMinimized && (() => {
+                  const heldTarget =
+                    aiBtnHoldMenu.kind === 'default'
+                      ? defaultAiButtons.find((b) => b.id === aiBtnHoldMenu.id && !b.deleted)
+                      : customButtons.find((b) => b.id === aiBtnHoldMenu.id);
+                  if (!heldTarget) return null;
+                  const canReset = Boolean(heldTarget.edited);
+                  const canUndo = Array.isArray(heldTarget.history) && heldTarget.history.length > 0;
+                  return (
+                    <div
+                      ref={aiBtnHoldMenuRef}
+                      role="menu"
+                      aria-label="AI button options"
+                      data-testid="ai-button-hold-menu"
+                      style={{ left: `${aiBtnHoldMenu.left}px`, top: `${aiBtnHoldMenu.top}px` }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className="fixed -translate-y-full z-[95] bg-[#19191d] border border-zinc-700 rounded-lg shadow-xl px-1 py-1 inline-flex items-center gap-0.5 text-xs"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() =>
+                          openPreviewButtonEditor({
+                            kind: aiBtnHoldMenu.kind,
+                            id: heldTarget.id,
+                            label: heldTarget.label,
+                            instruction: heldTarget.instruction,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded text-zinc-200 hover:bg-zinc-800 hover:text-white cursor-pointer whitespace-nowrap"
+                      >
+                        Edit
+                      </button>
+                      {canReset && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleResetHeldAiButton(aiBtnHoldMenu.kind, heldTarget.id)}
+                          className="px-2.5 py-1 rounded text-zinc-200 hover:bg-zinc-800 hover:text-white cursor-pointer whitespace-nowrap"
+                        >
+                          Reset
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleDeleteHeldAiButton(aiBtnHoldMenu.kind, heldTarget.id)}
+                        className="px-2.5 py-1 rounded text-red-300 hover:bg-red-950/60 hover:text-red-200 cursor-pointer whitespace-nowrap"
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canUndo}
+                        onClick={() => handleUndoHeldAiButton(aiBtnHoldMenu.kind, heldTarget.id)}
+                        className="px-2.5 py-1 rounded text-zinc-200 hover:bg-zinc-800 hover:text-white disabled:text-zinc-500 disabled:opacity-45 disabled:hover:bg-transparent disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                      >
+                        Undo
+                      </button>
+                    </div>
+                  );
+                })()}
 
                 {!dockMinimized && (
                   <div
@@ -6750,29 +7211,50 @@ export default function App() {
                           ? `+ Lyricist · ${activeLyricists[0].name} (+${activeLyricists.length - 1})`
                           : '+ Lyricist'}
                       </button>
-                      {(
-                        [
-                          ['continue', 'Continue'],
-                          ['rewrite', 'Rewrite Selection'],
-                          ['rhymes', 'Suggest Rhymes'],
-                          ['hook', 'Write Hook'],
-                          ['shorten', 'Shorten'],
-                          ['emotion', 'Adjust Emotion'],
-                        ] as [CoWriterMode, string][]
-                      ).map(([m, label]) => (
-                        <button
-                          key={m}
-                          type="button"
-                          disabled={previewAiLoading}
-                          onClick={() => {
-                            setActiveMode(m);
-                            runPreviewAiGeneration(m, { label });
-                          }}
-                          className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer"
-                        >
-                          {label}
-                        </button>
-                      ))}
+                      {defaultAiButtons
+                        .filter((db) => !db.deleted)
+                        .map((db) => (
+                          <button
+                            key={db.id}
+                            type="button"
+                            disabled={previewAiLoading}
+                            title={
+                              db.edited
+                                ? `${db.label}: ${db.instruction} (Click and hold to Edit, Reset, Delete, or Undo)`
+                                : `${db.label} (Click and hold for options)`
+                            }
+                            onMouseDown={(e) => startAiBtnHold(e, 'default', db.id)}
+                            onMouseMove={moveAiBtnHold}
+                            onMouseUp={cancelAiBtnHoldTimer}
+                            onMouseLeave={cancelAiBtnHoldTimer}
+                            onClick={(e) => {
+                              if (aiBtnHoldTriggeredRef.current) {
+                                aiBtnHoldTriggeredRef.current = false;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                return;
+                              }
+                              setAiBtnHoldMenu(null);
+                              if (db.edited) {
+                                setActiveMode('custom');
+                                runPreviewAiGeneration('custom', {
+                                  customButton: {
+                                    id: db.id,
+                                    label: db.label,
+                                    instruction: db.instruction,
+                                  },
+                                  label: db.label,
+                                });
+                              } else {
+                                setActiveMode(db.id);
+                                runPreviewAiGeneration(db.id, { label: db.label });
+                              }
+                            }}
+                            className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer select-none"
+                          >
+                            {db.label}
+                          </button>
+                        ))}
                       {customButtons.map((cb) => (
                         <button
                           key={cb.id}
@@ -6780,10 +7262,21 @@ export default function App() {
                           disabled={previewAiLoading}
                           title={
                             cb.instruction
-                              ? `${cb.label}: ${cb.instruction} (Right-click to edit)`
-                              : `${cb.label} (Right-click to edit)`
+                              ? `${cb.label}: ${cb.instruction} (Click and hold or right-click to edit)`
+                              : `${cb.label} (Click and hold or right-click to edit)`
                           }
-                          onClick={() => {
+                          onMouseDown={(e) => startAiBtnHold(e, 'custom', cb.id)}
+                          onMouseMove={moveAiBtnHold}
+                          onMouseUp={cancelAiBtnHoldTimer}
+                          onMouseLeave={cancelAiBtnHoldTimer}
+                          onClick={(e) => {
+                            if (aiBtnHoldTriggeredRef.current) {
+                              aiBtnHoldTriggeredRef.current = false;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              return;
+                            }
+                            setAiBtnHoldMenu(null);
                             setActiveMode('custom');
                             runPreviewAiGeneration('custom', { customButton: cb, label: cb.label });
                           }}
@@ -6792,7 +7285,7 @@ export default function App() {
                             e.stopPropagation();
                             openPreviewCustomButtonEditor(cb);
                           }}
-                          className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer"
+                          className="px-3 py-1 text-xs font-medium text-zinc-200 bg-[#202024] border border-zinc-800 hover:border-zinc-600 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer select-none"
                         >
                           {cb.label}
                         </button>

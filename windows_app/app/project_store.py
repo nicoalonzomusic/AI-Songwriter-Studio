@@ -3067,6 +3067,10 @@ class ProjectStore:
             "id": f"cbtn_{uuid.uuid4().hex[:8]}",
             "label": clean_label,
             "instruction": clean_instruction,
+            "initialLabel": clean_label,
+            "initialInstruction": clean_instruction,
+            "edited": False,
+            "history": [],
             "createdAt": _utc_now(),
         }
         items = self._read_custom_buttons_raw()
@@ -3074,7 +3078,17 @@ class ProjectStore:
         self._write_custom_buttons_raw(items)
         return entry
 
-    def update_custom_button(self, button_id: str, label: str, instruction: str = "") -> dict[str, Any]:
+    def update_custom_button(
+        self,
+        button_id: str,
+        label: str,
+        instruction: str = "",
+        *,
+        edited: bool | None = None,
+        history: list[dict[str, Any]] | None = None,
+        initial_label: str | None = None,
+        initial_instruction: str | None = None,
+    ) -> dict[str, Any]:
         safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(button_id or ""))
         if not safe_id or safe_id != str(button_id or ""):
             raise ProjectError("Invalid custom button identifier.")
@@ -3086,8 +3100,41 @@ class ProjectStore:
         updated_entry: dict[str, Any] | None = None
         for item in items:
             if item.get("id") == safe_id:
+                orig_label = str(item.get("initialLabel") or item.get("label") or clean_label).strip()[:64]
+                orig_instr = str(
+                    item.get("initialInstruction")
+                    if "initialInstruction" in item
+                    else item.get("instruction") or ""
+                )
+                if initial_label is not None and str(initial_label).strip():
+                    orig_label = str(initial_label).strip()[:64]
+                if initial_instruction is not None:
+                    orig_instr = str(initial_instruction)
+                item["initialLabel"] = orig_label
+                item["initialInstruction"] = orig_instr
+                if history is not None:
+                    item["history"] = [
+                        {
+                            "label": str(h.get("label") or "").strip()[:64],
+                            "instruction": str(h.get("instruction") or ""),
+                            "edited": bool(h.get("edited")),
+                        }
+                        for h in history
+                        if isinstance(h, dict) and str(h.get("label") or "").strip()
+                    ][-40:]
+                else:
+                    existing_hist = list(item.get("history") or []) if isinstance(item.get("history"), list) else []
+                    existing_hist.append(
+                        {
+                            "label": str(item.get("label") or "").strip()[:64],
+                            "instruction": str(item.get("instruction") or ""),
+                            "edited": bool(item.get("edited")),
+                        }
+                    )
+                    item["history"] = existing_hist[-40:]
                 item["label"] = clean_label
                 item["instruction"] = clean_instruction
+                item["edited"] = True if edited is None else bool(edited)
                 item["updatedAt"] = _utc_now()
                 updated_entry = dict(item)
                 break

@@ -12,7 +12,7 @@
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <button id="btnToggleSetup" class="btn btn-secondary btn-compact" type="button" aria-expanded="true">Song Setup</button>
+      <button id="btnToggleSetup" class="nav-btn btn-setup-toggle active" type="button" aria-expanded="true">Hide Setup</button>
       <span class="brand">AI Songwriter Studio</span>
       <nav class="nav-tabs" aria-label="Workspace views">
         <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
@@ -31,9 +31,9 @@
 
     <div id="studioLayout" class="studio-layout">
       <!-- LEFT PANEL: SONG SETUP (Collapsible) -->
-      <aside id="panelSetup" class="panel-left" aria-label="Song Setup">
+      <aside id="panelSetup" class="panel-left" aria-label="Setup">
         <div class="panel-head-row">
-          <span class="group-title">Song Setup</span>
+          <span class="group-title">Setup</span>
           <button id="btnCloseSetup" class="btn btn-ghost btn-compact" type="button">Hide</button>
         </div>
 
@@ -360,6 +360,13 @@
           </div>
 
           <div id="dockDirectError" class="alert-box hidden"></div>
+
+          <div id="aiButtonHoldMenu" class="ai-btn-hold-menu hidden" role="menu" aria-label="AI button options">
+            <button id="btnAiHoldEdit" class="ai-btn-hold-item" type="button" role="menuitem">Edit</button>
+            <button id="btnAiHoldReset" class="ai-btn-hold-item hidden" type="button" role="menuitem">Reset</button>
+            <button id="btnAiHoldDelete" class="ai-btn-hold-item ai-btn-hold-danger" type="button" role="menuitem">Delete</button>
+            <button id="btnAiHoldUndo" class="ai-btn-hold-item" type="button" role="menuitem">Undo</button>
+          </div>
 
           <!-- Floating Lyricist Dock Bar -->
           <div id="cowriterDock" class="cowriter-dock">
