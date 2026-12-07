@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -3746,8 +3747,123 @@ vm.runInContext(fs.readFileSync({json.dumps(str(win_root / "app" / "static" / "a
             mock_llama.shutdown()
             mock_llama.server_close()
 
+    def test_android_dex_upload_resilience_and_screen_capture_parity(self) -> None:
+        root_dir = Path(__file__).resolve().parents[2]
+        app_tsx = (root_dir / "src" / "App.tsx").read_text(encoding="utf-8")
+        audio_utils_ts = (root_dir / "src" / "audioRecorderUtils.ts").read_text(encoding="utf-8")
+        rec_player_tsx = (root_dir / "src" / "AudioRefRecorderPlayer.tsx").read_text(encoding="utf-8")
+        audio_analysis_ts = (root_dir / "src" / "audioAnalysis.ts").read_text(encoding="utf-8")
+        draft_store_ts = (root_dir / "src" / "sessionDraftStore.ts").read_text(encoding="utf-8")
+        server_ts = (root_dir / "server.ts").read_text(encoding="utf-8")
+        app_js = (root_dir / "windows_app" / "app" / "static" / "app.js").read_text(encoding="utf-8")
+        server_py = (root_dir / "windows_app" / "app" / "server.py").read_text(encoding="utf-8")
 
+        # 1. Root-mounted file inputs, deferred value reset, sequential ref decode, bounded memory, and draft recovery
+        self.assertIn("mainAudioFileInputRef", app_tsx)
+        self.assertIn("refAudioPickerWrapRef", app_tsx)
+        self.assertIn("markFilePickerPending", app_tsx)
+        self.assertIn("flushCloudRecoveryDraft", app_tsx)
+        self.assertIn("shouldAttemptRecoveryRestore", draft_store_ts)
+        self.assertIn("analyzeAudioBufferDsp", audio_analysis_ts)
+        self.assertIn("maxChannelSamples", audio_analysis_ts)
+        self.assertNotIn("await Promise.all(\n      stagedItems.map", app_tsx)
 
+        # 2. Screen Record Audio constraints, no silent mic fallback, and pure digital passthrough recovery
+        self.assertIn("noAudioTrackFromPicker", audio_utils_ts)
+        self.assertIn("policyOrPermissionDenied", audio_utils_ts)
+        self.assertIn("navigator.permissions?.query", audio_utils_ts)
+        self.assertIn("sanitizeCaptureChunkInPlace(chans, dc, srDec, true, activeModeRef.current === 'screen')", rec_player_tsx)
+        self.assertIn("keepScreenVideoAliveHeadlessJs", app_js)
+        self.assertIn("if (cap.isFallbackCarrier)", app_js)
 
+        # 3. Permissions-Policy header & model-agnostic Content[] adapter
+        self.assertIn('Permissions-Policy', server_ts)
+        self.assertIn('self.send_header("Permissions-Policy"', server_py)
+        self.assertIn("isContentArray", server_ts)
 
+    def test_default_input_detection_and_windows_wasapi_loopback_bridge(self) -> None:
+        root_dir = Path(__file__).resolve().parents[2]
+        audio_utils_ts = (root_dir / "src" / "audioRecorderUtils.ts").read_text(encoding="utf-8")
+        rec_player_tsx = (root_dir / "src" / "AudioRefRecorderPlayer.tsx").read_text(encoding="utf-8")
+        app_js = (root_dir / "windows_app" / "app" / "static" / "app.js").read_text(encoding="utf-8")
+        index_html = (root_dir / "windows_app" / "app" / "static" / "index.html").read_text(encoding="utf-8")
+
+        # 1. Live OS Default Input detection & devicechange listener in React + Windows UI
+        self.assertIn("stripBrowserDefaultPrefix", audio_utils_ts)
+        self.assertIn("deviceId: { exact: 'default' }", audio_utils_ts)
+        self.assertIn("defaultInputInfo", rec_player_tsx)
+        self.assertIn("'devicechange'", rec_player_tsx)
+        self.assertIn("refRecInputSelect", index_html)
+        self.assertIn("syncRefRecInputsJs", app_js)
+        self.assertIn('"devicechange"', app_js)
+
+        # 2. Honest Android 10 / DeX messaging — must NOT instruct users to check nonexistent "Share audio" in DeX picker
+        self.assertNotIn('check "Share audio" in the DeX screen picker', audio_utils_ts)
+        self.assertIn("probeLocalWindowsLoopbackBridge", audio_utils_ts)
+        self.assertIn("isWindowsLoopbackBridge", rec_player_tsx)
+        self.assertIn("isWindowsLoopbackBridge", app_js)
+
+        # 3. DAW default input/output flags and HTTP WASAPI Loopback bridge + CORS / PNA headers
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = AppPaths.from_root(Path(tmp))
+            httpd, ctx = create_server(paths, port=0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            port = httpd.server_address[1]
+            try:
+                dev_info = ctx.daw.list_audio_devices()
+                self.assertIn("apolloReminder", dev_info)
+
+                # CORS & Private Network Access preflight from aistudio.google.com
+                req_opt = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/system-audio/capture/status",
+                    method="OPTIONS",
+                    headers={"Origin": "https://aistudio.google.com"},
+                )
+                with urllib.request.urlopen(req_opt, timeout=5) as resp:
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "https://aistudio.google.com")
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+
+                # Loopback status + simulated ring recording -> real 24-bit WAV output
+                req_start = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/system-audio/capture/start",
+                    data=json.dumps({"simulateSilentIfNoDevice": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": "https://aistudio.google.com"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_start, timeout=5) as resp:
+                    st_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(st_data["recording"])
+                    self.assertEqual(st_data["bitDepth"], 24)
+
+                tone_l = [0.25 * math.sin(2.0 * math.pi * 440.0 * i / 48000.0) for i in range(4800)]
+                tone_r = [0.25 * math.cos(2.0 * math.pi * 440.0 * i / 48000.0) for i in range(4800)]
+                ctx.daw.get_system_loopback_recorder().push_test_frames([tone_l, tone_r])
+
+                req_stop = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/system-audio/capture/stop",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": "https://aistudio.google.com"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_stop, timeout=5) as resp:
+                    stop_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertFalse(stop_data["recording"])
+                    self.assertEqual(stop_data["wavUrl"], "/api/system-audio/capture/latest.wav")
+                    self.assertGreater(stop_data["framesWritten"], 0)
+
+                req_wav = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/system-audio/capture/latest.wav",
+                    headers={"Origin": "https://aistudio.google.com"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req_wav, timeout=5) as resp:
+                    wav_bytes = resp.read()
+                    self.assertTrue(wav_bytes.startswith(b"RIFF"))
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "https://aistudio.google.com")
+                    self.assertGreater(len(wav_bytes), 4800 * 2 * 3)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 

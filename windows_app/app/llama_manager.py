@@ -663,6 +663,31 @@ def split_suggestions(raw_text: str, expected_count: int) -> list[str]:
     return [text]
 
 
+def _strip_model_reasoning_and_tokens(raw_text: str) -> str:
+    """Strip <think>/<thought>/<thinking> blocks and Harmony/ChatML control tokens across model families."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    final_match = re.search(
+        r"<\|channel\|>\s*final\s*<\|message\|>(.*?)(?:<\|return\|>|<\|end\|>|<\|call\|>|$)",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if final_match and final_match.group(1):
+        text = final_match.group(1)
+    else:
+        text = re.sub(
+            r"<\|channel\|>\s*(?:thought|analysis|reasoning)\s*<\|message\|>.*?(?=<\|channel\|>|<\|end\|>|$)",
+            "",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        text = re.sub(r"<\|(?:start|end|return|message|im_start|im_end|eot_id)\|>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<\s*(think|thought|thinking)\b[^>]*>.*?<\s*/\s*\1\s*>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<\s*(think|thought|thinking)\b[^>]*>.*$", "", text, flags=re.DOTALL | re.IGNORECASE)
+    return text.strip()
+
+
 def extract_apply_mode_and_text(
     raw_text: str,
     *,
@@ -670,10 +695,14 @@ def extract_apply_mode_and_text(
     lyrics_empty: bool = False,
     action_mode: str = "",
 ) -> tuple[str, str]:
-    text = (raw_text or "").strip()
-    match = re.match(r"^\s*\[APPLY:(APPEND|REPLACE_ALL|REPLACE_SELECTION)\]\s*(?:\r?\n)*", text, re.IGNORECASE)
+    text = _strip_model_reasoning_and_tokens(raw_text or "")
+    match = re.match(
+        r"^\s*(?:[-*#>]+\s*)?(?:\*{1,2}|`+)?\[\s*APPLY\s*:\s*(APPEND|REPLACE_ALL|REPLACE_SELECTION)\s*\](?:\*{1,2}|`+)?\s*(?:\r?\n)*",
+        text,
+        re.IGNORECASE,
+    )
     if match:
-        tag = match.group(1).lower()
+        tag = re.sub(r"\s+", "", match.group(1)).lower()
         body = text[match.end() :].strip()
         if tag == "replace_selection" and not has_selection:
             tag = "replace_all" if not lyrics_empty and action_mode in ("rewrite", "revise", "shorten", "emotion") else "append"
@@ -702,9 +731,12 @@ def parse_multi_sheet_updates(
     vis = [s for s in (visible_sheets or []) if isinstance(s, dict) and s.get("id")]
     if len(vis) <= 1:
         return []
+    cleaned_raw = _strip_model_reasoning_and_tokens(raw_text or "")
     vis_map = {str(s["id"]).strip(): s for s in vis}
-    pattern = re.compile(r"(?im)^\s*\[SHEET:([A-Za-z0-9_-]+)\]\s*$")
-    matches = list(pattern.finditer(raw_text or ""))
+    pattern = re.compile(
+        r"(?im)^\s*(?:#{1,6}\s*|[-*>]\s*)?(?:\*{1,2}|`+)?\[\s*SHEET\s*:\s*([A-Za-z0-9_-]+)\s*\](?:\*{1,2}|`+)?\s*$"
+    )
+    matches = list(pattern.finditer(cleaned_raw))
     if not matches:
         return []
     updates: list[dict[str, str]] = []
@@ -712,8 +744,8 @@ def parse_multi_sheet_updates(
         sid = m.group(1).strip()
         target_sheet = vis_map.get(sid)
         start = m.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
-        block_text = (raw_text[start:end] or "").strip()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned_raw)
+        block_text = (cleaned_raw[start:end] or "").strip()
         if not target_sheet or not block_text:
             continue
         existing = str(target_sheet.get("lyricsText") or "")
@@ -1008,9 +1040,21 @@ class LlamaServerManager:
         content = ""
         if choices:
             msg = choices[0].get("message") or {}
-            content = (msg.get("content") or choices[0].get("text") or "").strip()
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
-            content = re.sub(r"<think>.*$", "", content, flags=re.DOTALL).strip()
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                text_parts: list[str] = []
+                for part in raw_content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        if part.get("type") not in ("thinking", "reasoning"):
+                            text_parts.append(part["text"])
+                    elif isinstance(part, str):
+                        text_parts.append(part)
+                raw_content = "".join(text_parts)
+            if not raw_content:
+                raw_content = choices[0].get("text") or ""
+            content = _strip_model_reasoning_and_tokens(str(raw_content or ""))
+            if not content and isinstance(msg.get("reasoning_content"), str):
+                content = _strip_model_reasoning_and_tokens(msg.get("reasoning_content") or "")
 
         if not content:
             self._last_error = "llama-server returned an empty response."

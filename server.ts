@@ -214,30 +214,50 @@ function scanInstalledAudioPlugins(): { plugins: ScannedOsPlugin[]; scannedRoots
   return { plugins, scannedRoots, platform };
 }
 
+function stripReasoningMarkup(raw: string): string {
+  let out = String(raw || '');
+  if (!out) return '';
+  const finalMatch = out.match(
+    /<\|channel\|>\s*final\s*<\|message\|>([\s\S]*?)(?:<\|return\|>|<\|end\|>|<\|call\|>|$)/i
+  );
+  if (finalMatch && finalMatch[1]) {
+    out = finalMatch[1];
+  } else {
+    out = out.replace(
+      /<\|channel\|>\s*(?:thought|analysis|reasoning)\s*<\|message\|>[\s\S]*?(?=<\|channel\|>|<\|end\|>|$)/gi,
+      ''
+    );
+    out = out.replace(/<\|(?:start|end|return|message|im_start|im_end|eot_id)\|>/gi, '');
+  }
+  out = out.replace(/<\s*(think|thought|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  out = out.replace(/<\s*(think|thought|thinking)\b[^>]*>[\s\S]*$/gi, '');
+  return out.trim();
+}
+
 export function extractResponseTextSafe(resp: any): string {
   const parts = resp?.candidates?.[0]?.content?.parts;
   if (Array.isArray(parts)) {
-    const answerJoined = parts
-      .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
-      .map((p: any) => p.text)
-      .join('')
-      .trim();
+    const answerJoined = stripReasoningMarkup(
+      parts
+        .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
+        .map((p: any) => p.text)
+        .join('')
+    );
     if (answerJoined) return answerJoined;
   }
-  const direct = typeof resp?.text === 'string' ? resp.text.trim() : '';
+  const direct = typeof resp?.text === 'string' ? stripReasoningMarkup(resp.text) : '';
   if (direct) return direct;
   if (Array.isArray(parts)) {
-    const fallbackJoined = parts
-      .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-      .join('')
-      .trim();
+    const fallbackJoined = stripReasoningMarkup(
+      parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('')
+    );
     if (fallbackJoined) return fallbackJoined;
   }
   return '';
 }
 
 export function parseJsonObjectSafe(rawText: string): Record<string, any> | null {
-  const raw = String(rawText || '').trim();
+  const raw = stripReasoningMarkup(String(rawText || ''));
   if (!raw) return null;
   const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   try {
@@ -344,35 +364,71 @@ function buildCompatibleModelRequest(
   let nextContents: any = params.contents;
   if (opts.stripUnsupportedInlineData || foldedSysPrefix) {
     const origContents = params.contents as any;
-    const rawParts = Array.isArray(origContents?.parts)
-      ? origContents.parts
-      : Array.isArray(origContents)
-      ? origContents
-      : null;
-    if (Array.isArray(rawParts)) {
+    const isContentArray =
+      Array.isArray(origContents) &&
+      origContents.length > 0 &&
+      origContents.some((c: any) => c && typeof c === 'object' && Array.isArray(c.parts));
+
+    if (isContentArray) {
       let strippedMedia = false;
-      const filteredParts = rawParts.filter((p: any) => {
-        if (opts.stripUnsupportedInlineData && p && typeof p === 'object' && p.inlineData) {
-          strippedMedia = true;
-          return false;
-        }
-        return true;
+      const cloned = origContents.map((c: any) => {
+        const cParts = Array.isArray(c?.parts) ? c.parts : [];
+        const kept = cParts.filter((p: any) => {
+          if (opts.stripUnsupportedInlineData && p && typeof p === 'object' && p.inlineData) {
+            strippedMedia = true;
+            return false;
+          }
+          return true;
+        });
+        return { ...c, parts: kept };
       });
       const mediaNote = strippedMedia
         ? '[Compatibility note: Direct inline audio/image binary parts were omitted for this text-only model; follow all acoustic telemetry, BPM, Key, synced Grid, Waveform Contour, Image descriptions, and Marker instructions below.]\n\n'
         : '';
       const prefix = `${foldedSysPrefix}${mediaNote}`;
       if (prefix) {
-        const idx = filteredParts.findIndex((p: any) => p && typeof p === 'object' && typeof p.text === 'string');
-        if (idx >= 0) {
-          filteredParts[idx] = { ...filteredParts[idx], text: `${prefix}${filteredParts[idx].text}` };
-        } else {
-          filteredParts.push({ text: prefix.trim() });
+        const firstUser = cloned.find((c: any) => !c.role || c.role === 'user') || cloned[0];
+        if (firstUser && Array.isArray(firstUser.parts)) {
+          const tIdx = firstUser.parts.findIndex((p: any) => p && typeof p === 'object' && typeof p.text === 'string');
+          if (tIdx >= 0) {
+            firstUser.parts[tIdx] = { ...firstUser.parts[tIdx], text: `${prefix}${firstUser.parts[tIdx].text}` };
+          } else {
+            firstUser.parts.unshift({ text: prefix.trim() });
+          }
         }
       }
-      nextContents = Array.isArray(origContents) ? filteredParts : { ...(origContents || {}), parts: filteredParts };
-    } else if (typeof origContents === 'string' && foldedSysPrefix) {
-      nextContents = `${foldedSysPrefix}${origContents}`;
+      nextContents = cloned;
+    } else {
+      const rawParts = Array.isArray(origContents?.parts)
+        ? origContents.parts
+        : Array.isArray(origContents)
+        ? origContents
+        : null;
+      if (Array.isArray(rawParts)) {
+        let strippedMedia = false;
+        const filteredParts = rawParts.filter((p: any) => {
+          if (opts.stripUnsupportedInlineData && p && typeof p === 'object' && p.inlineData) {
+            strippedMedia = true;
+            return false;
+          }
+          return true;
+        });
+        const mediaNote = strippedMedia
+          ? '[Compatibility note: Direct inline audio/image binary parts were omitted for this text-only model; follow all acoustic telemetry, BPM, Key, synced Grid, Waveform Contour, Image descriptions, and Marker instructions below.]\n\n'
+          : '';
+        const prefix = `${foldedSysPrefix}${mediaNote}`;
+        if (prefix) {
+          const idx = filteredParts.findIndex((p: any) => p && typeof p === 'object' && typeof p.text === 'string');
+          if (idx >= 0) {
+            filteredParts[idx] = { ...filteredParts[idx], text: `${prefix}${filteredParts[idx].text}` };
+          } else {
+            filteredParts.push({ text: prefix.trim() });
+          }
+        }
+        nextContents = Array.isArray(origContents) ? filteredParts : { ...(origContents || {}), parts: filteredParts };
+      } else if (typeof origContents === 'string' && foldedSysPrefix) {
+        nextContents = `${foldedSysPrefix}${origContents}`;
+      }
     }
   }
 
@@ -441,9 +497,16 @@ export async function generateContentWithRetryAndFallback(
           break;
         }
 
+        const isMissingModel =
+          /\b(404|NOT_FOUND)\b/i.test(msg) ||
+          /(model.*not found|unknown model|does not exist|not supported for generateContent)/i.test(msg);
+        if (isMissingModel) {
+          break;
+        }
+
         const cfgObj = (params.config || {}) as Record<string, any>;
         const needsThinkStrip =
-          /thinking/i.test(msg) && !stripThinkingConfig && Boolean(cfgObj.thinkingConfig);
+          /(thinking|thought|reasoning)/i.test(msg) && !stripThinkingConfig && Boolean(cfgObj.thinkingConfig);
         const needsSchemaStrip =
           /(response.?schema|response.?mime|schema|structured|json.?mode|mime.?type)/i.test(msg) &&
           !stripSchemaConfig &&
@@ -455,7 +518,11 @@ export async function generateContentWithRetryAndFallback(
         const hasInlineData = (() => {
           const c = params.contents as any;
           const pts = Array.isArray(c?.parts) ? c.parts : Array.isArray(c) ? c : [];
-          return pts.some((p: any) => Boolean(p?.inlineData));
+          return pts.some(
+            (p: any) =>
+              Boolean(p?.inlineData) ||
+              (Array.isArray(p?.parts) && p.parts.some((sub: any) => Boolean(sub?.inlineData)))
+          );
         })();
         const needsMediaStrip =
           hasInlineData &&
@@ -469,6 +536,22 @@ export async function generateContentWithRetryAndFallback(
           if (needsSchemaStrip) stripSchemaConfig = true;
           if (needsSysFold) foldSystemInstruction = true;
           if (needsMediaStrip) stripUnsupportedInlineData = true;
+          continue;
+        }
+
+        // Generic 400 INVALID_ARGUMENT fallback for future models with unfamiliar error messages
+        const isGenericBadRequest = /\b(400|INVALID_ARGUMENT|BAD_REQUEST|UNSUPPORTED)\b/i.test(msg);
+        if (
+          isGenericBadRequest &&
+          ((!stripThinkingConfig && Boolean(cfgObj.thinkingConfig)) ||
+            (!stripSchemaConfig && Boolean(cfgObj.responseSchema || cfgObj.responseMimeType)) ||
+            (!foldSystemInstruction && Boolean(cfgObj.systemInstruction)) ||
+            (hasInlineData && !stripUnsupportedInlineData))
+        ) {
+          if (cfgObj.thinkingConfig) stripThinkingConfig = true;
+          if (cfgObj.responseSchema || cfgObj.responseMimeType) stripSchemaConfig = true;
+          if (cfgObj.systemInstruction) foldSystemInstruction = true;
+          if (hasInlineData) stripUnsupportedInlineData = true;
           continue;
         }
 
@@ -743,7 +826,9 @@ async function startServer() {
           'Do NOT include pixel dimensions, file size, or the filename. Output ONLY the plain description.',
       });
 
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        model: requestedModel,
         contents: { parts },
         config: {
           systemInstruction:
@@ -802,7 +887,9 @@ async function startServer() {
             .join(', ')
         : '';
 
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        model: requestedModel,
         contents: {
           parts: [
             {
@@ -920,7 +1007,9 @@ async function startServer() {
         return;
       }
 
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        model: requestedModel,
         contents: {
           parts: [
             {
@@ -1010,7 +1099,9 @@ async function startServer() {
         res.status(400).json({ error: 'audioBase64 is required.' });
         return;
       }
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
       const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        model: requestedModel,
         contents: {
           parts: [
             {
@@ -1865,6 +1956,94 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         error: `Studio DAW AI failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/preview/spellcheck', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured in server environment.',
+      });
+      return;
+    }
+    try {
+      const body = req.body || {};
+      const text = String(body.text || '').slice(0, 2400);
+      const cursorWord = String(body.cursorWord || '').trim().slice(0, 64);
+      const contextBefore = String(body.contextBefore || '').slice(-320);
+      const contextAfter = String(body.contextAfter || '').slice(0, 320);
+      const wordsToCheck = Array.isArray(body.wordsToCheck)
+        ? body.wordsToCheck.map((w: any) => String(w || '').trim()).filter(Boolean).slice(0, 24)
+        : [];
+      const mode = String(body.mode || (cursorWord ? 'suggest' : 'check')).trim();
+      const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+
+      if (!cursorWord && wordsToCheck.length === 0 && !text.trim()) {
+        res.json({ validWords: [], misspelled: [], cursorSuggestions: [], cursorAutoCorrect: null, model: requestedModel || GEMINI_MODEL });
+        return;
+      }
+
+      const spellPrompt = JSON.stringify({
+        mode,
+        cursorWord,
+        contextBefore,
+        contextAfter,
+        wordsToCheck,
+        textSnippet: text,
+      });
+
+      const started = Date.now();
+      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+        ...(requestedModel ? { model: requestedModel } : {}),
+        contents: { parts: [{ text: spellPrompt }] },
+        config: {
+          systemInstruction:
+            'You are an ultra-accurate contextual AI spell-checker and autocomplete/correction engine inside AI Songwriter Studio (supporting songwriting lyrics, rhymes, slang contractions, chords, and music/DAW terminology). ' +
+            'Return ONLY valid JSON matching: {"validWords": ["..."], "misspelled": [{"word": "...", "autoCorrect": "exactCorrectionOrNull", "suggestions": ["bestExactMatch", "..."]}], "cursorSuggestions": ["bestContextMatch", "..."], "cursorAutoCorrect": "exactCorrectionOrNull"}. ' +
+            'Rules: (1) Always place the EXACT intended correctly spelled word that fits contextBefore/contextAfter at index 0 of cursorSuggestions and suggestions—even when cursorWord is misspelled OR partially typed OR slang/incomplete. ' +
+            '(2) If cursorWord is already correctly spelled, provide up to 5 natural contextual alternatives/completions/next-step word refinements in cursorSuggestions (matching capitalization/tense). ' +
+            '(3) Set autoCorrect / cursorAutoCorrect ONLY when there is a single clear misspelling/typo intended replacement; otherwise null. ' +
+            '(4) Treat valid songwriting terms, poetic slang, bracketed tags ([Verse], [Chorus]), chords, acronyms (BPM, DAW, EQ, VST3), and contractions as validWords unless clearly misspelled.',
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const raw = extractResponseTextSafe(response);
+      const parsed = parseJsonObjectSafe(raw);
+      if (!parsed) {
+        res.status(502).json({ error: 'Spellcheck model returned non-JSON output.' });
+        return;
+      }
+
+      res.json({
+        validWords: Array.isArray(parsed.validWords) ? parsed.validWords.map((w: any) => String(w || '').trim()).filter(Boolean) : [],
+        misspelled: Array.isArray(parsed.misspelled)
+          ? parsed.misspelled
+              .filter((item: any) => item && typeof item.word === 'string' && item.word.trim())
+              .map((item: any) => ({
+                word: String(item.word).trim(),
+                autoCorrect: typeof item.autoCorrect === 'string' && item.autoCorrect.trim() ? item.autoCorrect.trim() : null,
+                suggestions: Array.isArray(item.suggestions)
+                  ? item.suggestions.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 7)
+                  : [],
+              }))
+          : [],
+        cursorSuggestions: Array.isArray(parsed.cursorSuggestions)
+          ? parsed.cursorSuggestions.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 7)
+          : [],
+        cursorAutoCorrect:
+          typeof parsed.cursorAutoCorrect === 'string' && parsed.cursorAutoCorrect.trim()
+            ? parsed.cursorAutoCorrect.trim()
+            : null,
+        model: modelUsed,
+        elapsedMs: Date.now() - started,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: `Spellcheck failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   });

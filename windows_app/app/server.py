@@ -30,6 +30,11 @@ from .foobar_engine import FoobarError, FoobarPlaybackEngine
 from .llama_manager import LlamaError, LlamaServerManager, build_lyric_messages
 from .project_store import ProjectError, ProjectStore
 from .ptx_importer import parse_export_info_text, parse_ptx_binary
+from .spellcheck import (
+    build_spellcheck_messages,
+    fast_fallback_spellcheck,
+    parse_spellcheck_json,
+)
 
 
 def build_source_review_text(root: Path) -> str:
@@ -116,6 +121,7 @@ def create_handler(ctx: SongwriterAppContext):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Permissions-Policy", "microphone=*, display-capture=*, autoplay=*")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -456,7 +462,7 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, ctx.daw.get_recorder(m_daw_rec_st.group(1)).status())
                 return
 
-            if path == "/" or path in ("/index.html", "/styles.css", "/app.js", "/daw.css", "/daw.js", "/daw_shortcuts.js"):
+            if path == "/" or path in ("/index.html", "/styles.css", "/app.js", "/spellcheck.js", "/daw.css", "/daw.js", "/daw_shortcuts.js"):
                 self._serve_static("index.html" if path == "/" else path.lstrip("/"))
                 return
 
@@ -915,6 +921,24 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, {"cleaned_files": cleaned})
                 return
 
+            m_restore_undo = re.fullmatch(r"/api/projects/([A-Za-z0-9_-]+)/restore-undo-state", path)
+            if m_restore_undo:
+                try:
+                    body = self._read_json_body(max_bytes=16 * 1024 * 1024)
+                    pid = m_restore_undo.group(1)
+                    try:
+                        f_status = ctx.foobar.status()
+                        active_key = str(f_status.get("activeSourceKey") or "")
+                        if active_key == "instrumental" or active_key.startswith("ref:"):
+                            ctx.foobar.stop()
+                    except Exception:
+                        pass
+                    restored = ctx.store.restore_project_undo_state(pid, body)
+                    self._send_json(200, restored)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             # Isolated Studio DAW POST endpoints
             if path == "/api/daw/plugins":
                 try:
@@ -1111,10 +1135,127 @@ def create_handler(ctx: SongwriterAppContext):
                         bpm=str(inst.get("manualBpm") or inst.get("estimatedBpm") or sess.get("bpm") or ""),
                         musical_key=str(inst.get("manualKey") or inst.get("estimatedKey") or ""),
                     )
-                    res = ctx.llama.chat_completion(msgs, max_tokens=640, expected_alternatives=1, direct_mode=True)
+                    res = ctx.llama.chat_completion(msgs, max_tokens=1024, expected_alternatives=1, direct_mode=False)
                     self._send_json(200, res)
                 except (DawError, ProjectError, LlamaError, ValueError) as exc:
                     self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
+                return
+
+            if path == "/api/spellcheck":
+                try:
+                    body = self._read_json_body()
+                    text = str(body.get("text") or "")[:2400]
+                    cursor_word = str(body.get("cursorWord") or "").strip()[:64]
+                    context_before = str(body.get("contextBefore") or "")[-320:]
+                    context_after = str(body.get("contextAfter") or "")[:320]
+                    raw_words = body.get("wordsToCheck")
+                    words_to_check = (
+                        [str(w).strip() for w in raw_words if str(w).strip()][:24]
+                        if isinstance(raw_words, list)
+                        else []
+                    )
+                    cand_vocab = body.get("candidateVocab") if isinstance(body.get("candidateVocab"), list) else None
+                    mode = str(body.get("mode") or ("suggest" if cursor_word else "check")).strip().lower()
+
+                    result = fast_fallback_spellcheck(
+                        cursor_word=cursor_word,
+                        words_to_check=words_to_check,
+                        candidate_vocab=cand_vocab,
+                    )
+                    should_query_ai = bool(
+                        (mode == "suggest" and cursor_word)
+                        or words_to_check
+                        or result.get("misspelled")
+                    )
+                    if should_query_ai and ctx.llama.is_healthy():
+                        try:
+                            msgs = build_spellcheck_messages(
+                                text=text,
+                                cursor_word=cursor_word,
+                                context_before=context_before,
+                                context_after=context_after,
+                                words_to_check=words_to_check,
+                                mode=mode,
+                            )
+                            ai_res = ctx.llama.chat_completion(
+                                msgs,
+                                max_tokens=220,
+                                temperature=0.15,
+                                timeout=5.5,
+                                expected_alternatives=1,
+                                direct_mode=False,
+                            )
+                            parsed_ai = parse_spellcheck_json(ai_res.get("text") or "")
+                            if parsed_ai:
+                                ai_valid = [str(w).strip() for w in (parsed_ai.get("validWords") or []) if str(w).strip()]
+                                ai_missed_raw = [m for m in (parsed_ai.get("misspelled") or []) if isinstance(m, dict) and m.get("word")]
+                                ai_cursor_sugs = [str(w).strip() for w in (parsed_ai.get("cursorSuggestions") or []) if str(w).strip()]
+                                ai_cursor_auto = parsed_ai.get("cursorAutoCorrect")
+                                if not isinstance(ai_cursor_auto, str) or not ai_cursor_auto.strip():
+                                    ai_cursor_auto = None
+                                else:
+                                    ai_cursor_auto = ai_cursor_auto.strip()
+
+                                # Merge validWords
+                                valid_seen = {w.lower() for w in result["validWords"]}
+                                for w in ai_valid:
+                                    if w.lower() not in valid_seen:
+                                        valid_seen.add(w.lower())
+                                        result["validWords"].append(w)
+
+                                # Merge misspelled entries (AI takes priority on exact best match at index 0)
+                                missed_by_key = {str(m["word"]).lower(): dict(m) for m in result["misspelled"]}
+                                ai_valid_low = {w.lower() for w in ai_valid}
+                                for k in list(missed_by_key.keys()):
+                                    if k in ai_valid_low:
+                                        missed_by_key.pop(k, None)
+                                for item in ai_missed_raw:
+                                    w_str = str(item.get("word") or "").strip()
+                                    if not w_str:
+                                        continue
+                                    sugs = [str(s).strip() for s in (item.get("suggestions") or []) if str(s).strip()]
+                                    prev_entry = missed_by_key.get(w_str.lower())
+                                    merged_sugs: list[str] = []
+                                    seen_s: set[str] = set()
+                                    for s in [*sugs, *((prev_entry or {}).get("suggestions") or [])]:
+                                        if s.lower() not in seen_s:
+                                            seen_s.add(s.lower())
+                                            merged_sugs.append(s)
+                                    auto_val = item.get("autoCorrect")
+                                    auto_clean = auto_val.strip() if isinstance(auto_val, str) and auto_val.strip() else (prev_entry or {}).get("autoCorrect")
+                                    missed_by_key[w_str.lower()] = {
+                                        "word": w_str,
+                                        "autoCorrect": auto_clean,
+                                        "suggestions": merged_sugs[:7],
+                                    }
+                                result["misspelled"] = list(missed_by_key.values())
+
+                                # Merge cursorSuggestions with AI top pick always at index 0
+                                if ai_cursor_sugs:
+                                    merged_cursor: list[str] = []
+                                    seen_c: set[str] = set()
+                                    for s in [*ai_cursor_sugs, *(result.get("cursorSuggestions") or [])]:
+                                        if s.lower() not in seen_c:
+                                            seen_c.add(s.lower())
+                                            merged_cursor.append(s)
+                                    result["cursorSuggestions"] = merged_cursor[:7]
+                                if ai_cursor_auto:
+                                    result["cursorAutoCorrect"] = ai_cursor_auto
+                                elif not result.get("cursorAutoCorrect") and ai_missed_raw and cursor_word:
+                                    for item in ai_missed_raw:
+                                        if str(item.get("word") or "").strip().lower() == cursor_word.lower():
+                                            ac = item.get("autoCorrect")
+                                            if isinstance(ac, str) and ac.strip():
+                                                result["cursorAutoCorrect"] = ac.strip()
+                                                break
+                                result["source"] = "local-llm"
+                                result["model"] = ai_res.get("model")
+                        except Exception:
+                            pass
+
+                    self._send_json(200, result)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -1200,6 +1341,15 @@ def create_handler(ctx: SongwriterAppContext):
                 except ProjectError as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
+            if parsed.path == "/api/lyricists/sync":
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024 * 1024)
+                    lyricists = body.get("lyricists") if isinstance(body.get("lyricists"), list) else []
+                    synced = ctx.store.replace_lyricists(lyricists)
+                    self._send_json(200, {"lyricists": synced})
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
             m_lyr = re.fullmatch(r"/api/lyricists/([A-Za-z0-9_-]+)", parsed.path)
             if m_lyr:
                 try:
@@ -1223,6 +1373,15 @@ def create_handler(ctx: SongwriterAppContext):
                     body = self._read_json_body()
                     updated = ctx.store.update_reference_item(m_lref_put.group(1), body)
                     self._send_json(200, updated)
+                except ProjectError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            if parsed.path == "/api/custom-buttons/sync":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    buttons = body.get("buttons") if isinstance(body.get("buttons"), list) else []
+                    ctx.store.replace_custom_buttons(buttons)
+                    self._send_json(200, {"buttons": ctx.store.list_custom_buttons()})
                 except ProjectError as exc:
                     self._send_json(400, {"error": str(exc)})
                 return

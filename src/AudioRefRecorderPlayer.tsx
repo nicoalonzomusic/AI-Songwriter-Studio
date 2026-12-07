@@ -1213,7 +1213,7 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
                       const srDec = decoded.sampleRate || sampleRateRef.current || 48000;
                       sampleRateRef.current = srDec;
                       const dc = createCaptureDcFilterState();
-                      sanitizeCaptureChunkInPlace(chans, dc, srDec, true);
+                      sanitizeCaptureChunkInPlace(chans, dc, srDec, true, activeModeRef.current === 'screen');
                       const baseSnap = undoStackRef.current[undoStackRef.current.length - 1];
                       const baseRendered = baseSnap?.clips?.length ? renderTimelineToChannels(baseSnap.clips) : null;
                       const spliced = spliceAudioChunks(

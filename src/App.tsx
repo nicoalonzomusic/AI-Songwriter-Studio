@@ -30,7 +30,7 @@ import {
   AudioFilenameMetadata,
   BpmGridDivision,
   DetailedWaveformData,
-  analyzeMonoAudioDsp,
+  analyzeAudioBufferDsp,
   computeBpmGridOriginFromOnsets,
   extractDetailedWaveformFromAudioBuffer,
   formatBarBeatLabel,
@@ -61,6 +61,15 @@ import {
   extractPluginsFromFileList,
 } from './audioPlugins';
 import { StudioDawWorkspace } from './StudioDawWorkspace';
+import { GlobalSpellChecker, GlobalSpellCheckerHandle } from './GlobalSpellChecker';
+import {
+  clearFilePickerPending,
+  loadCloudSessionDraft,
+  markCloudTabAlive,
+  markFilePickerPending,
+  saveCloudSessionDraft,
+  shouldAttemptRecoveryRestore,
+} from './sessionDraftStore';
 
 const MAX_IMAGE_REFERENCES = 24;
 
@@ -202,9 +211,54 @@ interface PreviewLyricSheet {
   lastSelection: { selStart: number; selEnd: number };
 }
 
+interface ArtworkModalLayoutSnapshot {
+  above: ('title' | 'filename' | 'description')[];
+  below: ('title' | 'filename' | 'description')[];
+}
+
 interface PreviewHistorySnapshot {
   sheets: PreviewLyricSheet[];
   activeSheetId: string;
+  sharedSheetHeight: number | null;
+  fullscreenSheetWidths: Record<string, number>;
+  fullscreenSheetHeight: number | null;
+  preview: typeof INITIAL_PREVIEW;
+  titleDraft: string;
+  manualBpmDraft: string;
+  manualKeyDraft: string;
+  bpmSource: 'auto' | 'manual' | null;
+  keySource: 'auto' | 'manual' | null;
+  defaultAiButtons: DefaultAiButtonState[];
+  customButtons: PreviewCustomButton[];
+  activeMode: CoWriterMode;
+  lyricists: PreviewLyricist[];
+  activeLyricistIds: string[];
+  mainAudioFile: File | null;
+  audioUrl: string | null;
+  audioName: string;
+  duration: number;
+  detectedBpm: number | null;
+  detectedKey: string;
+  detectedInstVibe: string;
+  mainInstUserLockedVibe: boolean;
+  mainInstNotes: string;
+  mainInstMeta: AudioFilenameMetadata | null;
+  mainInstDetectedLyrics: string;
+  mainInstWaveformPeaks: number[];
+  mainInstWaveformData: DetailedWaveformData | null;
+  mainInstGridOriginSec: number;
+  isManualGridOrigin: boolean;
+  mainAudioCompact: { audioBase64: string; audioMimeType: string } | null;
+  mainMarkers: MainInstrumentalMarker[];
+  bpmGridActive: boolean;
+  bpmGridDivision: BpmGridDivision;
+  loopActive: boolean;
+  audioRefs: PreviewAudioRef[];
+  refRecorderSessions: Record<string, RecorderSessionState>;
+  audioRefPluginSlotsMap: Record<string, AudioPluginSlotState[]>;
+  imageRefs: PreviewImageRef[];
+  activeImageIndex: number;
+  artworkModalLayout: ArtworkModalLayoutSnapshot;
 }
 
 function clonePreviewSheets(items: PreviewLyricSheet[]): PreviewLyricSheet[] {
@@ -214,6 +268,61 @@ function clonePreviewSheets(items: PreviewLyricSheet[]): PreviewLyricSheet[] {
     lockedLines: [...s.lockedLines],
     lastSelection: { ...s.lastSelection },
   }));
+}
+
+function cloneDefaultAiButtonsList(items: DefaultAiButtonState[]): DefaultAiButtonState[] {
+  return items.map((b) => ({
+    ...b,
+    history: Array.isArray(b.history) ? b.history.map((h) => ({ ...h })) : [],
+  }));
+}
+
+function cloneCustomButtonsList(items: PreviewCustomButton[]): PreviewCustomButton[] {
+  return items.map((b) => ({
+    ...b,
+    history: Array.isArray(b.history) ? b.history.map((h) => ({ ...h })) : [],
+  }));
+}
+
+function cloneLyricistsList(items: PreviewLyricist[]): PreviewLyricist[] {
+  return items.map((l) => ({
+    ...l,
+    referenceLyrics: Array.isArray(l.referenceLyrics)
+      ? l.referenceLyrics.map((r) => ({ ...r }))
+      : [],
+  }));
+}
+
+function cloneMainMarkersList(items: MainInstrumentalMarker[]): MainInstrumentalMarker[] {
+  return items.map((m) => ({ ...m }));
+}
+
+function cloneAudioRefsList(items: PreviewAudioRef[]): PreviewAudioRef[] {
+  return items.map((r) => ({ ...r }));
+}
+
+function cloneImageRefsList(items: PreviewImageRef[]): PreviewImageRef[] {
+  return items.map((img) => ({
+    ...img,
+    regionNotes: { ...img.regionNotes },
+    crop: { ...img.crop },
+  }));
+}
+
+function clonePluginSlotsMap(
+  map: Record<string, AudioPluginSlotState[]>
+): Record<string, AudioPluginSlotState[]> {
+  const out: Record<string, AudioPluginSlotState[]> = {};
+  for (const [k, slots] of Object.entries(map || {})) {
+    out[k] = Array.isArray(slots)
+      ? slots.map((s) => ({
+          ...s,
+          params: { ...(s.params || {}) },
+          plugin: s.plugin ? { ...s.plugin } : null,
+        }))
+      : [];
+  }
+  return out;
 }
 
 function sanitizeExportFilename(name: string, fallback = 'Untitled Song'): string {
@@ -769,39 +878,7 @@ function isPreviewAudioFile(file: File): boolean {
 }
 
 function analyzeAudioBufferFast(decoded: AudioBuffer | null, file: File): PreviewAudioAnalysis {
-  if (!decoded) {
-    return {
-      estimatedBpm: null,
-      bpmConfidence: 0,
-      bpmCandidates: [],
-      estimatedKey: '',
-      keyConfidence: 0,
-      vibeSummary: `Uploaded reference (${file.name})`,
-    };
-  }
-  const sr = decoded.sampleRate || 44100;
-  const channels = decoded.numberOfChannels || 1;
-  const total = decoded.length;
-  const dur = decoded.duration || 0;
-  if (total < 1024) {
-    return {
-      estimatedBpm: null,
-      bpmConfidence: 0,
-      bpmCandidates: [],
-      estimatedKey: '',
-      keyConfidence: 0,
-      vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)`,
-    };
-  }
-  const c0 = decoded.getChannelData(0);
-  const c1 = channels > 1 ? decoded.getChannelData(1) : null;
-  const mono = new Float32Array(total);
-  if (c1) {
-    for (let i = 0; i < total; i++) mono[i] = (c0[i] + c1[i]) * 0.5;
-  } else {
-    mono.set(c0);
-  }
-  const res = analyzeMonoAudioDsp(mono, sr, channels, dur);
+  const res = analyzeAudioBufferDsp(decoded, file);
   return {
     estimatedBpm: res.estimatedBpm,
     bpmConfidence: res.bpmConfidence,
@@ -1189,11 +1266,30 @@ export default function App() {
   const [activeSheetId, setActiveSheetId] = useState<string>('sheet-1');
   const [undoStack, setUndoStack] = useState<PreviewHistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<PreviewHistorySnapshot[]>([]);
+  const undoStackRef = useRef<PreviewHistorySnapshot[]>([]);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef<PreviewHistorySnapshot[]>([]);
+  redoStackRef.current = redoStack;
+  const mediaBlobUrlsRef = useRef<Set<string>>(new Set());
+  const trackMediaBlobUrl = (url: string | null | undefined) => {
+    if (url && url.startsWith('blob:')) {
+      mediaBlobUrlsRef.current.add(url);
+    }
+    return url;
+  };
   const [draggingSwapSheetId, setDraggingSwapSheetId] = useState<string | null>(null);
-  const sheetSwapDragRef = useRef<{ dragging: boolean; sheetId: string | null; startX: number }>({
+  const sheetSwapDragRef = useRef<{
+    dragging: boolean;
+    sheetId: string | null;
+    startX: number;
+    startSnap: PreviewHistorySnapshot | null;
+    moved: boolean;
+  }>({
     dragging: false,
     sheetId: null,
     startX: 0,
+    startSnap: null,
+    moved: false,
   });
   const sheetResizeRef = useRef<{
     resizing: boolean;
@@ -1202,6 +1298,8 @@ export default function App() {
     startY: number;
     startWidth: number;
     startHeight: number;
+    startSnap: PreviewHistorySnapshot | null;
+    moved: boolean;
   }>({
     resizing: false,
     sheetId: null,
@@ -1209,6 +1307,8 @@ export default function App() {
     startY: 0,
     startWidth: 760,
     startHeight: 420,
+    startSnap: null,
+    moved: false,
   });
   const [resizingSheetId, setResizingSheetId] = useState<string | null>(null);
   const [sharedSheetHeight, setSharedSheetHeight] = useState<number | null>(null);
@@ -1457,6 +1557,8 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
+    clientX: number;
+    clientY: number;
     sheetId: string;
     hasSelection: boolean;
     selStart: number;
@@ -1465,6 +1567,20 @@ export default function App() {
     priorContext?: string;
   } | null>(null);
   const [internalClipboard, setInternalClipboard] = useState<string>('');
+  const spellCheckerRef = useRef<GlobalSpellCheckerHandle | null>(null);
+  const [spellCheckEnabled, setSpellCheckEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('ai_songwriter_spellcheck_enabled_v1') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleSpellCheck = useCallback((next: boolean) => {
+    setSpellCheckEnabled(next);
+    try {
+      window.localStorage.setItem('ai_songwriter_spellcheck_enabled_v1', next ? 'true' : 'false');
+    } catch {}
+  }, []);
 
   interface ExportModalItem {
     id: string;
@@ -1570,6 +1686,9 @@ export default function App() {
   audioRefActionModalRef.current = audioRefActionModalRefId;
   const refRecorderSessionsRef = useRef<Record<string, RecorderSessionState>>({});
   const refUploadLabelContainerRef = useRef<HTMLDivElement | null>(null);
+  const mainAudioFileInputRef = useRef<HTMLInputElement | null>(null);
+  const refAudioPickerWrapRef = useRef<HTMLSpanElement | null>(null);
+  const recoveryCheckedRef = useRef<boolean>(false);
   const [audioRefFullscreenId, setAudioRefFullscreenId] = useState<string | null>(null);
   const [audioRefPluginSlotsMap, setAudioRefPluginSlotsMap] = useState<Record<string, AudioPluginSlotState[]>>({});
   const [osInstalledPlugins, setOsInstalledPlugins] = useState<AudioPluginDescriptor[]>([]);
@@ -1664,6 +1783,7 @@ export default function App() {
   const cycleActiveImage = (delta: number) => {
     const count = imageRefs.length;
     if (count <= 1) return;
+    pushLyricsHistory();
     setActiveImageIndex((idx) => {
       const clamped = Math.max(0, Math.min(count - 1, idx));
       return (clamped + delta + count) % count;
@@ -1745,6 +1865,7 @@ export default function App() {
     startY: number;
     startAbove: ArtworkMetaKey[];
     startBelow: ArtworkMetaKey[];
+    startSnap: PreviewHistorySnapshot | null;
   }>({
     dragging: false,
     moved: false,
@@ -1752,6 +1873,7 @@ export default function App() {
     startY: 0,
     startAbove: [],
     startBelow: ['title', 'filename', 'description'],
+    startSnap: null,
   });
   const artworkCropRef = useRef<{ zoom: number; panX: number; panY: number }>({ zoom: 1, panX: 0, panY: 0 });
   artworkCropRef.current = artworkCrop;
@@ -1765,6 +1887,7 @@ export default function App() {
     startPanY: number;
     boxWidth: number;
     boxHeight: number;
+    startSnap: PreviewHistorySnapshot | null;
   }>({
     dragging: false,
     moved: false,
@@ -1775,6 +1898,7 @@ export default function App() {
     startPanY: 0,
     boxWidth: 240,
     boxHeight: 240,
+    startSnap: null,
   });
 
   const clampArtworkCrop = (zoom: number, panX: number, panY = 0) => {
@@ -1798,13 +1922,325 @@ export default function App() {
     return `Zoomed ${c.zoom.toFixed(2)}x focused on ${region} (panX=${c.panX >= 0 ? '+' : ''}${c.panX.toFixed(3)}, panY=${c.panY >= 0 ? '+' : ''}${c.panY.toFixed(3)})`;
   };
 
+  const latestLyricsRef = useRef<{
+    sheets: PreviewLyricSheet[];
+    activeSheetId: string;
+    sharedSheetHeight: number | null;
+    fullscreenSheetWidths: Record<string, number>;
+    fullscreenSheetHeight: number | null;
+    preview: typeof INITIAL_PREVIEW;
+    titleDraft: string;
+    manualBpmDraft: string;
+    manualKeyDraft: string;
+    bpmSource: 'auto' | 'manual' | null;
+    keySource: 'auto' | 'manual' | null;
+    defaultAiButtons: DefaultAiButtonState[];
+    customButtons: PreviewCustomButton[];
+    activeMode: CoWriterMode;
+    lyricists: PreviewLyricist[];
+    activeLyricistIds: string[];
+    mainAudioFile: File | null;
+    audioUrl: string | null;
+    audioName: string;
+    duration: number;
+    detectedBpm: number | null;
+    detectedKey: string;
+    detectedInstVibe: string;
+    mainInstUserLockedVibe: boolean;
+    mainInstNotes: string;
+    mainInstMeta: AudioFilenameMetadata | null;
+    mainInstDetectedLyrics: string;
+    mainInstWaveformPeaks: number[];
+    mainInstWaveformData: DetailedWaveformData | null;
+    mainInstGridOriginSec: number;
+    isManualGridOrigin: boolean;
+    mainAudioCompact: { audioBase64: string; audioMimeType: string } | null;
+    mainMarkers: MainInstrumentalMarker[];
+    bpmGridActive: boolean;
+    bpmGridDivision: BpmGridDivision;
+    loopActive: boolean;
+    audioRefs: PreviewAudioRef[];
+    refRecorderSessions: Record<string, RecorderSessionState>;
+    audioRefPluginSlotsMap: Record<string, AudioPluginSlotState[]>;
+    imageRefs: PreviewImageRef[];
+    activeImageIndex: number;
+    artworkModalLayout: ArtworkModalLayout;
+    activeTab: string;
+    refRecorderOpen: boolean;
+  }>({
+    sheets,
+    activeSheetId,
+    sharedSheetHeight,
+    fullscreenSheetWidths,
+    fullscreenSheetHeight,
+    preview,
+    titleDraft,
+    manualBpmDraft,
+    manualKeyDraft,
+    bpmSource,
+    keySource,
+    defaultAiButtons,
+    customButtons,
+    activeMode,
+    lyricists,
+    activeLyricistIds,
+    mainAudioFile,
+    audioUrl,
+    audioName,
+    duration,
+    detectedBpm,
+    detectedKey,
+    detectedInstVibe,
+    mainInstUserLockedVibe,
+    mainInstNotes,
+    mainInstMeta,
+    mainInstDetectedLyrics,
+    mainInstWaveformPeaks,
+    mainInstWaveformData,
+    mainInstGridOriginSec,
+    isManualGridOrigin: isManualGridOriginRef.current,
+    mainAudioCompact: mainAudioCompactRef.current,
+    mainMarkers,
+    bpmGridActive,
+    bpmGridDivision,
+    loopActive,
+    audioRefs,
+    refRecorderSessions: refRecorderSessionsRef.current,
+    audioRefPluginSlotsMap,
+    imageRefs,
+    activeImageIndex: safeImageIndex,
+    artworkModalLayout,
+    activeTab,
+    refRecorderOpen,
+  });
+
+  latestLyricsRef.current = {
+    sheets,
+    activeSheetId,
+    sharedSheetHeight,
+    fullscreenSheetWidths,
+    fullscreenSheetHeight,
+    preview,
+    titleDraft,
+    manualBpmDraft,
+    manualKeyDraft,
+    bpmSource,
+    keySource,
+    defaultAiButtons,
+    customButtons,
+    activeMode,
+    lyricists,
+    activeLyricistIds,
+    mainAudioFile,
+    audioUrl,
+    audioName,
+    duration,
+    detectedBpm,
+    detectedKey,
+    detectedInstVibe,
+    mainInstUserLockedVibe,
+    mainInstNotes,
+    mainInstMeta,
+    mainInstDetectedLyrics,
+    mainInstWaveformPeaks,
+    mainInstWaveformData,
+    mainInstGridOriginSec,
+    isManualGridOrigin: isManualGridOriginRef.current,
+    mainAudioCompact: mainAudioCompactRef.current,
+    mainMarkers,
+    bpmGridActive,
+    bpmGridDivision,
+    loopActive,
+    audioRefs,
+    refRecorderSessions: refRecorderSessionsRef.current,
+    audioRefPluginSlotsMap,
+    imageRefs,
+    activeImageIndex: safeImageIndex,
+    artworkModalLayout,
+    activeTab,
+    refRecorderOpen,
+  };
+
+  const captureLyricsSnapshot = (
+    overrides?: Partial<PreviewHistorySnapshot>
+  ): PreviewHistorySnapshot => {
+    const s = latestLyricsRef.current;
+    return {
+      sheets: clonePreviewSheets(overrides?.sheets ?? s.sheets),
+      activeSheetId: overrides?.activeSheetId ?? s.activeSheetId,
+      sharedSheetHeight: overrides?.sharedSheetHeight !== undefined ? overrides.sharedSheetHeight : s.sharedSheetHeight,
+      fullscreenSheetWidths: { ...(overrides?.fullscreenSheetWidths ?? s.fullscreenSheetWidths) },
+      fullscreenSheetHeight:
+        overrides?.fullscreenSheetHeight !== undefined ? overrides.fullscreenSheetHeight : s.fullscreenSheetHeight,
+      preview: { ...(overrides?.preview ?? s.preview), lockedLines: [...(overrides?.preview ?? s.preview).lockedLines] },
+      titleDraft: overrides?.titleDraft !== undefined ? overrides.titleDraft : s.titleDraft,
+      manualBpmDraft: overrides?.manualBpmDraft !== undefined ? overrides.manualBpmDraft : s.manualBpmDraft,
+      manualKeyDraft: overrides?.manualKeyDraft !== undefined ? overrides.manualKeyDraft : s.manualKeyDraft,
+      bpmSource: overrides?.bpmSource !== undefined ? overrides.bpmSource : s.bpmSource,
+      keySource: overrides?.keySource !== undefined ? overrides.keySource : s.keySource,
+      defaultAiButtons: cloneDefaultAiButtonsList(overrides?.defaultAiButtons ?? s.defaultAiButtons),
+      customButtons: cloneCustomButtonsList(overrides?.customButtons ?? s.customButtons),
+      activeMode: overrides?.activeMode ?? s.activeMode,
+      lyricists: cloneLyricistsList(overrides?.lyricists ?? s.lyricists),
+      activeLyricistIds: [...(overrides?.activeLyricistIds ?? s.activeLyricistIds)],
+      mainAudioFile: overrides?.mainAudioFile !== undefined ? overrides.mainAudioFile : s.mainAudioFile,
+      audioUrl: overrides?.audioUrl !== undefined ? overrides.audioUrl : s.audioUrl,
+      audioName: overrides?.audioName ?? s.audioName,
+      duration: overrides?.duration ?? s.duration,
+      detectedBpm: overrides?.detectedBpm !== undefined ? overrides.detectedBpm : s.detectedBpm,
+      detectedKey: overrides?.detectedKey ?? s.detectedKey,
+      detectedInstVibe: overrides?.detectedInstVibe ?? s.detectedInstVibe,
+      mainInstUserLockedVibe: overrides?.mainInstUserLockedVibe ?? s.mainInstUserLockedVibe,
+      mainInstNotes: overrides?.mainInstNotes ?? s.mainInstNotes,
+      mainInstMeta: overrides?.mainInstMeta !== undefined ? (overrides.mainInstMeta ? { ...overrides.mainInstMeta } : null) : s.mainInstMeta ? { ...s.mainInstMeta } : null,
+      mainInstDetectedLyrics: overrides?.mainInstDetectedLyrics ?? s.mainInstDetectedLyrics,
+      mainInstWaveformPeaks: overrides?.mainInstWaveformPeaks ?? s.mainInstWaveformPeaks,
+      mainInstWaveformData:
+        overrides?.mainInstWaveformData !== undefined ? overrides.mainInstWaveformData : s.mainInstWaveformData,
+      mainInstGridOriginSec: overrides?.mainInstGridOriginSec ?? s.mainInstGridOriginSec,
+      isManualGridOrigin: overrides?.isManualGridOrigin ?? s.isManualGridOrigin,
+      mainAudioCompact:
+        overrides?.mainAudioCompact !== undefined
+          ? overrides.mainAudioCompact
+            ? { ...overrides.mainAudioCompact }
+            : null
+          : s.mainAudioCompact
+          ? { ...s.mainAudioCompact }
+          : null,
+      mainMarkers: cloneMainMarkersList(overrides?.mainMarkers ?? s.mainMarkers),
+      bpmGridActive: overrides?.bpmGridActive ?? s.bpmGridActive,
+      bpmGridDivision: overrides?.bpmGridDivision ?? s.bpmGridDivision,
+      loopActive: overrides?.loopActive ?? s.loopActive,
+      audioRefs: cloneAudioRefsList(overrides?.audioRefs ?? s.audioRefs),
+      refRecorderSessions: { ...(overrides?.refRecorderSessions ?? s.refRecorderSessions) },
+      audioRefPluginSlotsMap: clonePluginSlotsMap(overrides?.audioRefPluginSlotsMap ?? s.audioRefPluginSlotsMap),
+      imageRefs: cloneImageRefsList(overrides?.imageRefs ?? s.imageRefs),
+      activeImageIndex: overrides?.activeImageIndex ?? s.activeImageIndex,
+      artworkModalLayout: {
+        above: [...(overrides?.artworkModalLayout?.above ?? s.artworkModalLayout.above)],
+        below: [...(overrides?.artworkModalLayout?.below ?? s.artworkModalLayout.below)],
+      },
+    };
+  };
+
+  const artworkGestureBaselineRef = useRef<{ timer: number | null; snap: PreviewHistorySnapshot | null }>({
+    timer: null,
+    snap: null,
+  });
+  const markerGestureBaselineRef = useRef<{ timer: number | null; snap: PreviewHistorySnapshot | null }>({
+    timer: null,
+    snap: null,
+  });
+
+  const cancelPendingGestureBaselines = () => {
+    if (artworkGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(artworkGestureBaselineRef.current.timer);
+      artworkGestureBaselineRef.current.timer = null;
+    }
+    artworkGestureBaselineRef.current.snap = null;
+    if (markerGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(markerGestureBaselineRef.current.timer);
+      markerGestureBaselineRef.current.timer = null;
+    }
+    markerGestureBaselineRef.current.snap = null;
+  };
+
+  const commitPendingGestureBaselines = () => {
+    const out: PreviewHistorySnapshot[] = [];
+    if (artworkGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(artworkGestureBaselineRef.current.timer);
+      artworkGestureBaselineRef.current.timer = null;
+    }
+    if (artworkGestureBaselineRef.current.snap) {
+      out.push(artworkGestureBaselineRef.current.snap);
+      artworkGestureBaselineRef.current.snap = null;
+    }
+    if (markerGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(markerGestureBaselineRef.current.timer);
+      markerGestureBaselineRef.current.timer = null;
+    }
+    if (markerGestureBaselineRef.current.snap) {
+      out.push(markerGestureBaselineRef.current.snap);
+      markerGestureBaselineRef.current.snap = null;
+    }
+    return out;
+  };
+
+  const pushLyricsHistory = (baselineSnap?: PreviewHistorySnapshot) => {
+    const flushed = commitPendingGestureBaselines();
+    const targetSnap = baselineSnap ?? captureLyricsSnapshot();
+    setUndoStack((prev) => {
+      const merged = [...prev, ...flushed, targetSnap].slice(-50);
+      undoStackRef.current = merged;
+      return merged;
+    });
+    redoStackRef.current = [];
+    setRedoStack([]);
+  };
+
+  const pushLyricsHistoryRef = useRef(pushLyricsHistory);
+  pushLyricsHistoryRef.current = pushLyricsHistory;
+  const captureLyricsSnapshotRef = useRef(captureLyricsSnapshot);
+  captureLyricsSnapshotRef.current = captureLyricsSnapshot;
+
+  const scheduleArtworkGestureUndo = (prevSnap?: PreviewHistorySnapshot) => {
+    if (!artworkGestureBaselineRef.current.snap) {
+      artworkGestureBaselineRef.current.snap = prevSnap ?? captureLyricsSnapshot();
+    }
+    if (artworkGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(artworkGestureBaselineRef.current.timer);
+    }
+    artworkGestureBaselineRef.current.timer = window.setTimeout(() => {
+      const snap = artworkGestureBaselineRef.current.snap;
+      artworkGestureBaselineRef.current.timer = null;
+      artworkGestureBaselineRef.current.snap = null;
+      if (snap) {
+        setUndoStack((prev) => {
+          const next = [...prev, snap].slice(-50);
+          undoStackRef.current = next;
+          return next;
+        });
+        redoStackRef.current = [];
+        setRedoStack([]);
+      }
+    }, 450);
+  };
+  const scheduleArtworkGestureUndoRef = useRef(scheduleArtworkGestureUndo);
+  scheduleArtworkGestureUndoRef.current = scheduleArtworkGestureUndo;
+
+  const scheduleMarkerGestureUndo = (prevSnap?: PreviewHistorySnapshot) => {
+    if (!markerGestureBaselineRef.current.snap) {
+      markerGestureBaselineRef.current.snap = prevSnap ?? captureLyricsSnapshot();
+    }
+    if (markerGestureBaselineRef.current.timer !== null) {
+      window.clearTimeout(markerGestureBaselineRef.current.timer);
+    }
+    markerGestureBaselineRef.current.timer = window.setTimeout(() => {
+      const snap = markerGestureBaselineRef.current.snap;
+      markerGestureBaselineRef.current.timer = null;
+      markerGestureBaselineRef.current.snap = null;
+      if (snap) {
+        setUndoStack((prev) => {
+          const next = [...prev, snap].slice(-50);
+          undoStackRef.current = next;
+          return next;
+        });
+        redoStackRef.current = [];
+        setRedoStack([]);
+      }
+    }, 380);
+  };
+
   const applyArtworkWheelZoom = (deltaY: number) => {
     if (!Number.isFinite(deltaY) || deltaY === 0) return;
     const cur = artworkCropRef.current;
     const step = Math.min(0.35, Math.max(0.08, Math.abs(deltaY) * 0.0015));
     const candidateZoom = deltaY < 0 ? cur.zoom * (1 + step) : cur.zoom / (1 + step);
     const nextZoom = deltaY > 0 && candidateZoom <= 1.03 ? 1 : candidateZoom;
-    setArtworkCrop(clampArtworkCrop(nextZoom, cur.panX, cur.panY));
+    const clamped = clampArtworkCrop(nextZoom, cur.panX, cur.panY);
+    if (clamped.zoom === cur.zoom && clamped.panX === cur.panX && clamped.panY === cur.panY) return;
+    scheduleArtworkGestureUndoRef.current();
+    setArtworkCrop(clamped);
   };
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -1835,9 +2271,15 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      cancelPendingGestureBaselines();
+      for (const blobUrl of mediaBlobUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {}
+      }
+      mediaBlobUrlsRef.current.clear();
     };
-  }, [audioUrl]);
+  }, []);
 
   useEffect(() => {
     if (!isPlaying || gaplessLoopRef.current.playing) return;
@@ -1967,6 +2409,279 @@ export default function App() {
     });
     return () => cancelAnimationFrame(raf);
   }, [setupOpen]);
+
+  const setupOpenRef = useRef<boolean>(setupOpen);
+  setupOpenRef.current = setupOpen;
+
+  const isConstrainedMemoryBrowser = () => {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    const dm = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+    return /Android|Mobile|Samsung/i.test(ua) || (typeof dm === 'number' && dm > 0 && dm <= 4);
+  };
+
+  const flushCloudRecoveryDraft = useCallback(async () => {
+    try {
+      const snap = latestLyricsRef.current;
+      await saveCloudSessionDraft({
+        savedAt: Date.now(),
+        titleDraft: snap.titleDraft,
+        preview: {
+          title: snap.preview.title,
+          subject: snap.preview.subject,
+          perspective: snap.preview.perspective,
+          emotionalDirection: snap.preview.emotionalDirection,
+          manualBpm: snap.preview.manualBpm,
+          manualKey: snap.preview.manualKey,
+        },
+        manualBpmDraft: snap.manualBpmDraft,
+        manualKeyDraft: snap.manualKeyDraft,
+        bpmSource: snap.bpmSource,
+        keySource: snap.keySource,
+        setupOpen: setupOpenRef.current,
+        activeTab: snap.activeTab,
+        sheets: snap.sheets,
+        activeSheetId: snap.activeSheetId,
+        mainAudioBlob: snap.mainAudioFile,
+        mainAudioName: snap.mainAudioFile ? snap.audioName : '',
+        mainAudioType: snap.mainAudioFile?.type || '',
+        mainInstNotes: snap.mainInstNotes,
+        mainInstVibe: snap.detectedInstVibe,
+        mainInstUserLockedVibe: snap.mainInstUserLockedVibe,
+        mainInstGridOriginSec: snap.mainInstGridOriginSec,
+        bpmGridActive: snap.bpmGridActive,
+        bpmGridDivision: snap.bpmGridDivision,
+        mainMarkers: snap.mainMarkers,
+        audioRefs: snap.audioRefs.map((r) => ({
+          id: r.id,
+          name: r.name,
+          blob: r.file || null,
+          type: r.file?.type || '',
+          vibeSummary: r.vibeSummary,
+          userLockedVibe: r.userLockedVibe,
+          userClearedVibe: r.userClearedVibe,
+          estimatedBpm: r.estimatedBpm ?? null,
+          estimatedKey: r.estimatedKey || '',
+          lyricsText: r.lyricsText || '',
+          detectedLyrics: r.detectedLyrics,
+        })),
+        imageRefs: snap.imageRefs.map((im) => ({
+          id: im.id,
+          name: im.name,
+          blob: im.file || null,
+          type: im.file?.type || im.mimeType || '',
+          description: im.description,
+          dimensionsText: im.dimensionsText,
+          width: im.width,
+          height: im.height,
+          regionNotes: im.regionNotes,
+          vibeSummary: im.vibeSummary,
+          userLockedDescription: im.userLockedDescription,
+          crop: im.crop,
+        })),
+        activeImageIndex: snap.activeImageIndex,
+      });
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (recoveryCheckedRef.current) return;
+    recoveryCheckedRef.current = true;
+    const shouldRestore = shouldAttemptRecoveryRestore();
+    markCloudTabAlive();
+    if (!shouldRestore) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const draft = await loadCloudSessionDraft();
+        clearFilePickerPending();
+        if (cancelled || !draft) return;
+        const cur = latestLyricsRef.current;
+        const isFreshSession =
+          !cur.mainAudioFile &&
+          cur.audioRefs.length === 0 &&
+          cur.imageRefs.length === 0 &&
+          !cur.titleDraft &&
+          cur.sheets.length <= 2 &&
+          (cur.sheets[0]?.lyricsText || '') === INITIAL_PREVIEW.lyricsText;
+        if (!isFreshSession) return;
+
+        if (typeof draft.setupOpen === 'boolean') setSetupOpen(draft.setupOpen);
+        if (typeof draft.activeTab === 'string' && ['preview', 'studio', 'setup', 'tests', 'files'].includes(draft.activeTab)) {
+          setActiveTab(draft.activeTab as MainTab);
+        }
+        if (draft.preview) {
+          setPreview((prev) => ({
+            ...prev,
+            title: draft.preview.title ?? prev.title,
+            subject: draft.preview.subject ?? prev.subject,
+            perspective: draft.preview.perspective ?? prev.perspective,
+            emotionalDirection: draft.preview.emotionalDirection ?? prev.emotionalDirection,
+            manualBpm: draft.preview.manualBpm ?? prev.manualBpm,
+            manualKey: draft.preview.manualKey ?? prev.manualKey,
+          }));
+        }
+        if (typeof draft.titleDraft === 'string') setTitleDraft(draft.titleDraft);
+        if (typeof draft.manualBpmDraft === 'string') setManualBpmDraft(draft.manualBpmDraft);
+        if (typeof draft.manualKeyDraft === 'string') setManualKeyDraft(draft.manualKeyDraft);
+        if (draft.bpmSource === 'auto' || draft.bpmSource === 'manual' || draft.bpmSource === null) setBpmSource(draft.bpmSource);
+        if (draft.keySource === 'auto' || draft.keySource === 'manual' || draft.keySource === null) setKeySource(draft.keySource);
+        if (Array.isArray(draft.sheets) && draft.sheets.length > 0) {
+          setSheets(draft.sheets as PreviewLyricSheet[]);
+          if (draft.activeSheetId) setActiveSheetId(draft.activeSheetId);
+        }
+
+        if (draft.mainAudioBlob && draft.mainAudioName) {
+          const restoredFile =
+            draft.mainAudioBlob instanceof File
+              ? draft.mainAudioBlob
+              : new File([draft.mainAudioBlob], draft.mainAudioName, { type: draft.mainAudioType || 'audio/mpeg' });
+          const nextUrl = trackMediaBlobUrl(URL.createObjectURL(restoredFile)) || URL.createObjectURL(restoredFile);
+          const fnMeta = parseAudioFilenameMetadata(restoredFile.name);
+          setMainAudioFile(restoredFile);
+          setAudioUrl(nextUrl);
+          setAudioName(restoredFile.name);
+          setMainInstMeta(fnMeta);
+          if (typeof draft.mainInstNotes === 'string') setMainInstNotes(draft.mainInstNotes);
+          if (typeof draft.mainInstVibe === 'string') setDetectedInstVibe(draft.mainInstVibe);
+          if (typeof draft.mainInstUserLockedVibe === 'boolean') setMainInstUserLockedVibe(draft.mainInstUserLockedVibe);
+          if (typeof draft.mainInstGridOriginSec === 'number') setMainInstGridOriginSec(draft.mainInstGridOriginSec);
+          if (typeof draft.bpmGridActive === 'boolean') setBpmGridActive(draft.bpmGridActive);
+          if (draft.bpmGridDivision) setBpmGridDivision(draft.bpmGridDivision as BpmGridDivision);
+          if (Array.isArray(draft.mainMarkers)) setMainMarkers(draft.mainMarkers as MainInstrumentalMarker[]);
+          const maxChCap = isConstrainedMemoryBrowser() ? 4_000_000 : 12_000_000;
+          decodeAudioFileOnce(restoredFile).then((dec) => {
+            if (cancelled || !dec) return;
+            const dw = extractDetailedWaveformFromAudioBuffer(dec, 480, fnMeta.bpm, {
+              skipOnsetGrid: false,
+              maxChannelSamples: maxChCap,
+            });
+            setMainInstWaveformData(dw);
+            setMainInstWaveformPeaks(Array.from(dw.peaksL));
+            if (dw.durationSec > 0) setDuration((d) => (d > 0 ? d : dw.durationSec));
+          });
+        }
+
+        if (Array.isArray(draft.audioRefs) && draft.audioRefs.length > 0) {
+          const restoredRefs: PreviewAudioRef[] = [];
+          for (const ar of draft.audioRefs) {
+            if (!ar.blob) continue;
+            const rf = ar.blob instanceof File ? ar.blob : new File([ar.blob], ar.name, { type: ar.type || 'audio/mpeg' });
+            const rUrl = trackMediaBlobUrl(URL.createObjectURL(rf)) || URL.createObjectURL(rf);
+            restoredRefs.push({
+              id: ar.id,
+              name: ar.name,
+              url: rUrl,
+              file: rf,
+              vibeSummary: ar.vibeSummary || '',
+              userLockedVibe: ar.userLockedVibe,
+              userClearedVibe: ar.userClearedVibe,
+              estimatedBpm: ar.estimatedBpm ?? null,
+              estimatedKey: ar.estimatedKey || '',
+              lyricsText: ar.lyricsText || '',
+              detectedLyrics: ar.detectedLyrics || '',
+              aiAnalyzing: false,
+              waveformPeaks: [],
+              waveformData: null,
+              currentTime: 0,
+              duration: 0,
+            });
+          }
+          if (restoredRefs.length > 0 && !cancelled) {
+            setAudioRefs(restoredRefs);
+            const refChCap = isConstrainedMemoryBrowser() ? 1_800_000 : 6_000_000;
+            for (const rr of restoredRefs) {
+              if (cancelled || !rr.file) continue;
+              const dec = await decodeAudioFileOnce(rr.file);
+              if (cancelled || !dec) continue;
+              const dw = extractDetailedWaveformFromAudioBuffer(dec, 200, rr.estimatedBpm, {
+                skipOnsetGrid: true,
+                maxChannelSamples: refChCap,
+              });
+              setAudioRefs((prev) =>
+                prev.map((item) =>
+                  item.id === rr.id
+                    ? { ...item, waveformPeaks: Array.from(dw.peaksL), waveformData: dw, duration: dw.durationSec || item.duration }
+                    : item
+                )
+              );
+            }
+          }
+        }
+
+        if (Array.isArray(draft.imageRefs) && draft.imageRefs.length > 0 && !cancelled) {
+          const restoredImgs: PreviewImageRef[] = [];
+          for (const ir of draft.imageRefs) {
+            if (!ir.blob) continue;
+            const imf = ir.blob instanceof File ? ir.blob : new File([ir.blob], ir.name, { type: ir.type || 'image/jpeg' });
+            const imUrl = trackMediaBlobUrl(URL.createObjectURL(imf)) || URL.createObjectURL(imf);
+            restoredImgs.push({
+              id: ir.id,
+              name: ir.name,
+              url: imUrl,
+              file: imf,
+              description: ir.description || '',
+              dimensionsText: ir.dimensionsText || '',
+              width: ir.width || 0,
+              height: ir.height || 0,
+              regionNotes: ir.regionNotes || {},
+              vibeSummary: ir.vibeSummary || '',
+              userLockedDescription: Boolean(ir.userLockedDescription),
+              crop: ir.crop || { zoom: 1, panX: 0, panY: 0 },
+              aiAnalyzing: false,
+            });
+          }
+          if (restoredImgs.length > 0 && !cancelled) {
+            setImageRefs(restoredImgs);
+            if (typeof draft.activeImageIndex === 'number') setActiveImageIndex(draft.activeImageIndex);
+          }
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void flushCloudRecoveryDraft();
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    flushCloudRecoveryDraft,
+    titleDraft,
+    preview,
+    manualBpmDraft,
+    manualKeyDraft,
+    sheets,
+    activeSheetId,
+    mainAudioFile,
+    mainInstNotes,
+    mainMarkers,
+    audioRefs,
+    imageRefs,
+    activeImageIndex,
+    setupOpen,
+    activeTab,
+  ]);
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushCloudRecoveryDraft();
+      }
+    };
+    const onPageHide = () => {
+      void flushCloudRecoveryDraft();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [flushCloudRecoveryDraft]);
 
   const syncDockScroll = () => {
     const row = dockChipsRowRef.current;
@@ -2105,7 +2820,10 @@ export default function App() {
   const closePreviewModalRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    const closeMenu = () => setContextMenu(null);
+    const closeMenu = () => {
+      setContextMenu(null);
+      spellCheckerRef.current?.closeAllMenus();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (editingMarkerId) {
@@ -2136,9 +2854,32 @@ export default function App() {
           setLyricsPreviewFullscreen(false);
         }
         setContextMenu(null);
+        spellCheckerRef.current?.closeAllMenus();
         setArtworkModalOpen(false);
         closePreviewModalRef.current();
         return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lowerKey = String(e.key || '').toLowerCase();
+        if (lowerKey === 'z' || lowerKey === 'y') {
+          if (latestLyricsRef.current.activeTab === 'preview' && !latestLyricsRef.current.refRecorderOpen) {
+            const active = document.activeElement as HTMLElement | null;
+            const tag = String(active?.tagName || '').toUpperCase();
+            const isSheetEditor =
+              tag === 'TEXTAREA' &&
+              Object.values(sheetTextareaRefs.current).some((node) => node === active);
+            if ((tag !== 'INPUT' && tag !== 'TEXTAREA' && !active?.isContentEditable) || isSheetEditor) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (lowerKey === 'y' || e.shiftKey) {
+                handleRedoRef.current();
+              } else {
+                handleUndoRef.current();
+              }
+              return;
+            }
+          }
+        }
       }
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const active = document.activeElement as HTMLElement | null;
@@ -2153,7 +2894,11 @@ export default function App() {
             const step = 0.06;
             const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
             const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
-            setArtworkCrop(clampArtworkCrop(cur.zoom, cur.panX + dx, cur.panY + dy));
+            const clamped = clampArtworkCrop(cur.zoom, cur.panX + dx, cur.panY + dy);
+            if (clamped.panX !== cur.panX || clamped.panY !== cur.panY) {
+              scheduleArtworkGestureUndoRef.current();
+              setArtworkCrop(clamped);
+            }
           }
         }
       }
@@ -2306,6 +3051,7 @@ export default function App() {
             }
           }
           if (targetIdx !== -1 && targetIdx !== dragIdx) {
+            sheetSwapDragRef.current.moved = true;
             const targetId = visible[targetIdx].id;
             setSheets((prev) => {
               const aIdx = prev.findIndex((s) => s.id === dragId);
@@ -2329,6 +3075,7 @@ export default function App() {
         const dx = clientX - sheetResizeRef.current.startX;
         const dy = clientY - sheetResizeRef.current.startY;
         if (Math.abs(dx) >= 1) {
+          sheetResizeRef.current.moved = true;
           const nextW = Math.round(Math.max(160, Math.min(maxSheetW, sheetResizeRef.current.startWidth + dx)));
           if (isFs) {
             setFullscreenSheetWidths((prev) => ({ ...prev, [targetId]: nextW }));
@@ -2337,6 +3084,7 @@ export default function App() {
           }
         }
         if (Math.abs(dy) >= 2) {
+          sheetResizeRef.current.moved = true;
           const nextH = Math.round(Math.max(150, Math.min(1200, sheetResizeRef.current.startHeight + dy)));
           if (isFs) {
             setFullscreenSheetHeight(nextH);
@@ -2376,6 +3124,7 @@ export default function App() {
     const onEnd = () => {
       if (metaReorderRef.current.dragging) {
         const wasMoved = metaReorderRef.current.moved;
+        const startSnap = metaReorderRef.current.startSnap;
         metaReorderRef.current = {
           dragging: false,
           moved: false,
@@ -2383,8 +3132,18 @@ export default function App() {
           startY: 0,
           startAbove: [],
           startBelow: ['title', 'filename', 'description'],
+          startSnap: null,
         };
         setDraggingMetaKey(null);
+        if (wasMoved && startSnap) {
+          const curLayout = artworkModalLayoutRef.current;
+          if (
+            curLayout.above.join(',') !== startSnap.artworkModalLayout.above.join(',') ||
+            curLayout.below.join(',') !== startSnap.artworkModalLayout.below.join(',')
+          ) {
+            pushLyricsHistoryRef.current(startSnap);
+          }
+        }
         if (wasMoved) {
           setTimeout(() => {
             suppressModalMetaClickRef.current = false;
@@ -2406,9 +3165,14 @@ export default function App() {
       }
       if (artworkDragRef.current.dragging) {
         const wasMoved = artworkDragRef.current.moved;
+        const startSnap = artworkDragRef.current.startSnap;
         artworkDragRef.current.dragging = false;
         artworkDragRef.current.moved = false;
+        artworkDragRef.current.startSnap = null;
         setIsDraggingArtwork(false);
+        if (wasMoved && startSnap && artworkCropRef.current.zoom > 1) {
+          pushLyricsHistoryRef.current(startSnap);
+        }
         if (wasMoved) {
           setTimeout(() => {
             artworkDragRef.current.suppressClick = false;
@@ -2422,14 +3186,28 @@ export default function App() {
         setIsResizingSetup(false);
       }
       if (sheetSwapDragRef.current.dragging) {
+        const wasMoved = sheetSwapDragRef.current.moved;
+        const startSnap = sheetSwapDragRef.current.startSnap;
         sheetSwapDragRef.current.dragging = false;
         sheetSwapDragRef.current.sheetId = null;
+        sheetSwapDragRef.current.startSnap = null;
+        sheetSwapDragRef.current.moved = false;
         setDraggingSwapSheetId(null);
+        if (wasMoved && startSnap) {
+          pushLyricsHistoryRef.current(startSnap);
+        }
       }
       if (sheetResizeRef.current.resizing) {
+        const wasMoved = sheetResizeRef.current.moved;
+        const startSnap = sheetResizeRef.current.startSnap;
         sheetResizeRef.current.resizing = false;
         sheetResizeRef.current.sheetId = null;
+        sheetResizeRef.current.startSnap = null;
+        sheetResizeRef.current.moved = false;
         setResizingSheetId(null);
+        if (wasMoved && startSnap) {
+          pushLyricsHistoryRef.current(startSnap);
+        }
       }
       if (dockWidthResizeRef.current.resizing) {
         dockWidthResizeRef.current.resizing = false;
@@ -2513,11 +3291,11 @@ export default function App() {
     currSheets: PreviewLyricSheet[] = sheetsRef.current,
     currActiveId: string = activeSheetIdRef.current
   ) => {
-    setUndoStack((prev) => [
-      ...prev.slice(-39),
-      { sheets: clonePreviewSheets(currSheets), activeSheetId: currActiveId },
-    ]);
-    setRedoStack([]);
+    const snap = captureLyricsSnapshot({
+      sheets: clonePreviewSheets(currSheets),
+      activeSheetId: currActiveId,
+    });
+    pushLyricsHistory(snap);
   };
 
   const resolveTargetSheetId = (explicitId?: string): string => {
@@ -2527,49 +3305,186 @@ export default function App() {
     return visible[0]?.id || sheetsRef.current[0]?.id || 'sheet-1';
   };
 
-  const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const prev = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [
-      ...r,
-      { sheets: clonePreviewSheets(sheetsRef.current), activeSheetId: activeSheetIdRef.current },
-    ]);
-    setUndoStack((u) => u.slice(0, -1));
-    let restored = clonePreviewSheets(prev.sheets);
+  const applyLyricsSnapshot = (snap: PreviewHistorySnapshot) => {
+    cancelPendingGestureBaselines();
+
+    if (snap.audioUrl !== latestLyricsRef.current.audioUrl) {
+      mainAudioSeqRef.current += 1;
+      stopGaplessMainLoop();
+      gaplessLoopRef.current.buffer = null;
+      gaplessLoopRef.current.loadedUrl = null;
+      if (audioRef.current) {
+        try {
+          audioRef.current.pause();
+        } catch {}
+      }
+      setIsPlaying(false);
+      setCurrentTime(0);
+    }
+
+    if (latestLyricsRef.current.audioRefs.length > 0 || snap.audioRefs.length > 0) {
+      pauseAllPreviewRefs();
+      setPlayingRefId(null);
+      setRefPaused(true);
+    }
+
+    let restoredSheets = clonePreviewSheets(snap.sheets);
     if (lyricsPreviewFullscreenRef.current) {
       const currentWidths = new Map(sheetsRef.current.map((s) => [s.id, s.width]));
-      restored = restored.map((s) => (currentWidths.has(s.id) ? { ...s, width: currentWidths.get(s.id) ?? null } : s));
+      restoredSheets = restoredSheets.map((s) =>
+        currentWidths.has(s.id) ? { ...s, width: currentWidths.get(s.id) ?? null } : s
+      );
     }
-    setSheets(restored);
-    const firstVis = restored.find((s) => !s.minimized);
+    setSheets(restoredSheets);
+    const firstVis = restoredSheets.find((s) => !s.minimized);
     setActiveSheetId(
-      restored.some((s) => !s.minimized && s.id === prev.activeSheetId)
-        ? prev.activeSheetId
-        : firstVis?.id || restored[0]?.id || 'sheet-1'
+      restoredSheets.some((s) => !s.minimized && s.id === snap.activeSheetId)
+        ? snap.activeSheetId
+        : firstVis?.id || restoredSheets[0]?.id || 'sheet-1'
     );
+    setSharedSheetHeight(snap.sharedSheetHeight);
+    if (!lyricsPreviewFullscreenRef.current) {
+      setFullscreenSheetWidths({ ...snap.fullscreenSheetWidths });
+      setFullscreenSheetHeight(snap.fullscreenSheetHeight);
+    }
+
+    setPreview({ ...snap.preview, lockedLines: [...snap.preview.lockedLines] });
+    setTitleDraft(snap.titleDraft);
+    setManualBpmDraft(snap.manualBpmDraft);
+    setManualKeyDraft(snap.manualKeyDraft);
+    setBpmSource(snap.bpmSource);
+    setKeySource(snap.keySource);
+    bpmSourceRef.current = snap.bpmSource;
+    keySourceRef.current = snap.keySource;
+
+    setDefaultAiButtons(cloneDefaultAiButtonsList(snap.defaultAiButtons));
+    setCustomButtons(cloneCustomButtonsList(snap.customButtons));
+    setActiveMode(snap.activeMode);
+    setAiBtnHoldMenu(null);
+    setEditingButtonTarget(null);
+    setCowriterDropdownOpen(false);
+
+    setLyricists(cloneLyricistsList(snap.lyricists));
+    setActiveLyricistIds([...snap.activeLyricistIds]);
+
+    setMainAudioFile(snap.mainAudioFile);
+    setAudioUrl(snap.audioUrl);
+    setAudioName(snap.audioName);
+    setAudioError(null);
+    setDuration(snap.duration);
+    setDetectedBpm(snap.detectedBpm);
+    setDetectedKey(snap.detectedKey);
+    setDetectedInstVibe(snap.detectedInstVibe);
+    setMainInstUserLockedVibe(snap.mainInstUserLockedVibe);
+    setMainInstNotes(snap.mainInstNotes);
+    setMainInstMeta(snap.mainInstMeta ? { ...snap.mainInstMeta } : null);
+    setMainInstDetectedLyrics(snap.mainInstDetectedLyrics);
+    setMainInstWaveformPeaks(snap.mainInstWaveformPeaks);
+    setMainInstWaveformData(snap.mainInstWaveformData);
+    setMainInstGridOriginSec(snap.mainInstGridOriginSec);
+    isManualGridOriginRef.current = snap.isManualGridOrigin;
+    mainAudioCompactRef.current = snap.mainAudioCompact ? { ...snap.mainAudioCompact } : null;
+    setMainMarkers(cloneMainMarkersList(snap.mainMarkers));
+    setEditingMarkerId(null);
+    setBpmGridActive(snap.bpmGridActive);
+    setBpmGridDivision(snap.bpmGridDivision);
+    setLoopActive(snap.loopActive);
+    if (audioRef.current) {
+      audioRef.current.loop = snap.loopActive;
+    }
+    if (!snap.audioUrl) {
+      setMainInstFullscreenOpen(false);
+    }
+
+    const restoredRefs = cloneAudioRefsList(snap.audioRefs);
+    setAudioRefs(restoredRefs);
+    refRecorderSessionsRef.current = { ...snap.refRecorderSessions };
+    setAudioRefPluginSlotsMap(clonePluginSlotsMap(snap.audioRefPluginSlotsMap));
+    if (audioRefFullscreenId && !restoredRefs.some((r) => r.id === audioRefFullscreenId)) {
+      setAudioRefFullscreenId(null);
+    }
+    if (audioRefActionModalRefId && !restoredRefs.some((r) => r.id === audioRefActionModalRefId)) {
+      setAudioRefActionModalRefId(null);
+    }
+
+    const restoredImgs = cloneImageRefsList(snap.imageRefs);
+    setImageRefs(restoredImgs);
+    const nextImgIdx =
+      restoredImgs.length > 0 ? Math.max(0, Math.min(restoredImgs.length - 1, snap.activeImageIndex)) : 0;
+    setActiveImageIndex(nextImgIdx);
+    activeImageIndexRef.current = nextImgIdx;
+    artworkCropRef.current = restoredImgs[nextImgIdx]?.crop ?? { zoom: 1, panX: 0, panY: 0 };
+    if (restoredImgs.length === 0) {
+      setArtworkModalOpen(false);
+    }
+    const restoredLayout = {
+      above: [...snap.artworkModalLayout.above],
+      below: [...snap.artworkModalLayout.below],
+    };
+    artworkModalLayoutRef.current = restoredLayout;
+    setArtworkModalLayout(restoredLayout);
+    try {
+      window.localStorage.setItem('songwriter_preview_art_layout', JSON.stringify(restoredLayout));
+    } catch {}
+    setArtworkModalEditingField(null);
+  };
+
+  const handleUndo = () => {
+    const flushed = commitPendingGestureBaselines();
+    if (flushed.length > 0) {
+      const latestFlushed = flushed[flushed.length - 1];
+      const prior = flushed.slice(0, -1);
+      const currentSnap = captureLyricsSnapshot();
+      setRedoStack((r) => {
+        const nextRedo = [...r, currentSnap];
+        redoStackRef.current = nextRedo;
+        return nextRedo;
+      });
+      if (prior.length > 0) {
+        setUndoStack((u) => {
+          const nextUndo = [...u, ...prior].slice(-50);
+          undoStackRef.current = nextUndo;
+          return nextUndo;
+        });
+      }
+      applyLyricsSnapshot(latestFlushed);
+      return;
+    }
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const prevSnap = stack[stack.length - 1];
+    const nextUndo = stack.slice(0, -1);
+    const currentSnap = captureLyricsSnapshot();
+    undoStackRef.current = nextUndo;
+    setUndoStack(nextUndo);
+    setRedoStack((r) => {
+      const nextRedo = [...r, currentSnap];
+      redoStackRef.current = nextRedo;
+      return nextRedo;
+    });
+    applyLyricsSnapshot(prevSnap);
   };
 
   const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const next = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [
-      ...u,
-      { sheets: clonePreviewSheets(sheetsRef.current), activeSheetId: activeSheetIdRef.current },
-    ]);
-    setRedoStack((r) => r.slice(0, -1));
-    let restored = clonePreviewSheets(next.sheets);
-    if (lyricsPreviewFullscreenRef.current) {
-      const currentWidths = new Map(sheetsRef.current.map((s) => [s.id, s.width]));
-      restored = restored.map((s) => (currentWidths.has(s.id) ? { ...s, width: currentWidths.get(s.id) ?? null } : s));
-    }
-    setSheets(restored);
-    const firstVis = restored.find((s) => !s.minimized);
-    setActiveSheetId(
-      restored.some((s) => !s.minimized && s.id === next.activeSheetId)
-        ? next.activeSheetId
-        : firstVis?.id || restored[0]?.id || 'sheet-1'
-    );
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const nextSnap = stack[stack.length - 1];
+    const nextRedo = stack.slice(0, -1);
+    const currentSnap = captureLyricsSnapshot();
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
+    setUndoStack((u) => {
+      const nextUndo = [...u, currentSnap].slice(-50);
+      undoStackRef.current = nextUndo;
+      return nextUndo;
+    });
+    applyLyricsSnapshot(nextSnap);
   };
+
+  const handleUndoRef = useRef(handleUndo);
+  handleUndoRef.current = handleUndo;
+  const handleRedoRef = useRef(handleRedo);
+  handleRedoRef.current = handleRedo;
 
   const insertSectionTag = (tag: string, explicitPos?: number, explicitSheetId?: string) => {
     const targetId = resolveTargetSheetId(explicitSheetId);
@@ -2641,11 +3556,21 @@ export default function App() {
 
   const commitPreviewTitle = () => {
     const clean = (titleDraft || preview.title).trim();
+    if (clean !== preview.title.trim()) {
+      pushLyricsHistory(
+        captureLyricsSnapshot({
+          titleDraft: preview.title,
+        })
+      );
+    }
     setTitleDraft(clean);
     setPreview((prev) => ({ ...prev, title: clean }));
   };
 
   const clearPreviewTitle = () => {
+    if (preview.title.trim() || titleDraft.trim()) {
+      pushLyricsHistory();
+    }
     setTitleDraft('');
     setPreview((prev) => ({ ...prev, title: '' }));
     requestAnimationFrame(() => titleInputRef.current?.focus());
@@ -2746,6 +3671,7 @@ export default function App() {
     }
     setEditingSheetTitleId(null);
     if ((target.title ?? null) !== nextTitle) {
+      pushSheetsHistory(sheetsRef.current, activeSheetIdRef.current);
       setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, title: nextTitle } : s)));
     }
   };
@@ -2909,6 +3835,7 @@ export default function App() {
   };
 
   const handleResetHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    pushLyricsHistory();
     if (kind === 'default') {
       setDefaultAiButtons((prev) =>
         prev.map((item) => {
@@ -2956,6 +3883,7 @@ export default function App() {
   };
 
   const handleDeleteHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    pushLyricsHistory();
     if (kind === 'default') {
       setDefaultAiButtons((prev) =>
         prev.map((item) => (item.id === id ? { ...item, deleted: true } : item))
@@ -2970,6 +3898,11 @@ export default function App() {
   };
 
   const handleUndoHeldAiButton = (kind: 'default' | 'custom', id: string) => {
+    const canUndoTarget =
+      kind === 'default'
+        ? Boolean(defaultAiButtons.find((item) => item.id === id && item.history.length > 0))
+        : Boolean(customButtons.find((item) => item.id === id && (item.history || []).length > 0));
+    if (canUndoTarget) pushLyricsHistory();
     if (kind === 'default') {
       setDefaultAiButtons((prev) =>
         prev.map((item) => {
@@ -3011,6 +3944,7 @@ export default function App() {
       return;
     }
     setCustomBtnError(null);
+    pushLyricsHistory();
     if (editingButtonTarget?.kind === 'default') {
       const targetId = editingButtonTarget.id;
       setDefaultAiButtons((prev) =>
@@ -3106,9 +4040,14 @@ export default function App() {
   const closePreviewLyricistModal = () => {
     if (lyricistModalView === 'new_lyrics' && editingAudioRefId && !newRefTextDraft.trim()) {
       if (editingAudioRefId === '__MAIN_INSTRUMENTAL__') {
-        setMainInstNotes('');
+        if (mainInstNotes.trim()) {
+          pushLyricsHistory();
+          setMainInstNotes('');
+        }
       } else {
         const targetId = editingAudioRefId;
+        const hadNotes = Boolean(audioRefs.find((r) => r.id === targetId)?.lyricsText?.trim());
+        if (hadNotes) pushLyricsHistory();
         setAudioRefs((prev) =>
           prev.map((r) => (r.id === targetId ? { ...r, lyricsText: '' } : r))
         );
@@ -3316,7 +4255,9 @@ export default function App() {
         setNewLyricsError('Please write or paste reference lyrics before clicking OK.');
         return;
       }
-      setMainInstNotes(cleanTxt ? rawDraft.slice(0, 24000) : '');
+      const nextNotes = cleanTxt ? rawDraft.slice(0, 24000) : '';
+      if (nextNotes !== mainInstNotes) pushLyricsHistory();
+      setMainInstNotes(nextNotes);
       closePreviewLyricistModal();
       return;
     }
@@ -3328,6 +4269,7 @@ export default function App() {
         return;
       }
       const exactTxt = cleanTxt ? rawDraft.slice(0, 24000) : '';
+      if (exactTxt !== (targetRef?.lyricsText || '')) pushLyricsHistory();
       setAudioRefs((prev) =>
         prev.map((r) => (r.id === editingAudioRefId ? { ...r, lyricsText: exactTxt } : r))
       );
@@ -3433,6 +4375,7 @@ export default function App() {
       return;
     }
     setLyricistFormError(null);
+    pushLyricsHistory();
     const voiceProfile = analyzePreviewLyricistSamples(samples, personality, refs);
     if (editingLyricistId) {
       setLyricists((prev) =>
@@ -3556,6 +4499,7 @@ export default function App() {
         sampleLyrics,
         voiceProfile,
       };
+      pushLyricsHistory();
       setLyricists((prev) => [created, ...prev]);
       setActiveLyricistIds((prev) => (prev.includes(created.id) ? prev : [created.id, ...prev]));
       setLyricistImportStatus(`Imported "${name}" into this session — ready to train & customize.`);
@@ -3569,6 +4513,18 @@ export default function App() {
     const hasKeyArg = typeof overrideKey === 'string';
     const cleanBpm = (hasBpmArg ? overrideBpm : (manualBpmDraft || preview.manualBpm)).trim().replace(/\s*bpm$/i, '');
     const cleanKey = (hasKeyArg ? overrideKey : (manualKeyDraft || preview.manualKey)).trim();
+    const bpmChanging = (hasBpmArg || !hasKeyArg) && cleanBpm !== preview.manualBpm.trim();
+    const keyChanging = (hasKeyArg || !hasBpmArg) && cleanKey !== preview.manualKey.trim();
+    if (bpmChanging || keyChanging) {
+      pushLyricsHistory(
+        captureLyricsSnapshot({
+          manualBpmDraft: bpmChanging ? preview.manualBpm : manualBpmDraft,
+          manualKeyDraft: keyChanging ? preview.manualKey : manualKeyDraft,
+          bpmSource: bpmChanging ? (preview.manualBpm ? bpmSource : null) : bpmSource,
+          keySource: keyChanging ? (preview.manualKey ? keySource : null) : keySource,
+        })
+      );
+    }
     if (hasBpmArg || !hasKeyArg) {
       setManualBpmDraft(cleanBpm);
       if (cleanBpm) setBpmSource('manual');
@@ -3613,6 +4569,9 @@ export default function App() {
   };
 
   const clearPreviewBpm = () => {
+    if (preview.manualBpm.trim() || manualBpmDraft.trim()) {
+      pushLyricsHistory();
+    }
     setBpmSource('manual');
     setManualBpmDraft('');
     setPreview((prev) => ({ ...prev, manualBpm: '' }));
@@ -3620,6 +4579,9 @@ export default function App() {
   };
 
   const clearPreviewKey = () => {
+    if (preview.manualKey.trim() || manualKeyDraft.trim()) {
+      pushLyricsHistory();
+    }
     setKeySource('manual');
     setManualKeyDraft('');
     setPreview((prev) => ({ ...prev, manualKey: '' }));
@@ -4086,11 +5048,12 @@ export default function App() {
     const filesToAdd = validFiles.slice(0, remainingSlots);
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
+    pushLyricsHistory();
 
     // Step 1 (<2ms): Display uploaded Audio Reference cards IMMEDIATELY without blocking on AudioBuffer decode
     const stagedItems = filesToAdd.map((file, i) => {
       const id = `ref_${baseTs}_${i}`;
-      const url = URL.createObjectURL(file);
+      const url = trackMediaBlobUrl(URL.createObjectURL(file)) || URL.createObjectURL(file);
       const fnMeta = parseAudioFilenameMetadata(file.name);
       if (initialRecorderSession && i === 0) {
         refRecorderSessionsRef.current[id] = initialRecorderSession;
@@ -4121,35 +5084,42 @@ export default function App() {
       setRefError('Some non-audio files were skipped.');
     }
 
-    // Step 2: Single-decode once per file concurrently (skipping heavy beat-grid FFT for Audio References) + stream AI analysis
-    await Promise.all(
-      stagedItems.map(async ({ id, file, fnMeta }) => {
-        const decoded = await decodeAudioFileOnce(file);
-        const analysis = analyzeAudioBufferFast(decoded, file);
-        const detailedWave = decoded
-          ? extractDetailedWaveformFromAudioBuffer(decoded, 200, fnMeta.bpm, { skipOnsetGrid: true })
-          : null;
-        const compact = await buildCompactAiAudioPayloadFromBuffer(file, decoded);
+    // Yield briefly so mobile/DeX browsers finish resuming Activity & painting UI before heavy WebAudio decode
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 20));
+    void flushCloudRecoveryDraft();
 
-        setAudioRefs((prev) =>
-          prev.map((r) => {
-            if (r.id !== id) return r;
-            return {
-              ...r,
-              vibeSummary: r.userLockedVibe || r.userClearedVibe ? r.vibeSummary : analysis.vibeSummary,
-              estimatedBpm: fnMeta.bpm ?? analysis.estimatedBpm,
-              estimatedKey: fnMeta.key || analysis.estimatedKey,
-              audioBase64: compact?.audioBase64 ?? r.audioBase64,
-              audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
-              aiAnalyzing: Boolean(compact?.audioBase64),
-              waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
-              waveformData: detailedWave ?? r.waveformData,
-              duration: detailedWave?.durationSec || r.duration,
-            };
+    const refChanCap = isConstrainedMemoryBrowser() ? 1_800_000 : 6_000_000;
+    // Step 2: Decode sequentially one file at a time (prevents N-way RAM spikes & OOM tab reloads on 4GB Android/DeX)
+    for (const { id, file, fnMeta } of stagedItems) {
+      const decoded = await decodeAudioFileOnce(file);
+      const analysis = analyzeAudioBufferFast(decoded, file);
+      const detailedWave = decoded
+        ? extractDetailedWaveformFromAudioBuffer(decoded, 200, fnMeta.bpm, {
+            skipOnsetGrid: true,
+            maxChannelSamples: refChanCap,
           })
-        );
+        : null;
+      const compact = await buildCompactAiAudioPayloadFromBuffer(file, decoded);
 
-        if (!compact?.audioBase64) return;
+      setAudioRefs((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          return {
+            ...r,
+            vibeSummary: r.userLockedVibe || r.userClearedVibe ? r.vibeSummary : analysis.vibeSummary,
+            estimatedBpm: fnMeta.bpm ?? analysis.estimatedBpm,
+            estimatedKey: fnMeta.key || analysis.estimatedKey,
+            audioBase64: compact?.audioBase64 ?? r.audioBase64,
+            audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
+            aiAnalyzing: Boolean(compact?.audioBase64),
+            waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
+            waveformData: detailedWave ?? r.waveformData,
+            duration: detailedWave?.durationSec || r.duration,
+          };
+        })
+      );
+
+      if (compact?.audioBase64) {
         fetch('/api/preview/analyze-audio', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4184,8 +5154,9 @@ export default function App() {
           .catch(() => {
             setAudioRefs((prev) => prev.map((r) => (r.id === id ? { ...r, aiAnalyzing: false } : r)));
           });
-      })
-    );
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+    }
   };
 
   const replaceEditedAudioReference = async (
@@ -4194,10 +5165,10 @@ export default function App() {
     sessionState: RecorderSessionState
   ) => {
     setRefError(null);
-    refRecorderSessionsRef.current[targetRefId] = sessionState;
+    const preSnap = captureLyricsSnapshot();
     const oldEl = refAudioMapRef.current[targetRefId];
     if (oldEl && !oldEl.paused) oldEl.pause();
-    const newUrl = URL.createObjectURL(editedFile);
+    const newUrl = trackMediaBlobUrl(URL.createObjectURL(editedFile)) || URL.createObjectURL(editedFile);
     const fnMetaEdit = parseAudioFilenameMetadata(editedFile.name);
     const decoded = await decodeAudioFileOnce(editedFile);
     const analysis = analyzeAudioBufferFast(decoded, editedFile);
@@ -4205,14 +5176,12 @@ export default function App() {
       ? extractDetailedWaveformFromAudioBuffer(decoded, 200, fnMetaEdit.bpm, { skipOnsetGrid: true })
       : null;
     const compact = await buildCompactAiAudioPayloadFromBuffer(editedFile, decoded);
+    pushLyricsHistory(preSnap);
+    refRecorderSessionsRef.current[targetRefId] = sessionState;
     setAudioRefs((prev) =>
       prev.map((r) => {
         if (r.id !== targetRefId) return r;
-        if (r.url) {
-          try {
-            URL.revokeObjectURL(r.url);
-          } catch {}
-        }
+        if (r.url) trackMediaBlobUrl(r.url);
         return {
           ...r,
           name: editedFile.name,
@@ -4296,8 +5265,14 @@ export default function App() {
   };
 
   const handleReferencePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files || []);
-    e.target.value = '';
+    clearFilePickerPending();
+    const inputEl = e.currentTarget;
+    const picked = Array.from(inputEl.files || []);
+    window.setTimeout(() => {
+      try {
+        inputEl.value = '';
+      } catch {}
+    }, 0);
     setRefActionChooserOpen(false);
     await ingestAudioReferenceFiles(picked);
   };
@@ -4431,6 +5406,7 @@ export default function App() {
   };
 
   const handleRemoveRef = (item: PreviewAudioRef) => {
+    pushLyricsHistory();
     const rAudio = refAudioMapRef.current[item.id];
     if (rAudio) {
       rAudio.pause();
@@ -4450,13 +5426,19 @@ export default function App() {
       setPlayingRefId(null);
       setRefPaused(true);
     }
-    URL.revokeObjectURL(item.url);
+    trackMediaBlobUrl(item.url);
     setAudioRefs((prev) => prev.filter((r) => r.id !== item.id));
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files || []);
-    e.target.value = '';
+    clearFilePickerPending();
+    const inputEl = e.currentTarget;
+    const picked = Array.from(inputEl.files || []);
+    window.setTimeout(() => {
+      try {
+        inputEl.value = '';
+      } catch {}
+    }, 0);
     if (picked.length === 0) return;
     setImageRefError(null);
     const validFiles = picked.filter((f) => isPreviewImageCandidate(f));
@@ -4469,13 +5451,14 @@ export default function App() {
       setImageRefError(`Maximum ${MAX_IMAGE_REFERENCES} images allowed.`);
       return;
     }
+    const preSnap = captureLyricsSnapshot();
     const filesToAdd = validFiles.slice(0, remainingSlots);
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
     const added: PreviewImageRef[] = [];
     for (let i = 0; i < filesToAdd.length; i++) {
       const file = filesToAdd[i];
-      const url = URL.createObjectURL(file);
+      const url = trackMediaBlobUrl(URL.createObjectURL(file)) || URL.createObjectURL(file);
       const localDetails = await analyzePreviewImageFileDetailed(file);
       added.push({
         id: `img_${baseTs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4495,6 +5478,7 @@ export default function App() {
         aiAnalyzing: Boolean(localDetails.imageBase64),
       });
     }
+    pushLyricsHistory(preSnap);
     const startIdx = imageRefs.length;
     setImageRefs((prev) => [...prev, ...added].slice(0, MAX_IMAGE_REFERENCES));
     setActiveImageIndex(startIdx);
@@ -4569,7 +5553,8 @@ export default function App() {
     setImageRefError(null);
     const target = imageRefs[safeImageIndex];
     if (!target) return;
-    URL.revokeObjectURL(target.url);
+    pushLyricsHistory();
+    trackMediaBlobUrl(target.url);
     const next = imageRefs.filter((_, i) => i !== safeImageIndex);
     setImageRefs(next);
     setArtworkModalEditingField(null);
@@ -4585,21 +5570,29 @@ export default function App() {
   };
 
   const handleAudioPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    clearFilePickerPending();
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
+    window.setTimeout(() => {
+      try {
+        inputEl.value = '';
+      } catch {}
+    }, 0);
     if (!file) return;
     setAudioError(null);
     if (!isPreviewAudioFile(file)) {
       setAudioError('Please upload an audio file.');
       return;
     }
+    pushLyricsHistory();
     const seq = ++mainAudioSeqRef.current;
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    if (audioUrl) trackMediaBlobUrl(audioUrl);
     stopGaplessMainLoop();
     gaplessLoopRef.current.buffer = null;
     gaplessLoopRef.current.loadedUrl = null;
+    const nextAudioUrl = trackMediaBlobUrl(URL.createObjectURL(file)) || URL.createObjectURL(file);
     setMainAudioFile(file);
-    setAudioUrl(URL.createObjectURL(file));
+    setAudioUrl(nextAudioUrl);
     setAudioName(file.name);
     setIsPlaying(false);
     setCurrentTime(0);
@@ -4632,12 +5625,23 @@ export default function App() {
       }
     }
 
+    // Yield 24ms so Android/Brave Beta finishes resuming the Activity & saves draft checkpoint BEFORE heavy decode
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 24));
+    if (mainAudioSeqRef.current !== seq) return;
+    void flushCloudRecoveryDraft();
+
     const decoded = await decodeAudioFileOnce(file);
     if (mainAudioSeqRef.current !== seq) return;
     const analysis = analyzeAudioBufferFast(decoded, file);
+    const mainChanCap = isConstrainedMemoryBrowser() ? 4_000_000 : 12_000_000;
     const detailedWaveform = decoded
-      ? extractDetailedWaveformFromAudioBuffer(decoded, 480, fnMeta.bpm, { skipOnsetGrid: false })
+      ? extractDetailedWaveformFromAudioBuffer(decoded, 480, fnMeta.bpm, {
+          skipOnsetGrid: false,
+          maxChannelSamples: mainChanCap,
+        })
       : null;
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 12));
+    if (mainAudioSeqRef.current !== seq) return;
     const compact = await buildCompactAiAudioPayloadFromBuffer(file, decoded);
     if (mainAudioSeqRef.current !== seq) return;
     mainAudioCompactRef.current = compact;
@@ -4775,13 +5779,14 @@ export default function App() {
   };
 
   const handleRemoveAudio = () => {
+    pushLyricsHistory();
     mainAudioSeqRef.current += 1;
     stopGaplessMainLoop();
     gaplessLoopRef.current.buffer = null;
     gaplessLoopRef.current.loadedUrl = null;
     gaplessLoopRef.current.tapDest = null;
     if (audioRef.current) audioRef.current.pause();
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    if (audioUrl) trackMediaBlobUrl(audioUrl);
     setMainAudioFile(null);
     setAudioUrl(null);
     setAudioName('No instrumental loaded');
@@ -4866,6 +5871,7 @@ export default function App() {
 
   const handleAddMarkerAtPlayhead = () => {
     if (!audioUrl) return;
+    pushLyricsHistory();
     const effBpm = getEffectiveGridBpm() || 120;
     const curPos = getMainLivePlaybackTime();
     const pos = bpmGridActive
@@ -4882,6 +5888,7 @@ export default function App() {
 
   const handleSnapGridToWhiteLine = () => {
     if (!audioUrl) return;
+    pushLyricsHistory();
     const rawPos = getMainLivePlaybackTime();
     const maxSec = duration > 0 ? duration : rawPos;
     const pos = Math.max(0, Math.min(maxSec, rawPos));
@@ -4902,6 +5909,7 @@ export default function App() {
   };
 
   const handleToggleBpmGrid = async () => {
+    pushLyricsHistory();
     const nextActive = !bpmGridActive;
     setBpmGridActive(nextActive);
     if (!nextActive) return;
@@ -4977,6 +5985,7 @@ export default function App() {
   };
 
   const handleChangeBpmGridDivision = (div: BpmGridDivision) => {
+    if (div !== bpmGridDivision) pushLyricsHistory();
     setBpmGridDivision(div);
     if (bpmGridActive && !isManualGridOriginRef.current && mainInstWaveformData) {
       const effBpm = getEffectiveGridBpm() || 120;
@@ -4987,7 +5996,8 @@ export default function App() {
 
   const commitMainInstVibe = () => {
     const clean = mainInstVibeDraft.trim();
-    if (clean) {
+    if (clean && (clean !== detectedInstVibe || !mainInstUserLockedVibe)) {
+      pushLyricsHistory();
       setDetectedInstVibe(clean);
       setMainInstUserLockedVibe(true);
       const parsed = parseBpmAndKeyFromVibeText(clean);
@@ -5002,6 +6012,10 @@ export default function App() {
 
   const commitRefVibe = (refId: string) => {
     const clean = refVibeDraft.trim();
+    const targetRef = audioRefs.find((r) => r.id === refId);
+    if (targetRef && (clean !== (targetRef.vibeSummary || '') || (clean === '' && !targetRef.userClearedVibe))) {
+      pushLyricsHistory();
+    }
     const parsed = clean ? parseBpmAndKeyFromVibeText(clean) : { bpm: null, key: '' };
     setAudioRefs((prev) =>
       prev.map((r) =>
@@ -5591,14 +6605,21 @@ export default function App() {
                   <div className="pt-1.5 space-y-1">
                     {!audioUrl && (
                       <>
-                        <label className="studio-hover-box transition flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            markFilePickerPending('main');
+                            void flushCloudRecoveryDraft();
+                            mainAudioFileInputRef.current?.click();
+                          }}
+                          className="studio-hover-box transition w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer"
+                        >
                           <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                           <span className="flex flex-col items-center text-center leading-tight">
                             <span>Upload Audio</span>
                             <span className="text-[7px] font-sans font-normal text-zinc-500 leading-tight">(Any File)</span>
                           </span>
-                          <input type="file" accept="audio/*" className="hidden" onChange={handleAudioPick} />
-                        </label>
+                        </button>
                         {audioError && <div className="text-[11px] text-red-400">{audioError}</div>}
                         <div className="text-[11px] text-zinc-400 truncate">{audioName}</div>
                       </>
@@ -6260,6 +7281,7 @@ export default function App() {
                                   startPanY: artworkCropRef.current.panY,
                                   boxWidth: bw,
                                   boxHeight: bh,
+                                  startSnap: artworkCropRef.current.zoom > 1 ? captureLyricsSnapshot() : null,
                                 };
                                 if (artworkCropRef.current.zoom > 1) {
                                   setIsDraggingArtwork(true);
@@ -6281,6 +7303,7 @@ export default function App() {
                                   startPanY: artworkCropRef.current.panY,
                                   boxWidth: bw,
                                   boxHeight: bh,
+                                  startSnap: artworkCropRef.current.zoom > 1 ? captureLyricsSnapshot() : null,
                                 };
                                 if (artworkCropRef.current.zoom > 1) {
                                   setIsDraggingArtwork(true);
@@ -6567,9 +7590,10 @@ export default function App() {
                             type="button"
                             aria-label={`Remove ${lyr.name} from active context`}
                             title="Remove from active context (keeps saved in library)"
-                            onClick={() =>
-                              setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id))
-                            }
+                            onClick={() => {
+                              pushLyricsHistory();
+                              setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
+                            }}
                             className="w-4 h-4 rounded-full border border-zinc-700 bg-[#141417] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 hover:border-[#f4f3ef] text-xs leading-none inline-flex items-center justify-center cursor-pointer shrink-0"
                           >
                             &times;
@@ -6670,6 +7694,8 @@ export default function App() {
                               dragging: true,
                               sheetId: sheet.id,
                               startX: e.clientX,
+                              startSnap: captureLyricsSnapshot(),
+                              moved: false,
                             };
                             setDraggingSwapSheetId(sheet.id);
                           }
@@ -6697,6 +7723,8 @@ export default function App() {
                                     dragging: true,
                                     sheetId: sheet.id,
                                     startX: e.clientX,
+                                    startSnap: captureLyricsSnapshot(),
+                                    moved: false,
                                   };
                                   setDraggingSwapSheetId(sheet.id);
                                 }
@@ -6789,6 +7817,7 @@ export default function App() {
 
                         <div className="relative flex-1 min-h-0 flex">
                           <textarea
+                            data-lyrics-sheet-id={sheet.id}
                             ref={(node) => {
                               sheetTextareaRefs.current[sheet.id] = node;
                               if (sheet.id === 'sheet-1') {
@@ -6819,6 +7848,7 @@ export default function App() {
                             onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
+                              spellCheckerRef.current?.closeAllMenus();
                               setActiveSheetId(sheet.id);
                               const ta = sheetTextareaRefs.current[sheet.id];
                               const currText = ta ? ta.value || '' : sheet.lyricsText || '';
@@ -6839,7 +7869,9 @@ export default function App() {
                               );
                               setContextMenu({
                                 x: Math.max(8, Math.min(e.clientX, window.innerWidth - 225)),
-                                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 405)),
+                                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 445)),
+                                clientX: e.clientX,
+                                clientY: e.clientY,
                                 sheetId: sheet.id,
                                 hasSelection,
                                 selStart: safeStart,
@@ -6876,6 +7908,8 @@ export default function App() {
                                 startY: e.clientY,
                                 startWidth: rect && rect.width > 0 ? rect.width : fallbackStartW,
                                 startHeight: rect && rect.height > 0 ? rect.height : fallbackStartH,
+                                startSnap: captureLyricsSnapshot(),
+                                moved: false,
                               };
                               setResizingSheetId(sheet.id);
                             }}
@@ -6896,6 +7930,8 @@ export default function App() {
                                 startY: e.touches[0].clientY,
                                 startWidth: rect && rect.width > 0 ? rect.width : fallbackStartW,
                                 startHeight: rect && rect.height > 0 ? rect.height : fallbackStartH,
+                                startSnap: captureLyricsSnapshot(),
+                                moved: false,
                               };
                               setResizingSheetId(sheet.id);
                             }}
@@ -7021,9 +8057,10 @@ export default function App() {
                                   type="button"
                                   aria-label={`Remove ${cb.label}`}
                                   title="Remove custom button"
-                                  onClick={() =>
-                                    setCustomButtons((prev) => prev.filter((item) => item.id !== cb.id))
-                                  }
+                                  onClick={() => {
+                                    pushLyricsHistory();
+                                    setCustomButtons((prev) => prev.filter((item) => item.id !== cb.id));
+                                  }}
                                   className="w-4 h-4 rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 flex items-center justify-center text-xs leading-none cursor-pointer"
                                 >
                                   &times;
@@ -7703,6 +8740,36 @@ export default function App() {
                   [{tag}] Insert
                 </button>
               ))}
+              <div className="h-px bg-zinc-800 my-1" />
+              <button
+                type="button"
+                onMouseEnter={(e) => {
+                  const node = sheetTextareaRefs.current[contextMenu.sheetId];
+                  if (!node) return;
+                  spellCheckerRef.current?.openSubmenuFromTrigger(
+                    e.currentTarget.getBoundingClientRect(),
+                    node,
+                    contextMenu.clientX,
+                    contextMenu.clientY
+                  );
+                }}
+                onMouseLeave={() => spellCheckerRef.current?.scheduleHideSubmenu()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const node = sheetTextareaRefs.current[contextMenu.sheetId];
+                  if (!node) return;
+                  spellCheckerRef.current?.openSubmenuFromTrigger(
+                    e.currentTarget.getBoundingClientRect(),
+                    node,
+                    contextMenu.clientX,
+                    contextMenu.clientY
+                  );
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 flex items-center justify-between cursor-pointer"
+              >
+                <span>Spelling</span>
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+              </button>
             </div>
           )}
 
@@ -7849,9 +8916,11 @@ export default function App() {
                 gridOriginSec={mainInstGridOriginSec}
                 onSeek={seekMainAudioTo}
                 onUpdateMarkerTime={(markerId, nextT) => {
+                  scheduleMarkerGestureUndo();
                   setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, timeSec: nextT } : m)));
                 }}
                 onUpdateMarkerTitle={(markerId, nextTitle) => {
+                  scheduleMarkerGestureUndo();
                   setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, title: nextTitle } : m)));
                 }}
                 onOpenMarkerModal={(markerId) => setEditingMarkerId(markerId)}
@@ -7936,6 +9005,7 @@ export default function App() {
                 onClick={async (e) => {
                   e.stopPropagation();
                   footerPointerDownBlockedRef.current = false;
+                  pushLyricsHistory();
                   const next = !loopActive;
                   setLoopActive(next);
                   if (audioRef.current) {
@@ -8013,11 +9083,19 @@ export default function App() {
                     <Mic className="w-4 h-4 text-red-400 shrink-0" />
                     <span>Record Audio</span>
                   </button>
-                  <label className="studio-hover-box transition flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-zinc-400 hover:bg-[#26262c] cursor-pointer text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      markFilePickerPending('ref');
+                      void flushCloudRecoveryDraft();
+                      const inp = refAudioPickerWrapRef.current?.querySelector('input[type="file"]') as HTMLInputElement | null;
+                      inp?.click();
+                    }}
+                    className="studio-hover-box transition flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-xs font-semibold border border-zinc-700 rounded-xl bg-[#1f1f24] text-zinc-100 hover:border-zinc-400 hover:bg-[#26262c] cursor-pointer text-center"
+                  >
                     <FolderOpen className="w-4 h-4 text-zinc-300 shrink-0" />
                     <span>Upload Audio</span>
-                    <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
-                  </label>
+                  </button>
                 </div>
               </div>
             </div>
@@ -8058,6 +9136,7 @@ export default function App() {
               }
             }}
             onToggleLoop={async () => {
+              pushLyricsHistory();
               const next = !loopActive;
               setLoopActive(next);
               if (audioRef.current) {
@@ -8085,9 +9164,11 @@ export default function App() {
             onCommitBpm={(nextBpm) => commitPreviewTempoKey(nextBpm, undefined)}
             onCommitKey={(nextKey) => commitPreviewTempoKey(undefined, nextKey)}
             onUpdateMarkerTime={(markerId, nextT) => {
+              scheduleMarkerGestureUndo();
               setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, timeSec: nextT } : m)));
             }}
             onUpdateMarkerTitle={(markerId, nextTitle) => {
+              scheduleMarkerGestureUndo();
               setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, title: nextTitle } : m)));
             }}
             onOpenMarkerModal={(markerId) => setEditingMarkerId(markerId)}
@@ -8119,6 +9200,7 @@ export default function App() {
                 browserPlugins={browserLoadedPlugins}
                 onChangePluginSlots={(nextSlots) => {
                   if (!activeFsRef) return;
+                  pushLyricsHistory();
                   setAudioRefPluginSlotsMap((prev) => ({
                     ...prev,
                     [activeFsRef.id]: nextSlots,
@@ -8137,6 +9219,7 @@ export default function App() {
             marker={mainMarkers.find((m) => m.id === editingMarkerId) || null}
             onSave={(nextTitle, nextPrompt) => {
               if (!editingMarkerId) return;
+              pushLyricsHistory();
               setMainMarkers((prev) =>
                 prev.map((m) =>
                   m.id === editingMarkerId ? { ...m, title: nextTitle, promptText: nextPrompt } : m
@@ -8145,6 +9228,7 @@ export default function App() {
               setEditingMarkerId(null);
             }}
             onDelete={(markerId) => {
+              pushLyricsHistory();
               setMainMarkers((prev) => prev.filter((m) => m.id !== markerId));
               setEditingMarkerId(null);
             }}
@@ -8223,6 +9307,7 @@ export default function App() {
                       startY: clientY,
                       startAbove: [...artworkModalLayoutRef.current.above],
                       startBelow: [...artworkModalLayoutRef.current.below],
+                      startSnap: captureLyricsSnapshot(),
                     };
                     setDraggingMetaKey(metaKey);
                   };
@@ -8259,6 +9344,9 @@ export default function App() {
                                   e.preventDefault();
                                   e.stopPropagation();
                                   const clean = modalTitleDraft.trim().slice(0, 120);
+                                  if (clean !== preview.title.trim()) {
+                                    pushLyricsHistory();
+                                  }
                                   setTitleDraft(clean);
                                   setPreview((prev) => ({ ...prev, title: clean }));
                                   setArtworkModalEditingField(null);
@@ -8367,6 +9455,9 @@ export default function App() {
                                   const cleanDesc = modalDescDraft.trim().slice(0, 1500);
                                   const locked = Boolean(cleanDesc);
                                   const targetImgId = imageRef.id;
+                                  if (cleanDesc !== (imageRef.description || '') || locked !== Boolean(imageRef.userLockedDescription)) {
+                                    pushLyricsHistory();
+                                  }
                                   setImageRefs((prev) =>
                                     prev.map((curr) => {
                                       if (curr.id !== targetImgId) return curr;
@@ -8471,6 +9562,7 @@ export default function App() {
                             startPanY: artworkCropRef.current.panY,
                             boxWidth: bw,
                             boxHeight: bh,
+                            startSnap: artworkCropRef.current.zoom > 1 ? captureLyricsSnapshot() : null,
                           };
                           if (artworkCropRef.current.zoom > 1) {
                             setIsDraggingArtwork(true);
@@ -8493,6 +9585,7 @@ export default function App() {
                             startPanY: artworkCropRef.current.panY,
                             boxWidth: bw,
                             boxHeight: bh,
+                            startSnap: artworkCropRef.current.zoom > 1 ? captureLyricsSnapshot() : null,
                           };
                           if (artworkCropRef.current.zoom > 1) {
                             setIsDraggingArtwork(true);
@@ -8775,13 +9868,14 @@ export default function App() {
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-[13px] font-bold text-zinc-50 truncate">{lyr.name}</span>
                                   <div className="flex items-center gap-1 shrink-0">
-                                    <button
+                                      <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
+                                        pushLyricsHistory();
                                         setActiveLyricistIds((prev) =>
                                           isApplied ? prev.filter((id) => id !== lyr.id) : [...prev, lyr.id]
-                                        )
-                                      }
+                                        );
+                                      }}
                                       className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer ${
                                         isApplied
                                           ? 'bg-zinc-100 text-zinc-950'
@@ -8808,6 +9902,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => {
+                                        pushLyricsHistory();
                                         setLyricists((prev) => prev.filter((item) => item.id !== lyr.id));
                                         setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
                                       }}
@@ -9840,6 +10935,31 @@ export default function App() {
           </section>
         </main>
       )}
+
+      <input
+        ref={mainAudioFileInputRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.oga,.opus,.aiff,.aif,.wma,.alac,.webm"
+        className="sr-only"
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={handleAudioPick}
+      />
+      <span ref={refAudioPickerWrapRef} className="sr-only" aria-hidden="true">
+        <input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />
+      </span>
+
+      <GlobalSpellChecker
+        ref={spellCheckerRef}
+        spellEnabled={spellCheckEnabled}
+        onToggleSpellEnabled={handleToggleSpellCheck}
+        onBeforeMutateElement={(el) => {
+          if (el.dataset.lyricsSheetId) {
+            pushSheetsHistory();
+          }
+        }}
+        onCloseExternalMenus={() => setContextMenu(null)}
+      />
     </div>
   );
 }

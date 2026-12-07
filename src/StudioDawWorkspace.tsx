@@ -3698,6 +3698,7 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
                 </div>
                 <input
                   type="text"
+                  data-no-autocorrect="true"
                   value={aiModel}
                   onChange={(e) => setAiModel(e.target.value)}
                   placeholder="Optional Gemini model override (blank = server default)"

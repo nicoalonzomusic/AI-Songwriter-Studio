@@ -166,6 +166,12 @@
       seekPendingUntil: 0,
     },
     refUiMap: {},
+    undoSyncEpoch: 0,
+    undoSyncChain: Promise.resolve(),
+    typingSnapshotTimer: null,
+    preTypingSnap: null,
+    artworkGestureBaseline: null,
+    artworkGestureTimer: null,
   };
 
   function isFoobarEngineActive() {
@@ -545,10 +551,59 @@
     }
   }
 
+  function deepCloneJson(val) {
+    if (val === undefined) return undefined;
+    if (val === null || typeof val !== "object") return val;
+    try {
+      return JSON.parse(JSON.stringify(val));
+    } catch {
+      return Array.isArray(val) ? [...val] : { ...val };
+    }
+  }
+
+  function cloneRecorderTimelineSnap(snap) {
+    if (!snap || typeof snap !== "object") return null;
+    return {
+      clips: (snap.clips || []).map((c) => ({
+        id: c.id,
+        channels: Array.isArray(c.channels) ? c.channels.slice() : [],
+        sampleRate: c.sampleRate || 48000,
+        fadeInSec: Math.max(0, Number(c.fadeInSec) || 0),
+        fadeOutSec: Math.max(0, Number(c.fadeOutSec) || 0),
+        crossfadeInSec: Math.max(0, Number(c.crossfadeInSec) || 0),
+        crossfadeOffsetSec: Number(c.crossfadeOffsetSec) || 0,
+      })),
+      trimStartSec: Number(snap.trimStartSec) || 0,
+      trimEndSec: Number(snap.trimEndSec) || 0,
+      playheadSec: Number(snap.playheadSec) || 0,
+      insertSample: Math.max(0, Math.floor(Number(snap.insertSample) || 0)),
+      selectedClipIndex: snap.selectedClipIndex ?? null,
+    };
+  }
+
+  function cloneRefRecorderSessionsMap(src) {
+    const out = {};
+    if (!src || typeof src !== "object") return out;
+    for (const [k, s] of Object.entries(src)) {
+      if (!s || typeof s !== "object") continue;
+      out[k] = {
+        ...cloneRecorderTimelineSnap(s),
+        sampleRate: s.sampleRate || 48000,
+        zoom: s.zoom || 1,
+        viewStartSec: s.viewStartSec || 0,
+        undoStack: Array.isArray(s.undoStack) ? s.undoStack.map(cloneRecorderTimelineSnap).filter(Boolean) : [],
+        redoStack: Array.isArray(s.redoStack) ? s.redoStack.map(cloneRecorderTimelineSnap).filter(Boolean) : [],
+      };
+    }
+    return out;
+  }
+
   function snapshotEditor() {
     if (!state.project) return null;
     const active = getActiveSheet();
     return {
+      projectId: state.project.id,
+      brief: deepCloneJson(state.project.brief || { title: "" }),
       lyricsText: active ? active.lyricsText || "" : state.project.lyricsText || "",
       lockedLines: active ? [...(active.lockedLines || [])] : [...(state.project.lockedLines || [])],
       sheets: (state.sheets || []).map((s) => ({
@@ -564,11 +619,253 @@
       })),
       activeSheetId: state.activeSheetId,
       sharedSheetHeight: state.sharedSheetHeight ?? null,
+      instrumental: deepCloneJson(state.project.instrumental || {}),
+      audioReferences: deepCloneJson(state.project.audioReferences || []),
+      imageReference: deepCloneJson(state.project.imageReference || null),
+      activeLyricistId: state.project.activeLyricistId || null,
+      activeLyricistIds: [...getActiveLyricistIds()],
+      lyricists: deepCloneJson(state.lyricists || []),
+      customButtons: deepCloneJson(state.customButtons || []),
+      defaultAiButtons: deepCloneJson(state.defaultAiButtons || {}),
+      activeMode: state.activeMode || "continue",
+      artworkCrop: deepCloneJson(state.artworkCrop || { zoom: 1, panX: 0, panY: 0 }),
+      artworkModalLayout: deepCloneJson(
+        state.artworkModalLayout || { above: [], below: ["title", "filename", "description"] }
+      ),
+      artworkMetaOrder: deepCloneJson(state.artworkMetaOrder || ["filename", "description"]),
+      loopEnabled: Boolean(state.loopEnabled),
+      refRecorderSessions: cloneRefRecorderSessionsMap(state.refRecorderSessions),
     };
+  }
+
+  function refreshRestoredMediaElements() {
+    const p = state.project;
+    if (!p) return;
+    const audio = el("audioPlayer");
+    if (audio && p.instrumental?.status === "ready") {
+      const targetSrc = `/api/projects/${p.id}/instrumental?t=${encodeURIComponent(p.instrumental.sha256 || "1")}`;
+      if (!audio.src || !audio.src.endsWith(targetSrc) || audio.error || audio.readyState === 0) {
+        audio.src = targetSrc;
+        audio.load?.();
+      }
+    }
+    for (const ref of p.audioReferences || []) {
+      const rAudio = state.refAudioMap?.[ref.id];
+      if (rAudio && ref.status === "ready") {
+        const refSrc = `/api/projects/${p.id}/references/${ref.id}?t=${encodeURIComponent(ref.sha256 || "1")}`;
+        if (!rAudio.src || !rAudio.src.endsWith(refSrc) || rAudio.error || rAudio.readyState === 0) {
+          rAudio.src = refSrc;
+          rAudio.load?.();
+        }
+      }
+    }
+    const img = p.imageReference;
+    if (img && img.status === "ready") {
+      const imgSrc = `/api/projects/${p.id}/image?t=${encodeURIComponent(img.sha256 || img.id || "1")}`;
+      const thumb = el("artworkThumbImg");
+      if (thumb && (!thumb.complete || thumb.naturalWidth === 0)) {
+        thumb.src = `${imgSrc}&u=${Date.now()}`;
+      }
+      const fullImg = el("artworkFullImg");
+      const modal = el("artworkModal");
+      if (fullImg && modal && !modal.classList?.contains?.("hidden")) {
+        fullImg.src = `${imgSrc}&u=${Date.now()}`;
+      }
+    }
+  }
+
+  function queueUndoBackendSync(snap) {
+    if (!snap || !state.project?.id) return;
+    const pid = snap.projectId || state.project.id;
+    const epoch = ++state.undoSyncEpoch;
+    setSaveStatus("Syncing Undo/Redo...");
+    state.undoSyncChain = state.undoSyncChain
+      .catch(() => {})
+      .then(async () => {
+        if (epoch !== state.undoSyncEpoch) return;
+        const customButtonsPromise = Array.isArray(snap.customButtons)
+          ? fetch("/api/custom-buttons/sync", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ buttons: snap.customButtons }),
+            }).catch(() => null)
+          : Promise.resolve(null);
+        const lyricistsPromise = Array.isArray(snap.lyricists)
+          ? fetch("/api/lyricists/sync", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ lyricists: snap.lyricists }),
+            }).catch(() => null)
+          : Promise.resolve(null);
+        await Promise.all([customButtonsPromise, lyricistsPromise]);
+        if (epoch !== state.undoSyncEpoch) return;
+
+        const restoreBody = {
+          brief: snap.brief,
+          lyricsText: state.project?.lyricsText ?? snap.lyricsText,
+          lockedLines: state.project?.lockedLines ?? snap.lockedLines,
+          sheets: (snap.sheets || []).map((s) => ({
+            id: s.id,
+            sheetNumber: s.sheetNumber,
+            title: s.title === undefined ? null : s.title,
+            lyricsText: s.lyricsText || "",
+            lockedLines: [...(s.lockedLines || [])],
+            width: s.width ?? null,
+            minimized: Boolean(s.minimized),
+            minimizedAt: s.minimizedAt ?? null,
+          })),
+          instrumental: snap.instrumental,
+          audioReferences: snap.audioReferences,
+          imageReference: snap.imageReference,
+          activeLyricistId: snap.activeLyricistId || null,
+          activeLyricistIds: Array.isArray(snap.activeLyricistIds) ? snap.activeLyricistIds : [],
+        };
+        const resp = await fetch(`/api/projects/${pid}/restore-undo-state`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(restoreBody),
+        });
+        if (!resp.ok || epoch !== state.undoSyncEpoch) return;
+        const restoredProj = await resp.json().catch(() => null);
+        if (restoredProj && state.project?.id === pid && epoch === state.undoSyncEpoch) {
+          state.project = restoredProj;
+          refreshRestoredMediaElements();
+          setSaveStatus("Saved on D:");
+          refreshProjectList(restoredProj.id).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        if (epoch === state.undoSyncEpoch) {
+          setSaveStatus(`Save error: ${err?.message || "Sync failed"}`);
+        }
+      });
+  }
+
+  function cancelPendingUndoTimers() {
+    if (state.autosaveTimer) {
+      clearTimeout(state.autosaveTimer);
+      state.autosaveTimer = null;
+    }
+    if (state.artworkCropSyncTimer) {
+      clearTimeout(state.artworkCropSyncTimer);
+      state.artworkCropSyncTimer = null;
+    }
+    if (state.typingSnapshotTimer) {
+      clearTimeout(state.typingSnapshotTimer);
+      state.typingSnapshotTimer = null;
+    }
+    state.preTypingSnap = null;
+    if (state.artworkGestureTimer) {
+      clearTimeout(state.artworkGestureTimer);
+      state.artworkGestureTimer = null;
+    }
+    state.artworkGestureBaseline = null;
   }
 
   function applyEditorSnapshot(snap) {
     if (!snap || !state.project) return;
+    cancelPendingUndoTimers();
+
+    // Stop any playback cleanly if media changed/removed
+    const mainAudio = el("audioPlayer");
+    const prevInstSha = state.project.instrumental?.sha256 || null;
+    const nextInstSha = snap.instrumental?.sha256 || null;
+    const nextInstReady = snap.instrumental?.status === "ready";
+    if (!nextInstReady || prevInstSha !== nextInstSha) {
+      if (mainAudio && !mainAudio.paused) mainAudio.pause();
+      if (typeof stopGaplessEngine === "function") stopGaplessEngine();
+    }
+    const nextRefIds = new Set((snap.audioReferences || []).map((r) => r.id));
+    if (state.playingRefId) {
+      const prevRef = (state.project.audioReferences || []).find((r) => r.id === state.playingRefId);
+      const nextRef = (snap.audioReferences || []).find((r) => r.id === state.playingRefId);
+      if (!nextRefIds.has(state.playingRefId) || prevRef?.sha256 !== nextRef?.sha256) {
+        if (typeof pauseAllReferenceAudio === "function") pauseAllReferenceAudio();
+        state.playingRefId = null;
+      }
+    }
+    if (isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey) {
+      foobarApiPost("/api/playback/stop").catch(() => {});
+    }
+
+    if (snap.brief) {
+      state.project.brief = deepCloneJson(snap.brief);
+    }
+    if ("instrumental" in snap) {
+      state.project.instrumental = deepCloneJson(snap.instrumental || {});
+    }
+    if (Array.isArray(snap.audioReferences)) {
+      state.project.audioReferences = deepCloneJson(snap.audioReferences);
+    }
+    if ("imageReference" in snap) {
+      state.project.imageReference = deepCloneJson(snap.imageReference);
+    }
+    if ("activeLyricistIds" in snap || "activeLyricistId" in snap) {
+      const nextIds = Array.isArray(snap.activeLyricistIds)
+        ? [...snap.activeLyricistIds]
+        : snap.activeLyricistId
+        ? [snap.activeLyricistId]
+        : [];
+      state.project.activeLyricistIds = nextIds;
+      state.project.activeLyricistId = nextIds[0] || null;
+    }
+    if (Array.isArray(snap.lyricists)) {
+      state.lyricists = deepCloneJson(snap.lyricists);
+    }
+    if (Array.isArray(snap.customButtons)) {
+      state.customButtons = snap.customButtons.map(normalizeCustomButtonEntry).filter(Boolean);
+    }
+    if (snap.defaultAiButtons && typeof snap.defaultAiButtons === "object") {
+      state.defaultAiButtons = deepCloneJson(snap.defaultAiButtons);
+      saveDefaultAiButtonsState();
+    }
+    if (snap.activeMode) {
+      state.activeMode = snap.activeMode;
+      document.querySelectorAll(".mode-chip").forEach((b) => {
+        b.classList?.toggle?.("active", b.dataset?.action === state.activeMode);
+      });
+    }
+    if ("loopEnabled" in snap) {
+      state.loopEnabled = Boolean(snap.loopEnabled);
+      if (mainAudio) mainAudio.loop = state.loopEnabled;
+    }
+    if (snap.refRecorderSessions && typeof snap.refRecorderSessions === "object") {
+      state.refRecorderSessions = cloneRefRecorderSessionsMap(snap.refRecorderSessions);
+    }
+    if (snap.artworkCrop) {
+      state.artworkCrop = deepCloneJson(snap.artworkCrop);
+      const cropKey = artworkCropStorageKey(state.project);
+      if (cropKey && typeof localStorage !== "undefined") {
+        try {
+          if ((state.artworkCrop.zoom || 1) <= 1) localStorage.removeItem(cropKey);
+          else localStorage.setItem(cropKey, JSON.stringify(state.artworkCrop));
+        } catch {}
+      }
+      if (state.project.imageReference) {
+        state.project.imageReference.crop = { ...state.artworkCrop, summary: describeArtworkCrop(state.artworkCrop) };
+      }
+    }
+    if (snap.artworkModalLayout) {
+      state.artworkModalLayout = deepCloneJson(snap.artworkModalLayout);
+      const layoutKey = artworkMetaLayoutStorageKey(state.project);
+      if (layoutKey && typeof localStorage !== "undefined") {
+        try { localStorage.setItem(layoutKey, JSON.stringify(state.artworkModalLayout)); } catch {}
+      }
+      if (state.project.imageReference) {
+        state.project.imageReference.metaLayout = deepCloneJson(state.artworkModalLayout);
+      }
+    }
+    if (Array.isArray(snap.artworkMetaOrder)) {
+      state.artworkMetaOrder = [...snap.artworkMetaOrder];
+      const orderKey = artworkMetaOrderStorageKey(state.project);
+      if (orderKey && typeof localStorage !== "undefined") {
+        try { localStorage.setItem(orderKey, JSON.stringify(state.artworkMetaOrder)); } catch {}
+      }
+      if (state.project.imageReference) {
+        state.project.imageReference.metaOrder = [...state.artworkMetaOrder];
+      }
+    }
+
     if (Array.isArray(snap.sheets) && snap.sheets.length > 0) {
       const currentWidths = new Map((state.sheets || []).map((s) => [s.id, s.width ?? null]));
       state.sheets = snap.sheets.map((s) => ({
@@ -592,7 +889,7 @@
         if (ed) ed.value = sh.lyricsText || "";
       }
       syncPrimaryProjectFromSheets();
-      if (typeof renderSheetsStage === "function") renderSheetsStage();
+      persistSheetsToLocalStorage();
     } else {
       const active = getActiveSheet();
       if (active) {
@@ -604,13 +901,28 @@
       const ed = getActiveEditor();
       if (ed) ed.value = snap.lyricsText || "";
     }
-    renderLockedLines();
+
+    state.editingSheetTitleId = null;
+    state.editingMainVibe = false;
+    state.editingRefVibeId = null;
+    if (state.project.imageReference?.status !== "ready") {
+      closeArtworkModal();
+    }
+
+    renderProject();
+    syncDefaultAiButtonChipDom();
+    renderCustomButtons();
+    if (state.project.imageReference?.status === "ready") {
+      const modal = el("artworkModal");
+      if (modal && !modal.classList?.contains?.("hidden")) {
+        renderArtworkModalMeta();
+      }
+    }
     updateHistoryButtons();
-    scheduleAutosave();
+    queueUndoBackendSync(snap);
   }
 
-  function pushUndo() {
-    const snap = snapshotEditor();
+  function pushCapturedUndo(snap) {
     if (!snap) return;
     state.undoStack.push(snap);
     if (state.undoStack.length > 60) state.undoStack.shift();
@@ -618,13 +930,40 @@
     updateHistoryButtons();
   }
 
+  function pushUndo() {
+    if (state.preTypingSnap) {
+      if (state.typingSnapshotTimer) {
+        clearTimeout(state.typingSnapshotTimer);
+        state.typingSnapshotTimer = null;
+      }
+      const typedBaseline = state.preTypingSnap;
+      state.preTypingSnap = null;
+      state.undoStack.push(typedBaseline);
+      if (state.undoStack.length > 60) state.undoStack.shift();
+    }
+    pushCapturedUndo(snapshotEditor());
+  }
+
   function updateHistoryButtons() {
-    el("btnUndo").disabled = state.undoStack.length === 0;
+    const hasUndo = state.undoStack.length > 0 || Boolean(state.preTypingSnap);
+    el("btnUndo").disabled = !hasUndo;
     el("btnRedo").disabled = state.redoStack.length === 0;
   }
 
   function performUndo() {
-    if (!state.project || state.undoStack.length === 0) return;
+    if (!state.project) return;
+    if (state.preTypingSnap) {
+      if (state.typingSnapshotTimer) {
+        clearTimeout(state.typingSnapshotTimer);
+        state.typingSnapshotTimer = null;
+      }
+      const typedBaseline = state.preTypingSnap;
+      state.preTypingSnap = null;
+      state.undoStack.push(typedBaseline);
+      if (state.undoStack.length > 60) state.undoStack.shift();
+      state.redoStack = [];
+    }
+    if (state.undoStack.length === 0) return;
     state.redoStack.push(snapshotEditor());
     const prev = state.undoStack.pop();
     applyEditorSnapshot(prev);
@@ -754,6 +1093,7 @@
       state.editingMainVibe = false;
       state.editingRefVibeId = null;
       initSheetsForLoadedProject(proj);
+      cancelPendingUndoTimers();
       state.undoStack = [];
       state.redoStack = [];
       state.suggestions = [];
@@ -1567,8 +1907,13 @@
         committingRefVibe = true;
         const nextVal = String(vibeInput.value || "").trim().slice(0, 300);
         const cleared = nextVal === "";
-        state.editingRefVibeId = null;
         const liveRef = (state.project?.audioReferences || []).find((r) => r.id === ref.id) || ref;
+        const prevVal = String((liveRef.analysis && liveRef.analysis.vibeSummary) || "").trim();
+        const prevCleared = Boolean(liveRef.userClearedVibe);
+        const prevLocked = Boolean(liveRef.userLockedVibe);
+        const changed = nextVal !== prevVal || cleared !== prevCleared || !prevLocked;
+        if (changed) pushUndo();
+        state.editingRefVibeId = null;
         liveRef.userLockedVibe = true;
         liveRef.userClearedVibe = cleared;
         liveRef.analysis = { ...(liveRef.analysis || {}), vibeSummary: nextVal };
@@ -1700,6 +2045,7 @@
 
   async function removeAudioReference(refId) {
     if (!state.project) return;
+    const preSnap = snapshotEditor();
     const rAudio = state.refAudioMap[refId];
     if (rAudio) {
       rAudio.pause();
@@ -1724,6 +2070,7 @@
       });
       state.project = updated;
       renderAudioReferences();
+      pushCapturedUndo(preSnap);
       await refreshFoobarEngineStatus();
     } catch (err) {
       el("refStatus").textContent = `Remove error: ${err.message}`;
@@ -1931,13 +2278,28 @@
     return next;
   }
 
+  function scheduleArtworkGestureUndoCommit() {
+    if (state.artworkGestureTimer) clearTimeout(state.artworkGestureTimer);
+    state.artworkGestureTimer = setTimeout(() => {
+      if (state.artworkGestureBaseline) {
+        pushCapturedUndo(state.artworkGestureBaseline);
+        state.artworkGestureBaseline = null;
+      }
+      state.artworkGestureTimer = null;
+    }, 450);
+  }
+
   function handleArtworkWheel(deltaY) {
     if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    if (!state.artworkGestureBaseline) {
+      state.artworkGestureBaseline = snapshotEditor();
+    }
     const cur = state.artworkCrop || { zoom: 1, panX: 0, panY: 0 };
     const step = Math.min(0.35, Math.max(0.08, Math.abs(deltaY) * 0.0015));
     const candidateZoom = deltaY < 0 ? cur.zoom * (1 + step) : cur.zoom / (1 + step);
     const nextZoom = deltaY > 0 && candidateZoom <= 1.03 ? 1 : candidateZoom;
     setArtworkCrop(nextZoom, cur.panX, cur.panY || 0, true);
+    scheduleArtworkGestureUndoCommit();
   }
 
   function getImageDimensionsText(img) {
@@ -2823,6 +3185,7 @@
   async function handleResetHeldAiButton() {
     const target = state.aiBtnHoldMenu;
     if (!target) return;
+    const preSnap = snapshotEditor();
     if (target.kind === "default") {
       const item = state.defaultAiButtons?.[target.id];
       if (!item) return;
@@ -2837,6 +3200,7 @@
       item.edited = false;
       saveDefaultAiButtonsState();
       syncDefaultAiButtonChipDom();
+      pushCapturedUndo(preSnap);
     } else {
       const item = (state.customButtons || []).find((b) => b.id === target.id);
       if (!item) return;
@@ -2877,6 +3241,7 @@
         item.history = nextHistory;
       }
       renderCustomButtons();
+      pushCapturedUndo(preSnap);
     }
     hideAiButtonHoldMenu();
   }
@@ -2884,12 +3249,14 @@
   async function handleDeleteHeldAiButton() {
     const target = state.aiBtnHoldMenu;
     if (!target) return;
+    const preSnap = snapshotEditor();
     if (target.kind === "default") {
       const item = state.defaultAiButtons?.[target.id];
       if (item) {
         item.deleted = true;
         saveDefaultAiButtonsState();
         syncDefaultAiButtonChipDom();
+        pushCapturedUndo(preSnap);
       }
     } else {
       try {
@@ -2901,6 +3268,7 @@
         state.customButtons = (state.customButtons || []).filter((b) => b.id !== target.id);
       }
       renderCustomButtons();
+      pushCapturedUndo(preSnap);
     }
     if (
       state.editingButtonTarget &&
@@ -2915,6 +3283,7 @@
   async function handleUndoHeldAiButton() {
     const target = state.aiBtnHoldMenu;
     if (!target) return;
+    const preSnap = snapshotEditor();
     if (target.kind === "default") {
       const item = state.defaultAiButtons?.[target.id];
       if (!item || !Array.isArray(item.history) || item.history.length === 0) return;
@@ -2925,6 +3294,7 @@
       item.edited = Boolean(snap.edited);
       saveDefaultAiButtonsState();
       syncDefaultAiButtonChipDom();
+      pushCapturedUndo(preSnap);
     } else {
       const item = (state.customButtons || []).find((b) => b.id === target.id);
       if (!item || !Array.isArray(item.history) || item.history.length === 0) return;
@@ -2959,6 +3329,7 @@
         item.history = nextHistory;
       }
       renderCustomButtons();
+      pushCapturedUndo(preSnap);
     }
     hideAiButtonHoldMenu();
   }
@@ -3002,6 +3373,7 @@
 
   async function unapplyLyricistFromContext(lyricistId) {
     if (!state.project) return;
+    pushUndo();
     const nextIds = getActiveLyricistIds().filter((id) => id !== lyricistId);
     state.project.activeLyricistIds = nextIds;
     state.project.activeLyricistId = nextIds[0] || null;
@@ -3752,6 +4124,9 @@
     ) {
       const pid = state.project.id;
       if (target.mode === "main_instrumental") {
+        if (String(state.project.instrumental?.lyricsText || "").trim()) {
+          pushUndo();
+        }
         if (state.project.instrumental) {
           state.project.instrumental.lyricsText = "";
         }
@@ -3769,6 +4144,10 @@
           })
           .catch(() => {});
       } else if (target.mode === "audio_ref") {
+        const prevRef = (state.project.audioReferences || []).find((r) => r.id === target.id);
+        if (String(prevRef?.lyricsText || "").trim()) {
+          pushUndo();
+        }
         state.project.audioReferences = (state.project.audioReferences || []).map((r) =>
           r.id === target.id ? { ...r, lyricsText: "" } : r
         );
@@ -3797,6 +4176,7 @@
 
   async function toggleApplyLyricist(lyricistId) {
     if (!state.project) return;
+    pushUndo();
     const currentIds = getActiveLyricistIds();
     const nextIds = currentIds.includes(lyricistId)
       ? currentIds.filter((id) => id !== lyricistId)
@@ -3809,6 +4189,7 @@
   }
 
   async function deleteLyricistById(lyricistId) {
+    const preSnap = snapshotEditor();
     try {
       const resp = await apiJson(`/api/lyricists/${lyricistId}`, { method: "DELETE" });
       state.lyricists = Array.isArray(resp.lyricists) ? resp.lyricists : state.lyricists.filter((l) => l.id !== lyricistId);
@@ -3819,6 +4200,7 @@
       }
       renderLyricistButton();
       renderLyricistModalList();
+      pushCapturedUndo(preSnap);
     } catch (err) {
       const errEl = el("lyricistFormError");
       if (errEl) {
@@ -3966,15 +4348,17 @@
         delBtn.textContent = "×";
         delBtn.setAttribute("aria-label", `Remove button ${btnData.label}`);
         delBtn.addEventListener("click", async () => {
+          const preSnap = snapshotEditor();
           try {
             const resp = await apiJson(`/api/custom-buttons/${btnData.id}`, { method: "DELETE" });
             state.customButtons = Array.isArray(resp.buttons)
-              ? resp.buttons
+              ? resp.buttons.map(normalizeCustomButtonEntry).filter(Boolean)
               : state.customButtons.filter((b) => b.id !== btnData.id);
           } catch {
             state.customButtons = state.customButtons.filter((b) => b.id !== btnData.id);
           }
           renderCustomButtons();
+          pushCapturedUndo(preSnap);
         });
 
         pill.append(labelSpan, delBtn);
@@ -4291,6 +4675,10 @@
 
   function hideContextMenu() {
     el("lyricContextMenu").classList.add("hidden");
+    const sub = document.getElementById("spellingSubmenu");
+    if (sub && sub.classList) sub.classList.add("hidden");
+    const gMenu = document.getElementById("globalSpellContextMenu");
+    if (gMenu && gMenu.classList) gMenu.classList.add("hidden");
   }
 
   function getMaxSetupWidth() {
@@ -4563,14 +4951,13 @@
       document.addEventListener("touchend", onSetupResizeEnd);
     }
 
-    let typingSnapshotTimer = null;
-    let preTypingSnap = null;
-
     let resizingSheetId = null;
     let sheetStartX = 0;
     let sheetStartY = 0;
     let sheetStartWidth = 360;
     let sheetStartHeight = 420;
+    let sheetGestureStartSnap = null;
+    let sheetSwapMoved = false;
 
     let draggingSwapSheetId = null;
     let swapStartX = 0;
@@ -4803,18 +5190,21 @@
         captureSheetSelection();
         const sh = getSheetById(sheetId);
         if (!state.project || !sh) return;
-        if (!preTypingSnap) preTypingSnap = snapshotEditor();
+        if (!state.preTypingSnap) {
+          state.preTypingSnap = snapshotEditor();
+          updateHistoryButtons();
+        }
         sh.lyricsText = ed.value;
         syncPrimaryProjectFromSheets();
-        clearTimeout(typingSnapshotTimer);
-        typingSnapshotTimer = setTimeout(() => {
-          if (preTypingSnap) {
-            state.undoStack.push(preTypingSnap);
+        clearTimeout(state.typingSnapshotTimer);
+        state.typingSnapshotTimer = setTimeout(() => {
+          if (state.preTypingSnap) {
+            state.undoStack.push(state.preTypingSnap);
             if (state.undoStack.length > 60) state.undoStack.shift();
             state.redoStack = [];
+            state.preTypingSnap = null;
             updateHistoryButtons();
           }
-          preTypingSnap = null;
         }, 600);
         scheduleAutosave();
       });
@@ -4905,6 +5295,7 @@
               : 420;
           sheetStartX = xFromEv(ev);
           sheetStartY = yFromEv(ev);
+          sheetGestureStartSnap = snapshotEditor();
           resizingSheetId = sheetId;
           if (document.body?.classList) {
             document.body.classList.add("is-resizing-lyric-width");
@@ -4928,6 +5319,8 @@
             return;
           }
           if (ev.cancelable) ev.preventDefault();
+          sheetGestureStartSnap = snapshotEditor();
+          sheetSwapMoved = false;
           draggingSwapSheetId = sheetId;
           swapStartX = xFromEv(ev);
           swapTriggeredDist = 0;
@@ -5335,6 +5728,7 @@
             const tmp = state.sheets[idxA];
             state.sheets[idxA] = state.sheets[idxB];
             state.sheets[idxB] = tmp;
+            sheetSwapMoved = true;
             persistSheetsToLocalStorage();
             renderSheetsStage();
           }
@@ -5344,6 +5738,7 @@
 
     const onStagePointerEnd = () => {
       if (resizingSheetId) {
+        const rId = resizingSheetId;
         resizingSheetId = null;
         if (document.body?.classList) {
           document.body.classList.remove("is-resizing-lyric-width");
@@ -5353,10 +5748,28 @@
         } else {
           persistSheetsToLocalStorage();
         }
+        const shAfter = getSheetById(rId);
+        const startSnap = sheetGestureStartSnap;
+        sheetGestureStartSnap = null;
+        if (!state.lyricsPreviewFullscreen && startSnap) {
+          const prevSh = (startSnap.sheets || []).find((x) => x.id === rId);
+          if (
+            (prevSh && shAfter && prevSh.width !== shAfter.width) ||
+            startSnap.sharedSheetHeight !== (state.sharedSheetHeight ?? null)
+          ) {
+            pushCapturedUndo(startSnap);
+          }
+        }
       }
       if (draggingSwapSheetId) {
         draggingSwapSheetId = null;
         swapTriggeredDist = 0;
+        const startSnap = sheetGestureStartSnap;
+        sheetGestureStartSnap = null;
+        if (sheetSwapMoved && startSnap) {
+          pushCapturedUndo(startSnap);
+        }
+        sheetSwapMoved = false;
       }
     };
 
@@ -5403,6 +5816,29 @@
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const keyLow = String(e.key || "").toLowerCase();
+        if (keyLow === "z" || keyLow === "y") {
+          const active = document.activeElement;
+          const activeTag = String(active?.tagName || "").toUpperCase();
+          const isSheetTextarea = activeTag === "TEXTAREA" && active?.classList?.contains?.("lyrics-textarea");
+          const isOtherTextEntry =
+            activeTag === "INPUT" ||
+            activeTag === "SELECT" ||
+            active?.isContentEditable ||
+            (activeTag === "TEXTAREA" && !isSheetTextarea);
+          if (!state.refRecorder?.open && !state.exportModal?.open && !isOtherTextEntry) {
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            if (keyLow === "z" && !e.shiftKey) {
+              performUndo();
+            } else {
+              performRedo();
+            }
+            return;
+          }
+        }
+      }
+
       if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight") {
         const active = document.activeElement;
         const activeTag = String(active?.tagName || "").toUpperCase();
@@ -5418,10 +5854,14 @@
           const cur = state.artworkCrop || { zoom: 1, panX: 0, panY: 0 };
           if (cur.zoom > 1) {
             if (e.preventDefault) e.preventDefault();
+            if (!state.artworkGestureBaseline) {
+              state.artworkGestureBaseline = snapshotEditor();
+            }
             const step = 0.06;
             const dx = e.key === "ArrowLeft" ? step : e.key === "ArrowRight" ? -step : 0;
             const dy = e.key === "ArrowUp" ? step : e.key === "ArrowDown" ? -step : 0;
             setArtworkCrop(cur.zoom, (cur.panX || 0) + dx, (cur.panY || 0) + dy, true);
+            scheduleArtworkGestureUndoCommit();
           }
         }
       }
@@ -6348,6 +6788,8 @@
       try {
         if (target && target.mode === "main_instrumental" && state.project) {
           const exactTxt = txt ? rawTxt.slice(0, 24000) : "";
+          const prevTxt = String(state.project.instrumental?.lyricsText || "");
+          if (exactTxt !== prevTxt) pushUndo();
           const updatedProj = await apiJson(`/api/projects/${state.project.id}/instrumental`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
@@ -6365,6 +6807,8 @@
 
         if (target && target.mode === "audio_ref" && state.project) {
           const exactTxt = txt ? rawTxt.slice(0, 24000) : "";
+          const prevRef = (state.project.audioReferences || []).find((r) => r.id === target.id);
+          if (exactTxt !== String(prevRef?.lyricsText || "")) pushUndo();
           const updatedProj = await apiJson(`/api/projects/${state.project.id}/references/${target.id}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
@@ -6513,6 +6957,7 @@
         return;
       }
       if (errEl) errEl.classList.add("hidden");
+      const preSnap = snapshotEditor();
       try {
         const payload = {
           name,
@@ -6543,6 +6988,7 @@
           }
         }
         renderLyricistButton();
+        pushCapturedUndo(preSnap);
         openLyricistModal("list");
       } catch (err) {
         if (errEl) {
@@ -6672,6 +7118,7 @@
       }
       if (errEl) errEl.classList.add("hidden");
       const editTarget = state.editingButtonTarget || (state.editingCustomButtonId ? { kind: "custom", id: state.editingCustomButtonId } : null);
+      const preSnap = snapshotEditor();
       try {
         if (editTarget?.kind === "default") {
           const item = state.defaultAiButtons?.[editTarget.id];
@@ -6742,6 +7189,7 @@
             state.customButtons = [...(state.customButtons || []), normalized];
           }
         }
+        pushCapturedUndo(preSnap);
         if (labelEl) labelEl.value = "";
         if (instrEl) {
           instrEl.value = "";
@@ -7090,6 +7538,9 @@
     const commitBriefTitle = async () => {
       if (!state.project) return;
       const cleanTitle = (el("briefTitle").value || state.project.brief.title || "").trim();
+      if (cleanTitle !== String(state.project.brief.title || "")) {
+        pushUndo();
+      }
       el("briefTitle").value = cleanTitle;
       state.project.brief.title = cleanTitle;
       renderTitleLockSummary();
@@ -7098,6 +7549,9 @@
 
     const clearBriefTitle = async () => {
       if (!state.project) return;
+      if (String(state.project.brief.title || "") !== "") {
+        pushUndo();
+      }
       el("briefTitle").value = "";
       state.project.brief.title = "";
       renderTitleLockSummary();
@@ -7120,6 +7574,12 @@
         .trim()
         .replace(/\s*bpm$/i, "");
       const cleanKey = (el("inputManualKey").value || state.project.instrumental.manualKey || "").trim();
+      if (
+        cleanBpm !== String(state.project.instrumental.manualBpm || "") ||
+        cleanKey !== String(state.project.instrumental.manualKey || "")
+      ) {
+        pushUndo();
+      }
       el("inputManualBpm").value = cleanBpm;
       el("inputManualKey").value = cleanKey;
       state.project.instrumental.manualBpm = cleanBpm;
@@ -7130,6 +7590,9 @@
 
     const clearManualBpm = async () => {
       if (!state.project) return;
+      if (String(state.project.instrumental.manualBpm || "") !== "") {
+        pushUndo();
+      }
       el("inputManualBpm").value = "";
       state.project.instrumental.manualBpm = "";
       renderTempoKeySummary();
@@ -7139,6 +7602,9 @@
 
     const clearManualKey = async () => {
       if (!state.project) return;
+      if (String(state.project.instrumental.manualKey || "") !== "") {
+        pushUndo();
+      }
       el("inputManualKey").value = "";
       state.project.instrumental.manualKey = "";
       renderTempoKeySummary();
@@ -7168,6 +7634,7 @@
     el("audioFileInput").addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
       if (!file || !state.project) return;
+      const preSnap = snapshotEditor();
       el("audioStatus").classList.remove("hidden");
       el("audioStatus").textContent = "Analyzing BPM/Key & saving instrumental to D:...";
       try {
@@ -7191,6 +7658,7 @@
         if (!resp.ok) throw new Error(data.error || "Upload failed");
         state.project = data;
         renderProject();
+        pushCapturedUndo(preSnap);
       } catch (err) {
         el("audioStatus").textContent = `Upload error: ${err.message}`;
       } finally {
@@ -7200,6 +7668,7 @@
 
     el("btnRemoveAudio").addEventListener("click", async () => {
       if (!state.project) return;
+      const preSnap = snapshotEditor();
       try {
         const updated = await apiJson(`/api/projects/${state.project.id}/instrumental`, {
           method: "DELETE",
@@ -7207,6 +7676,7 @@
         state.project = updated;
         state.loopEnabled = false;
         renderProject();
+        pushCapturedUndo(preSnap);
         await refreshFoobarEngineStatus();
       } catch (err) {
         el("audioStatus").textContent = `Remove error: ${err.message}`;
@@ -7226,6 +7696,10 @@
         renderMainInstrumentalCard();
         committingMainVibe = false;
         return;
+      }
+      const prevVal = String(state.project.instrumental?.vibeSummary || "").trim();
+      if (nextVal !== prevVal || !state.project.instrumental?.userLockedVibe) {
+        pushUndo();
       }
       state.project.instrumental = {
         ...(state.project.instrumental || {}),
@@ -7630,50 +8104,108 @@
       return { stream: buildInternalAudioCaptureFallbackStreamJs(), isFallbackCarrier: true };
     }
 
-    async function acquirePermissiveScreenAudioStreamJs() {
-      const pauseVid = (s) => s.getVideoTracks?.().forEach((vt) => {
+    function keepScreenVideoAliveHeadlessJs(stream, isPhoneOrDeX) {
+      const vts = stream?.getVideoTracks ? stream.getVideoTracks() : [];
+      if (!vts.length) return () => {};
+      let vid = null;
+      if (isPhoneOrDeX && typeof document !== "undefined") {
         try {
-          vt.enabled = false;
-          if (!/Android|SamsungBrowser/i.test(navigator.userAgent || "") && s.getAudioTracks?.().length > 0) {
-            vt.stop();
-          }
+          vid = document.createElement("video");
+          vid.muted = true;
+          vid.playsInline = true;
+          vid.autoplay = true;
+          vid.style.cssText = "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;bottom:0;right:0;z-index:-1;";
+          vid.srcObject = new MediaStream(vts);
+          document.body.appendChild(vid);
+          vid.play().catch(() => {});
         } catch {}
-      });
+      } else {
+        vts.forEach((vt) => {
+          try {
+            vt.enabled = false;
+          } catch {}
+        });
+      }
+      return () => {
+        if (vid) {
+          try {
+            vid.pause();
+            vid.srcObject = null;
+            vid.remove();
+          } catch {}
+          vid = null;
+        }
+      };
+    }
+
+    async function acquirePermissiveScreenAudioStreamJs() {
+      const ua = navigator.userAgent || "";
+      const isPhoneOrDeX = /Android|Mobile|Samsung|DeX/i.test(ua);
+      let noAudioTrackFromPicker = false;
+      let policyOrDenied = false;
+
       if (navigator.mediaDevices?.getDisplayMedia) {
-        const tries = [
-          { video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: "include", surfaceSwitching: "include" },
-          { video: true, audio: true },
-          { audio: true },
-        ];
+        const tries = isPhoneOrDeX
+          ? [
+              { video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: "include" },
+              { video: true, audio: true },
+            ]
+          : [
+              { video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false }, systemAudio: "include", surfaceSwitching: "include" },
+              { video: true, audio: true },
+            ];
         for (const opts of tries) {
           try {
             const ds = await navigator.mediaDevices.getDisplayMedia(opts);
-            pauseVid(ds);
-            if (ds.getAudioTracks().length > 0) return { stream: ds };
-          } catch {}
+            const at = (ds.getAudioTracks ? ds.getAudioTracks() : []).filter((t) => t.readyState === "live");
+            if (at.length > 0) {
+              const releaseSink = keepScreenVideoAliveHeadlessJs(ds, isPhoneOrDeX);
+              return { stream: ds, releaseVideoSink: releaseSink };
+            }
+            noAudioTrackFromPicker = true;
+            ds.getTracks?.().forEach((t) => {
+              try { t.stop(); } catch {}
+            });
+            break;
+          } catch (err) {
+            const nm = err && err.name ? err.name : "";
+            if (nm === "TypeError" || nm === "OverconstrainedError") continue;
+            policyOrDenied = true;
+            break;
+          }
         }
       }
+
       try {
-        const devs = await navigator.mediaDevices?.enumerateDevices?.();
-        const inputs = (devs || []).filter((d) => d.kind === "audioinput");
-        const rx = /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal/i;
-        inputs.sort((a, b) => (rx.test(b.label) ? 1 : 0) - (rx.test(a.label) ? 1 : 0));
-        for (const dev of inputs) {
-          try {
-            const s = await navigator.mediaDevices.getUserMedia({
-              audio: dev.deviceId ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true,
-            });
-            if (s && s.getAudioTracks().length > 0) return { stream: s };
-          } catch {}
+        let micPerm = "unknown";
+        if (navigator.permissions?.query) {
+          const p = await navigator.permissions.query({ name: "microphone" });
+          micPerm = p.state;
+        }
+        if (!isPhoneOrDeX || micPerm === "granted") {
+          const devs = await navigator.mediaDevices?.enumerateDevices?.();
+          const rx = /stereo mix|loopback|what u hear|cable|voicemeeter|system|desktop|speaker|output|internal/i;
+          const phoneRx = /phone|handset|android|headset|built-in|mic/i;
+          const loopbackInputs = (devs || []).filter(
+            (d) => d.kind === "audioinput" && rx.test(d.label || "") && !phoneRx.test(d.label || "")
+          );
+          for (const dev of loopbackInputs) {
+            try {
+              const s = await navigator.mediaDevices.getUserMedia({
+                audio: dev.deviceId ? { deviceId: { ideal: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true,
+              });
+              if (s && s.getAudioTracks().length > 0) return { stream: s };
+            } catch {}
+          }
         }
       } catch {}
-      try {
-        if (navigator.mediaDevices?.getUserMedia) {
-          const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-          if (s && s.getAudioTracks().length > 0) return { stream: s };
-        }
-      } catch {}
-      return { stream: buildInternalAudioCaptureFallbackStreamJs(), isFallbackCarrier: true };
+
+      const msg = noAudioTrackFromPicker
+        ? 'Screen picker returned no audio track — check "Share audio" (mic excluded).'
+        : policyOrDenied
+        ? 'Screen audio capture cancelled or blocked — check "Share audio" (mic excluded).'
+        : 'Select a screen/tab and check "Share audio" to record screen audio (mic excluded).';
+      return { stream: buildInternalAudioCaptureFallbackStreamJs(), isFallbackCarrier: true, sourceLabel: msg };
     }
 
     function encodeLosslessWav24Js(channelData, sampleRate, startSample, endSample) {
@@ -8350,7 +8882,19 @@
             stream = rec.screenStream;
           } else {
             const cap = await acquirePermissiveScreenAudioStreamJs();
+            if (cap.isFallbackCarrier) {
+              cap.releaseVideoSink?.();
+              cap.stream?.getTracks?.().forEach((t) => {
+                try { t.stop(); } catch {}
+              });
+              setRefRecError(cap.sourceLabel || 'Check "Share audio" in the screen picker to record system audio.');
+              rec.phase = rec.clips.length > 0 ? "paused" : "idle";
+              syncRefRecorderUi();
+              return;
+            }
             stream = cap.stream;
+            rec.releaseScreenVideoSink?.();
+            rec.releaseScreenVideoSink = cap.releaseVideoSink || null;
             stream.getAudioTracks().forEach((at) => {
               at.onended = () => {
                 if (rec.phase === "recording" && rec.activeCaptureMode === "screen") {
@@ -8523,7 +9067,7 @@
       }
     }
 
-    async function uploadAudioReferenceFiles(files) {
+    async function uploadAudioReferenceFiles(files, opts = {}) {
       if (!files.length || !state.project) return null;
       const existingCount = Array.isArray(state.project.audioReferences)
         ? state.project.audioReferences.length
@@ -8538,7 +9082,9 @@
         return null;
       }
       const filesToUpload = files.slice(0, remainingSlots);
+      const preSnap = opts?.skipUndo ? null : snapshotEditor();
       let lastAddedRef = null;
+      let uploadedAny = false;
       try {
         for (let i = 0; i < filesToUpload.length; i++) {
           const file = filesToUpload[i];
@@ -8560,10 +9106,13 @@
           state.project = data;
           const refs = data.audioReferences || [];
           lastAddedRef = refs[refs.length - 1] || null;
+          uploadedAny = true;
         }
         renderAudioReferences();
+        if (uploadedAny && preSnap) pushCapturedUndo(preSnap);
         return lastAddedRef;
       } catch (err) {
+        if (uploadedAny && preSnap) pushCapturedUndo(preSnap);
         const statusEl = el("refStatus");
         if (statusEl) {
           statusEl.textContent = `Reference error: ${err.message}`;
@@ -8785,6 +9334,7 @@
         ? String(rec.editingFileName).replace(/\.[^.]+$/, "")
         : `Recording_${(state.project?.audioReferences?.length || 0) + 1}_${stamp}`;
       const wavFile = new File([wavBlob], `${baseStem}.wav`, { type: "audio/wav" });
+      const preSnap = snapshotEditor();
       const savedSessionState = {
         ...captureRecSnapshotJs(),
         sampleRate: rec.sampleRate || 48000,
@@ -8796,10 +9346,14 @@
       cleanupRefRecorderStreamsAndReset(true);
       if (targetRefId) {
         state.refRecorderSessions[targetRefId] = savedSessionState;
-        await replaceEditedAudioReferenceFile(targetRefId, wavFile);
+        const replaced = await replaceEditedAudioReferenceFile(targetRefId, wavFile);
+        if (replaced) pushCapturedUndo(preSnap);
       } else {
-        const added = await uploadAudioReferenceFiles([wavFile]);
-        if (added?.id) state.refRecorderSessions[added.id] = savedSessionState;
+        const added = await uploadAudioReferenceFiles([wavFile], { skipUndo: true });
+        if (added?.id) {
+          state.refRecorderSessions[added.id] = savedSessionState;
+          pushCapturedUndo(preSnap);
+        }
       }
     });
 
@@ -9125,6 +9679,7 @@
     el("imgFileInput").addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
       if (!file || !state.project) return;
+      const preSnap = snapshotEditor();
       el("imgStatus").classList.remove("hidden");
       el("imgStatus").textContent = "Analyzing artwork vibe & saving to D:...";
       try {
@@ -9150,6 +9705,7 @@
         state.project = data;
         setArtworkCrop(1, 0, 0, false);
         renderImageReference();
+        pushCapturedUndo(preSnap);
       } catch (err) {
         el("imgStatus").classList.remove("hidden");
         el("imgStatus").textContent = `Artwork error: ${err.message}`;
@@ -9162,6 +9718,7 @@
       if (e.preventDefault) e.preventDefault();
       if (e.stopPropagation) e.stopPropagation();
       if (!state.project) return;
+      const preSnap = snapshotEditor();
       if (state.artworkCropSyncTimer) {
         clearTimeout(state.artworkCropSyncTimer);
         state.artworkCropSyncTimer = null;
@@ -9177,6 +9734,7 @@
         state.project = updated;
         setArtworkCrop(1, 0, 0, false);
         renderImageReference();
+        pushCapturedUndo(preSnap);
       } catch (err) {
         el("imgStatus").classList.remove("hidden");
         el("imgStatus").textContent = `Remove error: ${err.message}`;
@@ -9195,6 +9753,7 @@
       boxWidth: 240,
       boxHeight: 240,
       sourceEl: null,
+      startSnap: null,
     };
 
     const startArtworkDrag = (sourceEl, clientX, clientY) => {
@@ -9215,6 +9774,7 @@
         boxWidth: bw,
         boxHeight: bh,
         sourceEl,
+        startSnap: snapshotEditor(),
       };
       if (state.artworkCrop && state.artworkCrop.zoom > 1 && sourceEl?.classList) {
         sourceEl.classList.add("is-dragging");
@@ -9251,10 +9811,15 @@
       if (!artworkDragState.dragging) return;
       const wasMoved = artworkDragState.moved;
       const src = artworkDragState.sourceEl;
+      const startSnap = artworkDragState.startSnap;
       artworkDragState.dragging = false;
       artworkDragState.moved = false;
       artworkDragState.sourceEl = null;
+      artworkDragState.startSnap = null;
       if (src?.classList) src.classList.remove("is-dragging");
+      if (wasMoved && ((state.artworkCrop?.zoom || 1) > 1) && startSnap) {
+        pushCapturedUndo(startSnap);
+      }
       if (wasMoved) {
         setTimeout(() => {
           state.suppressArtworkClick = false;
@@ -9353,6 +9918,9 @@
           if (e.stopPropagation) e.stopPropagation();
           if (!state.project) return;
           const cleanTitle = String(modalTitleInput.value || "").trim().slice(0, 120);
+          if (cleanTitle !== String(state.project.brief.title || "")) {
+            pushUndo();
+          }
           state.project.brief.title = cleanTitle;
           el("briefTitle").value = cleanTitle;
           renderTitleLockSummary();
@@ -9396,6 +9964,10 @@
           if (!state.project?.imageReference) return;
           const cleanDesc = String(modalDescInput.value || "").trim().slice(0, 1500);
           const locked = Boolean(cleanDesc);
+          const prevDesc = getImageEditableDescription(state.project.imageReference);
+          const prevLocked = Boolean(state.project.imageReference.userLockedDescription);
+          const preSnap =
+            cleanDesc !== prevDesc || locked !== prevLocked ? snapshotEditor() : null;
           try {
             const updated = await apiJson(`/api/projects/${state.project.id}/image`, {
               method: "PUT",
@@ -9414,6 +9986,7 @@
             state.project.imageReference.analysis = a;
             state.project.imageReference.userLockedDescription = locked;
           }
+          if (preSnap) pushCapturedUndo(preSnap);
           state.artworkModalEditingField = null;
           renderImageReference();
           renderArtworkModalMeta();
@@ -9435,6 +10008,7 @@
       startAbove: [],
       startBelow: ["title", "filename", "description"],
       activeRowEl: null,
+      startSnap: null,
     };
 
     const persistMetaLayout = async (nextLayout) => {
@@ -9475,6 +10049,7 @@
         startAbove: [...curLayout.above],
         startBelow: [...curLayout.below],
         activeRowEl: rowEl,
+        startSnap: snapshotEditor(),
       };
     };
 
@@ -9548,6 +10123,9 @@
     const onMetaReorderEnd = () => {
       if (!metaReorderState.dragging) return;
       const wasMoved = metaReorderState.moved;
+      const startAbove = metaReorderState.startAbove;
+      const startBelow = metaReorderState.startBelow;
+      const startSnap = metaReorderState.startSnap;
       if (metaReorderState.activeRowEl?.classList) {
         metaReorderState.activeRowEl.classList.remove("is-dragging");
       }
@@ -9559,7 +10137,15 @@
         startAbove: [],
         startBelow: ["title", "filename", "description"],
         activeRowEl: null,
+        startSnap: null,
       };
+      if (wasMoved && startSnap) {
+        const curAbove = state.artworkModalLayout?.above || [];
+        const curBelow = state.artworkModalLayout?.below || [];
+        if (curAbove.join(",") !== startAbove.join(",") || curBelow.join(",") !== startBelow.join(",")) {
+          pushCapturedUndo(startSnap);
+        }
+      }
       if (wasMoved) {
         setTimeout(() => {
           state.suppressArtworkMetaClick = false;
@@ -9845,6 +10431,7 @@
     });
 
     el("btnToggleLoop").addEventListener("click", async () => {
+      pushUndo();
       state.loopEnabled = !state.loopEnabled;
       audio.loop = state.loopEnabled;
       updateLoopButton();

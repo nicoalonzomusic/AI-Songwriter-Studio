@@ -970,11 +970,21 @@ export async function acquirePermissiveMicStream(preferredDeviceId?: string): Pr
 
   let { devices, env } = await listAudioInputDevices();
 
+  // Check if mic permission is already granted before attempting a pre-unlock probe
+  let micPermState: PermissionState | 'unknown' = 'unknown';
+  try {
+    if (navigator.permissions?.query) {
+      const p = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      micPermState = p.state;
+    }
+  } catch {}
+
   // If browser hasn't unlocked audioinput labels yet (common on first click), unlock once cleanly
   // so Apollo Twin USB on Windows PC or Phone Mic on Galaxy S9 DeX is discovered immediately.
-  const labelsWereLocked = devices.length === 0 || devices.every((d) => !d.label || /^Audio Input \d+$/i.test(d.label));
+  const labelsWereLocked =
+    devices.length === 0 || devices.every((d) => !d.label || /^Audio Input \d+$/i.test(d.label));
   let preUnlockedStream: MediaStream | null = null;
-  if (labelsWereLocked && !preferredDeviceId) {
+  if (labelsWereLocked && !preferredDeviceId && micPermState !== 'granted') {
     preUnlockedStream = await tryGUM({ audio: true });
     if (hasLiveAudio(preUnlockedStream)) {
       const refreshed = await listAudioInputDevices();
@@ -1231,6 +1241,9 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
   // IMPORTANT: Inspect environment SYNCHRONOUSLY before any `await` so Brave Beta / Android DeX / Chromium
   // never loses transient user-activation before navigator.mediaDevices.getDisplayMedia(...) is called!
   let env = detectCaptureEnvironment([]);
+  let policyOrPermissionDenied = false;
+  let deniedDetail = '';
+  let noAudioTrackFromPicker = false;
 
   if (navigator.mediaDevices?.getDisplayMedia) {
     const desktopCandidates: Array<Record<string, unknown>> = [
@@ -1243,44 +1256,25 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
           suppressLocalAudioPlayback: false,
           channelCount: { ideal: 2 },
           sampleRate: { ideal: 48000 },
-          sampleSize: { ideal: 24 },
-          googEchoCancellation: false,
-          googAutoGainControl: false,
-          googNoiseSuppression: false,
-          googHighpassFilter: false,
         },
         systemAudio: 'include',
         surfaceSwitching: 'include',
       },
+      { video: true, audio: true },
+    ];
+    // Phone/DeX: avoid exotic video frameRate / sampleSize constraints on the picker call itself so Android/Brave
+    // never burns transient user activation on OverconstrainedError/TypeError before opening MediaProjection.
+    const phoneDeXCandidates: Array<Record<string, unknown>> = [
       {
         video: true,
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
-          channelCount: { ideal: 2 },
-          sampleRate: { ideal: 48000 },
-        },
-      },
-      { video: true, audio: true },
-      { audio: true },
-    ];
-    const phoneDeXCandidates: Array<Record<string, unknown>> = [
-      {
-        video: { frameRate: { ideal: 10, max: 15 } },
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          suppressLocalAudioPlayback: false,
-          channelCount: { ideal: 2 },
-          sampleRate: { ideal: 48000 },
-          sampleSize: { ideal: 24 },
         },
         systemAudio: 'include',
       },
       { video: true, audio: true },
-      { audio: true },
     ];
 
     const candidates = env.isPhoneOrDeX ? phoneDeXCandidates : desktopCandidates;
@@ -1316,27 +1310,48 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
             releaseVideoSink,
           };
         }
+        // User accepted the screen/tab picker, but OS/browser delivered 0 audio tracks:
+        // do NOT re-pop a second/third screen picker right away.
+        noAudioTrackFromPicker = true;
         displayStream.getTracks().forEach((t) => {
           try {
             t.stop();
           } catch {}
         });
+        break;
       } catch (err) {
-        // If user explicitly cancelled the OS picker, don't keep popping repeated pickers
-        if (err instanceof Error && err.name === 'NotAllowedError') {
-          break;
+        const errName = err instanceof Error ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : String(err || '');
+        if (errName === 'TypeError' || errName === 'OverconstrainedError') {
+          // Safe constraint mismatch only — retry minimal { video: true, audio: true }
+          continue;
         }
+        if (errName === 'NotAllowedError' || errName === 'SecurityError' || errName === 'AbortError' || errName === 'NotFoundError') {
+          policyOrPermissionDenied = true;
+          deniedDetail = errMsg;
+        }
+        break;
       }
     }
   }
 
-  // Only enumerate existing loopback devices AFTER getDisplayMedia attempt — never request mic input here!
+  // Only enumerate existing loopback devices AFTER getDisplayMedia attempt — never trigger unsolicited mic prompts!
+  let micPerm: PermissionState | 'unknown' = 'unknown';
+  try {
+    if (navigator.permissions?.query) {
+      const p = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      micPerm = p.state;
+    }
+  } catch {}
+
   const listed = await listAudioInputDevices();
   const devices = listed.devices;
   env = listed.env;
 
-  // Fallback 1: Dedicated OS Loopback / Stereo Mix / Virtual Audio Cable / Remote Submix ONLY (strictly exclude mics)
-  const loopbackOnly = devices.filter((d) => d.isLoopback && !d.isPhoneMic);
+  // Fallback 1: Dedicated OS Loopback / Stereo Mix / Virtual Audio Cable / Remote Submix ONLY (strictly exclude mics).
+  // On Android/DeX without prior mic grant, skip getUserMedia so we never trigger an unrequested microphone prompt.
+  const canProbeLoopback = !env.isPhoneOrDeX || micPerm === 'granted';
+  const loopbackOnly = canProbeLoopback ? devices.filter((d) => d.isLoopback && !d.isPhoneMic) : [];
   for (const dev of loopbackOnly) {
     try {
       const s = await navigator.mediaDevices.getUserMedia({
@@ -1365,15 +1380,28 @@ export async function acquirePermissiveScreenAudioStream(targetCtx?: AudioContex
   // Fallback 2: Internal WebAudio / HTML5 <audio> direct digital capture bus ONLY — allowAcousticFallbackPickup is strictly FALSE
   // so Screen Record Audio NEVER records the phone or PC hardware microphone!
   const fallback = await buildInternalAudioCaptureFallbackStream(targetCtx || null, false);
+  let honestMessage = env.isSamsungDeX
+    ? 'Select a screen/tab and check "Share audio" in the DeX screen picker (mic excluded)'
+    : 'Select a screen/tab and check "Also share system/tab audio" (mic excluded)';
+  if (!fallback.hasAudioSource) {
+    if (noAudioTrackFromPicker) {
+      honestMessage = env.isPhoneOrDeX
+        ? 'Screen picker returned no audio track (on Android/DeX check "Share audio", play audio inside a Brave/Chrome tab, or use Windows Studio 127.0.0.1 — cross-app audio like Firefox may be blocked by Android)'
+        : 'Screen picker returned no audio track — check "Share audio" / "Also share tab audio" in the picker (mic excluded)';
+    } else if (policyOrPermissionDenied) {
+      const isPolicy = /policy|disallow|feature|iframe|permission denied by system/i.test(deniedDetail);
+      honestMessage = isPolicy
+        ? 'Screen audio capture blocked by embedder/system Permissions-Policy — open standalone tab or Windows Studio 127.0.0.1 (mic excluded)'
+        : env.isPhoneOrDeX
+        ? 'Screen audio capture cancelled or unavailable in DeX picker — check "Share audio" in a Brave/Chrome tab or use Windows Studio 127.0.0.1'
+        : 'Screen audio capture cancelled or blocked — re-click Record and check "Share audio" (mic excluded)';
+    }
+  }
   return {
     stream: fallback.stream,
     isFallbackCarrier: !fallback.hasAudioSource,
     releaseVideoSink: fallback.cleanup,
-    sourceLabel: fallback.hasAudioSource
-      ? fallback.description
-      : env.isSamsungDeX
-      ? 'Select a screen/tab and check "Share audio" in the DeX screen picker (mic excluded)'
-      : 'Select a screen/tab and check "Also share system/tab audio" (mic excluded)',
+    sourceLabel: fallback.hasAudioSource ? fallback.description : honestMessage,
     env,
   };
 }

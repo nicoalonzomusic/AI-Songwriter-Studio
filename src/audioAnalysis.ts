@@ -944,8 +944,67 @@ export async function extractWaveformPeaksFromFile(file: File | Blob, numBars = 
   }
 }
 
+export function analyzeAudioBufferDsp(
+  decoded: AudioBuffer | null,
+  file: { name: string }
+): FullAudioDspAnalysis {
+  if (!decoded) {
+    return {
+      estimatedBpm: null,
+      bpmConfidence: 0,
+      bpmCandidates: [],
+      estimatedKey: '',
+      keyConfidence: 0,
+      vibeSummary: `Uploaded reference (${file.name})`,
+      durationSec: 0,
+      channels: 1,
+    };
+  }
+  const sr = decoded.sampleRate || 44100;
+  const channels = decoded.numberOfChannels || 1;
+  const total = decoded.length || 0;
+  const dur = decoded.duration || total / Math.max(1, sr);
+  if (total < 1024) {
+    return {
+      estimatedBpm: null,
+      bpmConfidence: 0,
+      bpmCandidates: [],
+      estimatedKey: '',
+      keyConfidence: 0,
+      vibeSummary: `Uploaded audio (${dur.toFixed(1)}s)`,
+      durationSec: dur,
+      channels,
+    };
+  }
+  // Downsample up to 90s at <=22.05kHz (max ~8MB) instead of cloning full 48kHz stereo track into RAM
+  const stride = sr >= 40000 ? 2 : 1;
+  const workSr = sr / stride;
+  const maxWorkSamples = Math.min(Math.floor(total / stride), Math.round(workSr * 90));
+  const mono = new Float32Array(maxWorkSamples);
+  const c0 = decoded.getChannelData(0);
+  const c1 = channels > 1 ? decoded.getChannelData(1) : null;
+  if (stride === 1) {
+    if (c1) {
+      for (let i = 0; i < maxWorkSamples; i++) mono[i] = 0.5 * (c0[i] + c1[i]);
+    } else {
+      mono.set(c0.subarray(0, maxWorkSamples));
+    }
+  } else if (c1) {
+    for (let i = 0; i < maxWorkSamples; i++) {
+      const idx = i * stride;
+      mono[i] = 0.5 * (c0[idx] + c1[idx]);
+    }
+  } else {
+    for (let i = 0; i < maxWorkSamples; i++) {
+      mono[i] = c0[i * stride];
+    }
+  }
+  return analyzeMonoAudioDsp(mono, workSr, channels, dur);
+}
+
 function buildOnsetEnvelopesForGrid(
-  mono: Float32Array,
+  c0: Float32Array,
+  c1: Float32Array | null,
   sr: number
 ): { kickOnsetEnv: Float32Array; snareOnsetEnv: Float32Array; onsetRateHz: number } {
   const empty = {
@@ -953,18 +1012,31 @@ function buildOnsetEnvelopesForGrid(
     snareOnsetEnv: new Float32Array(0),
     onsetRateHz: 200,
   };
-  if (mono.length < 2048 || sr <= 0) return empty;
+  const totalSamples = c0?.length || 0;
+  if (totalSamples < 2048 || sr <= 0) return empty;
 
   const ds = sr >= 36000 ? 2 : 1;
   const workSr = sr / ds;
-  // Analyze up to the first 90s so Bar 1 phase reflects the actual intro/first drop
-  const maxWorkSamples = Math.min(Math.floor(mono.length / ds), Math.round(workSr * 90));
+  // Analyze up to the first 90s so Bar 1 phase reflects the actual intro/first drop without full-track copy
+  const maxWorkSamples = Math.min(Math.floor(totalSamples / ds), Math.round(workSr * 90));
   const work = new Float32Array(maxWorkSamples);
   if (ds === 1) {
-    work.set(mono.subarray(0, maxWorkSamples));
+    if (c1) {
+      for (let i = 0; i < maxWorkSamples; i++) work[i] = 0.5 * (c0[i] + c1[i]);
+    } else {
+      work.set(c0.subarray(0, maxWorkSamples));
+    }
+  } else if (c1) {
+    for (let i = 0; i < maxWorkSamples; i++) {
+      const idx0 = i * 2;
+      const idx1 = Math.min(totalSamples - 1, idx0 + 1);
+      work[i] = 0.25 * (c0[idx0] + c0[idx1] + c1[idx0] + c1[idx1]);
+    }
   } else {
     for (let i = 0; i < maxWorkSamples; i++) {
-      work[i] = 0.5 * (mono[i * 2] + mono[i * 2 + 1]);
+      const idx0 = i * 2;
+      const idx1 = Math.min(totalSamples - 1, idx0 + 1);
+      work[i] = 0.5 * (c0[idx0] + c0[idx1]);
     }
   }
 
@@ -1151,19 +1223,16 @@ export function extractDetailedWaveformFromAudioBuffer(
   buffer: AudioBuffer,
   overviewBars = 480,
   bpmHint?: number | null,
-  options?: { skipOnsetGrid?: boolean }
+  options?: { skipOnsetGrid?: boolean; liteWaveform?: boolean; maxChannelSamples?: number }
 ): DetailedWaveformData {
   const safeBars = Math.max(64, Math.min(1200, Math.round(overviewBars)));
   const totalSamples = buffer.length || 0;
-  const sampleRate = buffer.sampleRate || 44100;
+  let sampleRate = buffer.sampleRate || 44100;
   const durationSec = buffer.duration || 0;
   const rawChanCount = buffer.numberOfChannels || 1;
   const isStereo = rawChanCount >= 2;
-  const channels: Float32Array[] = [];
-  for (let ch = 0; ch < (isStereo ? 2 : 1); ch++) {
-    const src = buffer.getChannelData(Math.min(ch, rawChanCount - 1));
-    channels.push(new Float32Array(src));
-  }
+  const src0 = totalSamples > 0 ? buffer.getChannelData(0) : new Float32Array(0);
+  const src1 = isStereo && totalSamples > 0 ? buffer.getChannelData(Math.min(1, rawChanCount - 1)) : null;
 
   const peaksL = new Float32Array(safeBars);
   const rmsL = new Float32Array(safeBars);
@@ -1175,7 +1244,7 @@ export function extractDetailedWaveformFromAudioBuffer(
 
   if (totalSamples === 0 || durationSec <= 0) {
     return {
-      channels,
+      channels: [],
       isStereo,
       sampleRate,
       durationSec: 0,
@@ -1194,17 +1263,15 @@ export function extractDetailedWaveformFromAudioBuffer(
     };
   }
 
-  const c0 = channels[0];
-  const c1 = isStereo ? channels[1] : null;
   const samplesPerBar = totalSamples / safeBars;
 
   // Normalize globally relative to peak amplitude so quiet & mastered tracks both look Pro Tools / BeatStars accurate
   let globalPeak = 1e-4;
   for (let i = 0; i < totalSamples; i += Math.max(1, Math.floor(totalSamples / 20000))) {
-    const a0 = Math.abs(c0[i]);
+    const a0 = Math.abs(src0[i]);
     if (a0 > globalPeak) globalPeak = a0;
-    if (c1) {
-      const a1 = Math.abs(c1[i]);
+    if (src1) {
+      const a1 = Math.abs(src1[i]);
       if (a1 > globalPeak) globalPeak = a1;
     }
   }
@@ -1236,19 +1303,19 @@ export function extractDetailedWaveformFromAudioBuffer(
     let cnt = 0;
 
     for (let i = start; i < end; i += stride) {
-      const s0 = c0[i];
+      const s0 = src0[i];
       const a0 = Math.abs(s0);
       if (a0 > pkL) pkL = a0;
       sqL += s0 * s0;
 
-      if (c1) {
-        const s1 = c1[i];
+      if (src1) {
+        const s1 = src1[i];
         const a1 = Math.abs(s1);
         if (a1 > pkR) pkR = a1;
         sqR += s1 * s1;
       }
 
-      const monoS = c1 ? 0.5 * (s0 + c1[i]) : s0;
+      const monoS = src1 ? 0.5 * (s0 + src1[i]) : s0;
       lpPrev = lpPrev + alphaLow * (monoS - lpPrev);
       const hpOut = alphaHigh * (hpPrevOut + monoS - hpPrevIn);
       hpPrevIn = monoS;
@@ -1289,13 +1356,7 @@ export function extractDetailedWaveformFromAudioBuffer(
   let downbeatOffsetSec = 0;
 
   if (!options?.skipOnsetGrid) {
-    const monoFull = new Float32Array(totalSamples);
-    if (c1) {
-      for (let i = 0; i < totalSamples; i++) monoFull[i] = 0.5 * (c0[i] + c1[i]);
-    } else {
-      monoFull.set(c0);
-    }
-    const envRes = buildOnsetEnvelopesForGrid(monoFull, sampleRate);
+    const envRes = buildOnsetEnvelopesForGrid(src0, src1, sampleRate);
     kickOnsetEnv = envRes.kickOnsetEnv;
     snareOnsetEnv = envRes.snareOnsetEnv;
     onsetRateHz = envRes.onsetRateHz;
@@ -1303,6 +1364,28 @@ export function extractDetailedWaveformFromAudioBuffer(
       bpmHint && Number.isFinite(bpmHint) && bpmHint > 0
         ? computeBpmGridOriginFromOnsets(kickOnsetEnv, snareOnsetEnv, onsetRateHz, bpmHint, durationSec)
         : 0;
+  }
+
+  // Clone raw PCM channels only when needed (skip on liteWaveform or decimate cleanly when exceedingly huge for mobile RAM safety)
+  const channels: Float32Array[] = [];
+  if (!options?.liteWaveform) {
+    const maxCap = Math.max(65536, options?.maxChannelSamples ?? 16_000_000);
+    const chanStride = totalSamples > maxCap ? Math.ceil(totalSamples / maxCap) : 1;
+    if (chanStride <= 1) {
+      channels.push(new Float32Array(src0));
+      if (src1) channels.push(new Float32Array(src1));
+    } else {
+      const outLen = Math.floor(totalSamples / chanStride);
+      const d0 = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) d0[i] = src0[i * chanStride];
+      channels.push(d0);
+      if (src1) {
+        const d1 = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i++) d1[i] = src1[i * chanStride];
+        channels.push(d1);
+      }
+      sampleRate = sampleRate / chanStride;
+    }
   }
 
   return {

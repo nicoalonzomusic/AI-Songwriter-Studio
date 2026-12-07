@@ -3713,3 +3713,45 @@ body.is-lyrics-fullscreen .studio-layout {
   color: #fecaca;
 }
 
+/* Real-time Spell Checker & Windows 11 Notepad-style Spelling Submenu */
+.spell-underline-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 45;
+  overflow: hidden;
+}
+
+.spell-wave-mark {
+  position: absolute;
+  height: 3.5px;
+  pointer-events: none;
+  background-repeat: repeat-x;
+  background-position: 0 bottom;
+  background-size: 6px 3.5px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='4' viewBox='0 0 6 4'%3E%3Cpath d='M0 3 Q1.5 0.5 3 2.5 T6 2.5' fill='none' stroke='%23ef4444' stroke-width='1.25' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.context-item-has-submenu {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.context-submenu-arrow {
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.spell-submenu {
+  z-index: 120;
+  min-width: 190px;
+  max-width: 260px;
+}
+
+.spell-suggest-primary {
+  font-weight: 700;
+  color: #ffffff;
+}

@@ -11,6 +11,7 @@ import math
 import mimetypes
 import os
 import re
+import shutil
 import struct
 import subprocess
 import threading
@@ -1601,6 +1602,263 @@ class ProjectStore:
         self._write_project_json(pdir, merged)
         return self.load_project(project_id)
 
+    def _stash_file_by_sha(
+        self,
+        pdir: Path,
+        rel_or_path: str | Path,
+        allowed_subdirs: tuple[str, ...] = ("media", "references", "artwork"),
+    ) -> str | None:
+        if not rel_or_path:
+            return None
+        try:
+            target = (
+                (pdir / rel_or_path).resolve()
+                if isinstance(rel_or_path, str)
+                else Path(rel_or_path).resolve()
+            )
+        except Exception:
+            return None
+        in_allowed = False
+        for sub in allowed_subdirs:
+            try:
+                target.relative_to((pdir / sub).resolve())
+                in_allowed = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed or not target.is_file():
+            return None
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        stash_dir = pdir / "_undo_stash" / "by_sha" / digest
+        stash_dir.mkdir(parents=True, exist_ok=True)
+        stash_file = stash_dir / target.name
+        if stash_file.is_file():
+            target.unlink()
+        else:
+            shutil.move(str(target), str(stash_file))
+        return digest
+
+    def _restore_file_from_stash(
+        self,
+        pdir: Path,
+        rel_path: str,
+        expected_sha256: str,
+        allowed_subdir: str,
+    ) -> bool:
+        if not rel_path or not expected_sha256 or not re.fullmatch(r"[0-9a-fA-F]{64}", str(expected_sha256)):
+            return False
+        norm_sha = str(expected_sha256).lower()
+        allowed_root = (pdir / allowed_subdir).resolve()
+        target = (pdir / rel_path).resolve()
+        try:
+            target.relative_to(allowed_root)
+        except ValueError:
+            return False
+        if target.is_file():
+            cur_sha = hashlib.sha256(target.read_bytes()).hexdigest().lower()
+            if cur_sha == norm_sha:
+                return True
+            self._stash_file_by_sha(pdir, target, (allowed_subdir,))
+        stash_dir = pdir / "_undo_stash" / "by_sha" / norm_sha
+        if not stash_dir.is_dir():
+            return False
+        candidate = stash_dir / target.name
+        if not candidate.is_file():
+            files = [p for p in stash_dir.iterdir() if p.is_file()]
+            if not files:
+                return False
+            candidate = files[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(candidate), str(target))
+        return target.is_file()
+
+    def restore_project_undo_state(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Restore complete Lyrics-workspace project state & stashed media for unified Undo/Redo."""
+        with self._io_lock:
+            pdir = self._project_dir(project_id)
+            if not pdir.exists():
+                raise ProjectError(f"Project '{project_id}' not found.")
+
+            existing = self.load_project(project_id)
+            merged = dict(existing)
+
+            if isinstance(payload.get("brief"), dict):
+                merged["brief"] = dict(payload["brief"])
+
+            # Restore Main Instrumental + media file
+            if "instrumental" in payload:
+                in_inst = dict(payload.get("instrumental") or {}) if isinstance(payload.get("instrumental"), dict) else {}
+                prev_inst = dict(existing.get("instrumental") or {})
+                prev_rel = str(prev_inst.get("relativePath") or "")
+                want_ready = in_inst.get("status") == "ready" and bool(in_inst.get("relativePath"))
+                target_rel = str(in_inst.get("relativePath") or "") if want_ready else ""
+                target_sha = str(in_inst.get("sha256") or "") if want_ready else ""
+                if prev_rel and (not want_ready or prev_rel != target_rel):
+                    self._stash_file_by_sha(pdir, prev_rel, ("media",))
+
+                manual_bpm = in_inst.get("manualBpm")
+                manual_key = in_inst.get("manualKey") if in_inst.get("manualKey") is not None else ""
+                loop_start = in_inst.get("loopStart")
+                loop_end = in_inst.get("loopEnd")
+
+                if want_ready and target_sha and self._restore_file_from_stash(pdir, target_rel, target_sha, "media"):
+                    restored_inst: dict[str, Any] = {
+                        "relativePath": target_rel,
+                        "displayName": in_inst.get("displayName") or Path(target_rel).name,
+                        "sizeBytes": int((pdir / target_rel).stat().st_size),
+                        "sha256": target_sha.lower(),
+                        "manualBpm": manual_bpm,
+                        "manualKey": str(manual_key or "")[:32],
+                        "estimatedBpm": in_inst.get("estimatedBpm"),
+                        "estimatedKey": str(in_inst.get("estimatedKey") or "")[:32],
+                        "loopStart": loop_start,
+                        "loopEnd": loop_end,
+                        "durationSeconds": in_inst.get("durationSeconds"),
+                        "vibeSummary": str(in_inst.get("vibeSummary") or "").strip()[:300],
+                        "userLockedVibe": bool(in_inst.get("userLockedVibe")),
+                        "lyricsText": str(in_inst.get("lyricsText") or "").replace("\r\n", "\n")[:24000],
+                        "analysis": dict(in_inst["analysis"]) if isinstance(in_inst.get("analysis"), dict) else None,
+                        "status": "ready",
+                        "statusMessage": "Ready",
+                    }
+                    merged["instrumental"] = restored_inst
+                else:
+                    merged["instrumental"] = {
+                        "relativePath": None,
+                        "displayName": None,
+                        "sizeBytes": None,
+                        "sha256": None,
+                        "manualBpm": manual_bpm,
+                        "manualKey": str(manual_key or "")[:32],
+                        "estimatedBpm": None,
+                        "estimatedKey": "",
+                        "loopStart": loop_start,
+                        "loopEnd": loop_end,
+                        "durationSeconds": None,
+                        "vibeSummary": "",
+                        "userLockedVibe": False,
+                        "lyricsText": "",
+                        "analysis": None,
+                        "status": "none",
+                        "statusMessage": "No instrumental uploaded.",
+                    }
+
+            # Restore Audio References + files
+            if "audioReferences" in payload:
+                raw_refs = payload.get("audioReferences") if isinstance(payload.get("audioReferences"), list) else []
+                target_refs_clean = [dict(r) for r in raw_refs[:MAX_AUDIO_REFERENCES] if isinstance(r, dict)]
+                target_by_rel = {
+                    str(r.get("relativePath") or ""): str(r.get("sha256") or "").lower()
+                    for r in target_refs_clean
+                    if r.get("status") == "ready" and r.get("relativePath")
+                }
+                for prev_ref in existing.get("audioReferences") or []:
+                    if not isinstance(prev_ref, dict):
+                        continue
+                    prev_rel = str(prev_ref.get("relativePath") or "")
+                    if prev_rel and prev_rel not in target_by_rel:
+                        self._stash_file_by_sha(pdir, prev_rel, ("references",))
+
+                restored_refs: list[dict[str, Any]] = []
+                for ref_item in target_refs_clean:
+                    rel = str(ref_item.get("relativePath") or "")
+                    sha = str(ref_item.get("sha256") or "").lower()
+                    if ref_item.get("status") == "ready" and rel and sha:
+                        ok = self._restore_file_from_stash(pdir, rel, sha, "references")
+                        if not ok:
+                            continue
+                        copied = dict(ref_item)
+                        copied["relativePath"] = rel
+                        copied["sha256"] = sha
+                        copied["status"] = "ready"
+                        copied["sizeBytes"] = int((pdir / rel).stat().st_size)
+                        copied["lyricsText"] = str(copied.get("lyricsText") or "").replace("\r\n", "\n")[:24000]
+                        restored_refs.append(copied)
+                merged["audioReferences"] = restored_refs
+
+            # Restore Image Reference + artwork file
+            if "imageReference" in payload:
+                in_img = payload.get("imageReference")
+                artwork_dir = pdir / "artwork"
+                want_img = (
+                    isinstance(in_img, dict)
+                    and in_img.get("status") == "ready"
+                    and bool(in_img.get("relativePath"))
+                    and bool(in_img.get("sha256"))
+                )
+                target_img_rel = str(in_img.get("relativePath") or "") if want_img else ""
+                if artwork_dir.is_dir():
+                    for cur_file in artwork_dir.iterdir():
+                        if cur_file.is_file() and not cur_file.name.startswith("."):
+                            cur_rel = f"artwork/{cur_file.name}"
+                            if not want_img or cur_rel != target_img_rel:
+                                self._stash_file_by_sha(pdir, cur_file, ("artwork",))
+
+                if want_img and self._restore_file_from_stash(
+                    pdir,
+                    target_img_rel,
+                    str(in_img.get("sha256") or ""),
+                    "artwork",
+                ):
+                    restored_img = dict(in_img)
+                    restored_img["status"] = "ready"
+                    restored_img["sizeBytes"] = int((pdir / target_img_rel).stat().st_size)
+                    restored_img["sha256"] = str(in_img.get("sha256") or "").lower()
+                    restored_img["crop"] = _clamp_and_describe_crop(restored_img.get("crop"))
+                    norm_layout = _normalize_meta_layout(restored_img.get("metaLayout"), restored_img.get("metaOrder"))
+                    restored_img["metaLayout"] = norm_layout
+                    restored_img["metaOrder"] = _meta_order_from_layout(norm_layout)
+                    merged["imageReference"] = restored_img
+                else:
+                    merged["imageReference"] = None
+
+            # Restore lyrics, locked lines & sheets
+            if isinstance(payload.get("lyricsText"), str):
+                lyrics_text = payload["lyricsText"]
+                raw_locked = payload.get("lockedLines") if isinstance(payload.get("lockedLines"), list) else []
+                clean_locked = [str(x).strip() for x in raw_locked if str(x).strip()]
+                merged["lyricsText"] = lyrics_text
+                merged["lockedLines"] = clean_locked
+                merged["sections"] = lyrics_text_to_sections(lyrics_text, clean_locked)
+
+            if isinstance(payload.get("sheets"), list):
+                saved_sheets: list[dict[str, Any]] = []
+                for idx, s in enumerate(payload["sheets"][:3]):
+                    if not isinstance(s, dict):
+                        continue
+                    snum = int(s.get("sheetNumber") or (idx + 1))
+                    sh_obj: dict[str, Any] = {
+                        "id": str(s.get("id") or f"sheet-{snum}"),
+                        "sheetNumber": snum,
+                        "lyricsText": str(s.get("lyricsText") or "")[:60000],
+                        "lockedLines": [str(x).strip() for x in (s.get("lockedLines") or []) if str(x).strip()],
+                        "width": s.get("width"),
+                        "minimized": bool(s.get("minimized")),
+                        "minimizedAt": s.get("minimizedAt"),
+                    }
+                    if "title" in s and s["title"] is not None:
+                        sh_obj["title"] = str(s["title"])[:120]
+                    saved_sheets.append(sh_obj)
+                if saved_sheets:
+                    merged["sheets"] = saved_sheets
+
+            if "activeLyricistIds" in payload or "activeLyricistId" in payload:
+                raw_ids = payload.get("activeLyricistIds")
+                if not isinstance(raw_ids, list):
+                    raw_ids = [payload.get("activeLyricistId")] if payload.get("activeLyricistId") else []
+                clean_ids: list[str] = []
+                for lid in raw_ids:
+                    s_id = str(lid or "").strip()
+                    if s_id and s_id not in clean_ids and self.get_lyricist(s_id):
+                        clean_ids.append(s_id)
+                merged["activeLyricistIds"] = clean_ids
+                merged["activeLyricistId"] = clean_ids[0] if clean_ids else None
+
+            merged["id"] = project_id
+            merged["updatedAt"] = _utc_now()
+            self._write_project_json(pdir, merged)
+            return self.load_project(project_id)
+
     def attach_instrumental(
         self,
         project_id: str,
@@ -1617,7 +1875,13 @@ class ProjectStore:
         safe_name = sanitize_filename(filename)
         media_dir = pdir / "media"
         media_dir.mkdir(parents=True, exist_ok=True)
+        existing_project = self.load_project(project_id)
+        prev_rel = str((existing_project.get("instrumental") or {}).get("relativePath") or "")
+        if prev_rel:
+            self._stash_file_by_sha(pdir, prev_rel, ("media",))
         dest = media_dir / safe_name
+        if dest.is_file():
+            self._stash_file_by_sha(pdir, dest, ("media",))
 
         tmp_dest = media_dir / f".{safe_name}.tmp"
         tmp_dest.write_bytes(data)
@@ -1746,13 +2010,7 @@ class ProjectStore:
         inst = dict(project.get("instrumental") or {})
         rel = inst.get("relativePath")
         if rel:
-            target = (pdir / rel).resolve()
-            try:
-                target.relative_to((pdir / "media").resolve())
-                if target.is_file():
-                    target.unlink()
-            except ValueError:
-                pass
+            self._stash_file_by_sha(pdir, rel, ("media",))
         inst.update(
             {
                 "relativePath": None,
@@ -1935,6 +2193,8 @@ class ProjectStore:
         refs_dir.mkdir(parents=True, exist_ok=True)
         stored_name = f"{ref_id}_{safe_name}"
         dest = refs_dir / stored_name
+        if dest.is_file():
+            self._stash_file_by_sha(pdir, dest, ("references",))
         tmp_dest = refs_dir / f".{stored_name}.tmp"
         tmp_dest.write_bytes(data)
         tmp_dest.replace(dest)
@@ -1964,13 +2224,7 @@ class ProjectStore:
                 if isinstance(item, dict) and item.get("id") == ref_id:
                     old_rel = item.get("relativePath")
                     if old_rel and old_rel != f"references/{stored_name}":
-                        old_path = (pdir / old_rel).resolve()
-                        try:
-                            old_path.relative_to(refs_dir.resolve())
-                            if old_path.is_file():
-                                old_path.unlink()
-                        except ValueError:
-                            pass
+                        self._stash_file_by_sha(pdir, old_rel, ("references",))
                     updated = dict(item)
                     updated["relativePath"] = f"references/{stored_name}"
                     updated["displayName"] = Path(filename).name
@@ -2004,13 +2258,7 @@ class ProjectStore:
             if item.get("id") == ref_id:
                 rel = item.get("relativePath")
                 if rel:
-                    target = (pdir / rel).resolve()
-                    try:
-                        target.relative_to((pdir / "references").resolve())
-                        if target.is_file():
-                            target.unlink()
-                    except ValueError:
-                        pass
+                    self._stash_file_by_sha(pdir, rel, ("references",))
             else:
                 kept.append(item)
         project["audioReferences"] = kept
@@ -2047,11 +2295,11 @@ class ProjectStore:
         artwork_dir = pdir / "artwork"
         artwork_dir.mkdir(parents=True, exist_ok=True)
 
-        # Clean up any previous artwork files in project artwork folder
+        # Stash any previous artwork files so Undo/Redo can restore them byte-for-byte
         for old in artwork_dir.iterdir():
             if old.is_file() and not old.name.startswith("."):
                 try:
-                    old.unlink()
+                    self._stash_file_by_sha(pdir, old, ("artwork",))
                 except OSError:
                     pass
 
@@ -2212,13 +2460,7 @@ class ProjectStore:
         project = self.load_project(project_id)
         img = project.get("imageReference")
         if isinstance(img, dict) and img.get("relativePath"):
-            target = (pdir / img["relativePath"]).resolve()
-            try:
-                target.relative_to((pdir / "artwork").resolve())
-                if target.is_file():
-                    target.unlink()
-            except ValueError:
-                pass
+            self._stash_file_by_sha(pdir, img["relativePath"], ("artwork",))
         project["imageReference"] = None
         project["updatedAt"] = _utc_now()
         (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
@@ -3153,4 +3395,117 @@ class ProjectStore:
             raise ProjectError(f"Custom button '{safe_id}' not found.")
         self._write_custom_buttons_raw(kept)
         return kept
+
+    def replace_custom_buttons(self, buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Atomically replace custom buttons list for unified Undo/Redo synchronization."""
+        cleaned: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in buttons or []:
+            if not isinstance(item, dict):
+                continue
+            raw_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("id") or "")) or f"cbtn_{uuid.uuid4().hex[:8]}"
+            if raw_id in seen_ids:
+                continue
+            seen_ids.add(raw_id)
+            clean_label = str(item.get("label") or "").strip()[:64]
+            if not clean_label:
+                continue
+            clean_instruction = str(item.get("instruction") or "").strip()[:24000]
+            orig_label = str(item.get("initialLabel") or clean_label).strip()[:64] or clean_label
+            orig_instr = str(
+                item.get("initialInstruction") if "initialInstruction" in item else clean_instruction
+            )[:24000]
+            raw_hist = item.get("history") if isinstance(item.get("history"), list) else []
+            norm_hist = [
+                {
+                    "label": str(h.get("label") or "").strip()[:64],
+                    "instruction": str(h.get("instruction") or "")[:24000],
+                    "edited": bool(h.get("edited")),
+                }
+                for h in raw_hist
+                if isinstance(h, dict) and str(h.get("label") or "").strip()
+            ][-40:]
+            cleaned.append(
+                {
+                    "id": raw_id,
+                    "label": clean_label,
+                    "instruction": clean_instruction,
+                    "initialLabel": orig_label,
+                    "initialInstruction": orig_instr,
+                    "edited": bool(item.get("edited")),
+                    "history": norm_hist,
+                    "createdAt": str(item.get("createdAt") or _utc_now()),
+                    "updatedAt": str(item.get("updatedAt") or _utc_now()),
+                }
+            )
+        self._write_custom_buttons_raw(cleaned)
+        return cleaned
+
+    def replace_lyricists(self, lyricists: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Atomically replace saved Lyricists list for unified Undo/Redo synchronization."""
+        cleaned: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in lyricists or []:
+            if not isinstance(item, dict):
+                continue
+            raw_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("id") or "")) or f"lyr_{uuid.uuid4().hex[:8]}"
+            if raw_id in seen_ids:
+                continue
+            seen_ids.add(raw_id)
+            clean_name = str(item.get("name") or "").strip()[:80]
+            if not clean_name:
+                continue
+            raw_pers = str(item.get("personality") or item.get("styleNotes") or "").strip()[:240]
+            raw_refs = item.get("referenceLyrics") if isinstance(item.get("referenceLyrics"), list) else []
+            norm_refs: list[dict[str, Any]] = []
+            for idx, r in enumerate(raw_refs):
+                if not isinstance(r, dict):
+                    continue
+                txt = str(r.get("text") or "").strip()[:24000]
+                ocr = str(r.get("ocrText") or "").strip()[:12000]
+                vibe = str(r.get("vibeSummary") or "").strip()[:320]
+                eff = txt or ocr or vibe
+                if not eff:
+                    continue
+                r_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(r.get("id") or "")) or f"lref_{idx + 1}_{uuid.uuid4().hex[:6]}"
+                src = str(r.get("source") or "manual").strip().lower()
+                entry: dict[str, Any] = {
+                    "id": r_id,
+                    "title": str(r.get("title") or "").strip()[:120] or f"Reference Lyrics {len(norm_refs) + 1}",
+                    "source": src if src in ("file", "manual", "library", "image") else "manual",
+                    "text": eff,
+                    "lineCount": len([ln for ln in eff.splitlines() if ln.strip()]),
+                }
+                for opt_key in ("fileName", "fileType", "vibeSummary", "ocrText", "imageUrl", "mediaFile"):
+                    if r.get(opt_key):
+                        entry[opt_key] = str(r[opt_key])[:500] if opt_key != "ocrText" else ocr
+                norm_refs.append(entry)
+            joined_samples = "\n\n".join(ref["text"] for ref in norm_refs)[:120000] or str(item.get("sampleLyrics") or "").strip()[:120000]
+            if not raw_pers and not norm_refs and not joined_samples:
+                continue
+            vp = str(item.get("voiceProfile") or "").strip()
+            if not vp:
+                vp = analyze_lyricist_samples(
+                    joined_samples,
+                    style_notes=raw_pers,
+                    personality=raw_pers,
+                    reference_lyrics=norm_refs,
+                )
+            cleaned.append(
+                {
+                    "id": raw_id,
+                    "name": clean_name,
+                    "personality": raw_pers,
+                    "styleNotes": raw_pers,
+                    "referenceLyrics": norm_refs,
+                    "sampleLyrics": joined_samples,
+                    "voiceProfile": vp,
+                    "createdAt": str(item.get("createdAt") or _utc_now()),
+                    "updatedAt": str(item.get("updatedAt") or _utc_now()),
+                }
+            )
+        self._write_lyricists_raw(cleaned)
+        return self.list_lyricists()
+
+
 
