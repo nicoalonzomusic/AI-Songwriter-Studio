@@ -7,6 +7,8 @@
 
 export interface PersistedSessionDraft {
   savedAt: number;
+  sessionId?: string;
+  ignoredWords?: string[];
   titleDraft: string;
   preview: {
     title: string;
@@ -69,6 +71,8 @@ const STORE_NAME = 'session_draft';
 const DRAFT_KEY = 'active_draft';
 const TAB_ALIVE_KEY = 'sw_cloud_tab_alive_v1';
 const PICKER_PENDING_KEY = 'sw_cloud_picker_pending_v1';
+const SESSION_ID_KEY = 'ai_songwriter_session_id_v1';
+const SESSION_IGNORED_WORDS_KEY = 'ai_songwriter_ignored_words_session_v1';
 
 function openRecoveryDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || typeof indexedDB === 'undefined') {
@@ -94,10 +98,55 @@ function openRecoveryDb(): Promise<IDBDatabase | null> {
   });
 }
 
+export function getOrCreateCloudSessionId(): string {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existing = window.sessionStorage.getItem(SESSION_ID_KEY);
+      if (existing) return existing;
+      const next = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+      window.sessionStorage.setItem(SESSION_ID_KEY, next);
+      return next;
+    }
+  } catch {}
+  return `sess_${Date.now().toString(36)}`;
+}
+
+export function loadSessionIgnoredWordsFromSessionStorage(): string[] {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const raw = window.sessionStorage.getItem(SESSION_IGNORED_WORDS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return Array.from(
+          new Set(
+            parsed
+              .map((w) => String(w || '').trim().replace(/’/g, "'").toLowerCase())
+              .filter(Boolean)
+          )
+        );
+      }
+    }
+  } catch {}
+  return [];
+}
+
+export function saveSessionIgnoredWordsToSessionStorage(words: string[]): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const clean = Array.from(
+        new Set(words.map((w) => String(w || '').trim().replace(/’/g, "'").toLowerCase()).filter(Boolean))
+      );
+      window.sessionStorage.setItem(SESSION_IGNORED_WORDS_KEY, JSON.stringify(clean));
+    }
+  } catch {}
+}
+
 export function markCloudTabAlive(): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       window.sessionStorage.setItem(TAB_ALIVE_KEY, String(Date.now()));
+      getOrCreateCloudSessionId();
     }
   } catch {}
 }
@@ -107,6 +156,7 @@ export function markFilePickerPending(kind: string): void {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       window.sessionStorage.setItem(TAB_ALIVE_KEY, String(Date.now()));
       window.sessionStorage.setItem(PICKER_PENDING_KEY, JSON.stringify({ kind, ts: Date.now() }));
+      getOrCreateCloudSessionId();
     }
   } catch {}
 }

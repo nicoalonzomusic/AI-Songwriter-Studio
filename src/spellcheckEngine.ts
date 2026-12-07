@@ -406,7 +406,35 @@ function addWord(w: string) {
   }
 }
 
-(function initLexicon() {
+export const CUSTOM_DICTIONARY_STORAGE_KEY = 'ai_songwriter_custom_dictionary_v1';
+const CUSTOM_DICTIONARY_SET = new Set<string>();
+
+export function normalizeDictionaryKey(rawWord: string): string {
+  return String(rawWord || '').trim().replace(/’/g, "'").toLowerCase();
+}
+
+export function loadCustomDictionaryFromStorage(): string[] {
+  CUSTOM_DICTIONARY_SET.clear();
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(CUSTOM_DICTIONARY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const low = normalizeDictionaryKey(String(item || ''));
+            if (!low) continue;
+            CUSTOM_DICTIONARY_SET.add(low);
+            addWord(low);
+          }
+        }
+      }
+    }
+  } catch {}
+  return Array.from(CUSTOM_DICTIONARY_SET);
+}
+
+export function initLexicon() {
   const tokens = `${RAW_EXACT_WORDS} ${EXTRA_SONGWRITING_WORDS}`.split(/\s+/);
   for (const tok of tokens) {
     const clean = tok.trim().toLowerCase();
@@ -445,18 +473,57 @@ function addWord(w: string) {
     're', 've', 'll', 'tv', 'dj', 'mc', 'la', 'ny', 'nyc', 'ok', 'ooh', 'aah', 'yeah', 'yea', 'nah', 'uh', 'mm', 'hmm', 'woah', 'whoa', 'hey', 'ayy', 'yuh',
   ];
   for (const s of shorthands) addWord(s);
-})();
+  loadCustomDictionaryFromStorage();
+}
+
+initLexicon();
+
+export function getCustomDictionaryWords(): string[] {
+  return Array.from(CUSTOM_DICTIONARY_SET);
+}
+
+export function isWordInCustomDictionary(rawWord: string): boolean {
+  const low = normalizeDictionaryKey(rawWord);
+  if (!low) return false;
+  if (CUSTOM_DICTIONARY_SET.has(low)) return true;
+  if (low.endsWith("'s")) {
+    const stem = low.slice(0, -2);
+    if (CUSTOM_DICTIONARY_SET.has(stem)) return true;
+  }
+  return false;
+}
+
+export function addWordToCustomDictionary(rawWord: string): string[] {
+  const low = normalizeDictionaryKey(rawWord);
+  if (!low) return getCustomDictionaryWords();
+  CUSTOM_DICTIONARY_SET.add(low);
+  addWord(low);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        CUSTOM_DICTIONARY_STORAGE_KEY,
+        JSON.stringify(Array.from(CUSTOM_DICTIONARY_SET).sort())
+      );
+    }
+  } catch {}
+  return getCustomDictionaryWords();
+}
 
 export function isKnownDictionaryWord(rawWord: string): boolean {
-  const lower = rawWord.toLowerCase();
-  if (VALID_WORD_SET.has(lower)) return true;
-  if (lower.endsWith("'s") || lower.endsWith("’s")) {
+  const lower = normalizeDictionaryKey(rawWord);
+  if (CUSTOM_DICTIONARY_SET.has(lower) || VALID_WORD_SET.has(lower)) return true;
+  if (lower.endsWith("'s")) {
     const stem = lower.slice(0, -2);
-    if (VALID_WORD_SET.has(stem)) return true;
+    if (CUSTOM_DICTIONARY_SET.has(stem) || VALID_WORD_SET.has(stem)) return true;
   }
   if (lower.includes('-')) {
     const parts = lower.split('-').filter(Boolean);
-    if (parts.length >= 2 && parts.every((p) => VALID_WORD_SET.has(p) || /^\d+$/.test(p))) return true;
+    if (
+      parts.length >= 2 &&
+      parts.every((p) => CUSTOM_DICTIONARY_SET.has(p) || VALID_WORD_SET.has(p) || /^\d+$/.test(p))
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -536,6 +603,14 @@ export function findLocalCorrectionAndSuggestions(
   const trimmed = String(rawWord || '').trim().replace(/’/g, "'");
   if (!trimmed) return { autoCorrect: null, suggestions: [] };
   const low = trimmed.toLowerCase();
+
+  // Custom-added permanent dictionary words always take priority over COMMON_TYPOS
+  if (isWordInCustomDictionary(low)) {
+    const siblings = findContextualAlternatives(low, contextBefore, contextAfter, limit).map((w) =>
+      matchReplacementCase(trimmed, w)
+    );
+    return { autoCorrect: null, suggestions: siblings };
+  }
 
   // Exact curated typo check
   const directTypo = COMMON_TYPOS[low];
@@ -711,7 +786,7 @@ export function extractWordAtPosition(text: string, rawOffset: number): WordSpan
 
 export function scanTextMisspellings(
   text: string,
-  aiCache: Map<string, AiSpellCacheEntry>,
+  aiCache?: Map<string, AiSpellCacheEntry>,
   ignoredWords?: Set<string>
 ): SpellSpan[] {
   const s = String(text || '');
@@ -725,9 +800,9 @@ export function scanTextMisspellings(
     const end = start + word.length;
     if (shouldSkipSpellToken(word, s, start, end)) continue;
     const low = word.replace(/’/g, "'").toLowerCase();
-    if (ignoredWords?.has(low)) continue;
+    if (ignoredWords?.has(low) || isWordInCustomDictionary(low)) continue;
 
-    const cached = aiCache.get(low);
+    const cached = aiCache?.get(low);
     if (cached) {
       if (cached.isValid) continue;
       if (cached.suggestions && cached.suggestions.length > 0) {
@@ -779,7 +854,7 @@ export function trySpacebarAutocorrect(
   if (shouldSkipSpellToken(span.word, nextText, span.start, span.end)) return null;
 
   const low = span.word.replace(/’/g, "'").toLowerCase();
-  if (ignoredWords?.has(low)) return null;
+  if (ignoredWords?.has(low) || isWordInCustomDictionary(low)) return null;
 
   // 1. Check AI cache autoCorrect first
   let replacement: string | null = null;

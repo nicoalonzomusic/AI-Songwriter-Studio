@@ -247,12 +247,6 @@ export function extractResponseTextSafe(resp: any): string {
   }
   const direct = typeof resp?.text === 'string' ? stripReasoningMarkup(resp.text) : '';
   if (direct) return direct;
-  if (Array.isArray(parts)) {
-    const fallbackJoined = stripReasoningMarkup(
-      parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('')
-    );
-    if (fallbackJoined) return fallbackJoined;
-  }
   return '';
 }
 
@@ -333,7 +327,7 @@ export function formatBarBeatFromSec(timeSec: number, bpm: number, gridOriginSec
   return `Bar ${barNumber} | Beat ${beatInBar}`;
 }
 
-function buildCompatibleModelRequest(
+export function buildCompatibleModelRequest(
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string },
   currentModel: string,
   opts: {
@@ -343,7 +337,9 @@ function buildCompatibleModelRequest(
     stripUnsupportedInlineData: boolean;
   }
 ) {
-  const baseCfg = { ...((params.config || {}) as Record<string, any>) };
+  const origCfg = (params.config || {}) as Record<string, any>;
+  const wantedJson = Boolean(origCfg.responseSchema || /json/i.test(String(origCfg.responseMimeType || '')));
+  const baseCfg = { ...origCfg };
   if (opts.stripThinkingConfig && baseCfg.thinkingConfig) {
     delete baseCfg.thinkingConfig;
   } else if (/flash-lite/i.test(currentModel) && baseCfg.thinkingConfig) {
@@ -361,8 +357,13 @@ function buildCompatibleModelRequest(
     delete baseCfg.systemInstruction;
   }
 
+  const schemaFallbackHint =
+    opts.stripSchemaConfig && wantedJson
+      ? '[Output format: Return strictly valid JSON with no extra commentary.]\n\n'
+      : '';
+
   let nextContents: any = params.contents;
-  if (opts.stripUnsupportedInlineData || foldedSysPrefix) {
+  if (opts.stripUnsupportedInlineData || foldedSysPrefix || schemaFallbackHint) {
     const origContents = params.contents as any;
     const isContentArray =
       Array.isArray(origContents) &&
@@ -385,7 +386,7 @@ function buildCompatibleModelRequest(
       const mediaNote = strippedMedia
         ? '[Compatibility note: Direct inline audio/image binary parts were omitted for this text-only model; follow all acoustic telemetry, BPM, Key, synced Grid, Waveform Contour, Image descriptions, and Marker instructions below.]\n\n'
         : '';
-      const prefix = `${foldedSysPrefix}${mediaNote}`;
+      const prefix = `${foldedSysPrefix}${mediaNote}${schemaFallbackHint}`;
       if (prefix) {
         const firstUser = cloned.find((c: any) => !c.role || c.role === 'user') || cloned[0];
         if (firstUser && Array.isArray(firstUser.parts)) {
@@ -416,7 +417,7 @@ function buildCompatibleModelRequest(
         const mediaNote = strippedMedia
           ? '[Compatibility note: Direct inline audio/image binary parts were omitted for this text-only model; follow all acoustic telemetry, BPM, Key, synced Grid, Waveform Contour, Image descriptions, and Marker instructions below.]\n\n'
           : '';
-        const prefix = `${foldedSysPrefix}${mediaNote}`;
+        const prefix = `${foldedSysPrefix}${mediaNote}${schemaFallbackHint}`;
         if (prefix) {
           const idx = filteredParts.findIndex((p: any) => p && typeof p === 'object' && typeof p.text === 'string');
           if (idx >= 0) {
@@ -426,8 +427,8 @@ function buildCompatibleModelRequest(
           }
         }
         nextContents = Array.isArray(origContents) ? filteredParts : { ...(origContents || {}), parts: filteredParts };
-      } else if (typeof origContents === 'string' && foldedSysPrefix) {
-        nextContents = `${foldedSysPrefix}${origContents}`;
+      } else if (typeof origContents === 'string' && (foldedSysPrefix || schemaFallbackHint)) {
+        nextContents = `${foldedSysPrefix}${schemaFallbackHint}${origContents}`;
       }
     }
   }
@@ -478,6 +479,10 @@ export async function generateContentWithRetryAndFallback(
         });
         const resp = await ai.models.generateContent(modelParams);
         if (!extractResponseTextSafe(resp)) {
+          if (!stripThinkingConfig && params.config?.thinkingConfig) {
+            stripThinkingConfig = true;
+            continue;
+          }
           throw new Error(`Empty response from ${currentModel}`);
         }
         return { response: resp, modelUsed: currentModel };
@@ -723,9 +728,8 @@ function buildZipBuffer(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
-  const PORT = 3000;
   app.use(express.json({ limit: '50mb' }));
   app.use((_req, res, next) => {
     res.setHeader('Permissions-Policy', 'microphone=*, display-capture=*, autoplay=*');
@@ -2224,6 +2228,13 @@ async function startServer() {
       res.status(500).json({ error: `Failed to package bundle: ${String(err)}` });
     }
   });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+  const PORT = 3000;
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

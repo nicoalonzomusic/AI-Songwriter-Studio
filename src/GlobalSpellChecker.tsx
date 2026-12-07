@@ -9,9 +9,14 @@ import React, {
 import { ChevronRight } from 'lucide-react';
 import {
   AiSpellCacheEntry,
+  CUSTOM_DICTIONARY_STORAGE_KEY,
   WordSpanAtOffset,
+  addWordToCustomDictionary,
   extractWordAtPosition,
   findLocalCorrectionAndSuggestions,
+  isWordInCustomDictionary,
+  loadCustomDictionaryFromStorage,
+  normalizeDictionaryKey,
   scanTextMisspellings,
   shouldSkipSpellToken,
 } from './spellcheckEngine';
@@ -32,6 +37,9 @@ export interface GlobalSpellCheckerHandle {
 interface GlobalSpellCheckerProps {
   spellEnabled: boolean;
   onToggleSpellEnabled: (next: boolean) => void;
+  ignoredWords?: string[];
+  onIgnoreWord?: (normalizedWord: string) => void;
+  onAddDictionaryWord?: (normalizedWord: string) => void;
   onBeforeMutateElement?: (el: HTMLTextAreaElement | HTMLInputElement) => void;
   onCloseExternalMenus?: () => void;
 }
@@ -52,6 +60,7 @@ interface SubmenuState {
   el: HTMLTextAreaElement | HTMLInputElement;
   wordSpan: WordSpanAtOffset | null;
   suggestions: string[];
+  isMisspelled: boolean;
 }
 
 const MIRROR_PROPS: Array<keyof CSSStyleDeclaration> = [
@@ -137,16 +146,45 @@ function setReactElementValueAndCaret(
 }
 
 export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpellCheckerProps>(
-  ({ spellEnabled, onToggleSpellEnabled, onBeforeMutateElement, onCloseExternalMenus }, ref) => {
+  (
+    {
+      spellEnabled,
+      onToggleSpellEnabled,
+      ignoredWords,
+      onIgnoreWord,
+      onAddDictionaryWord,
+      onBeforeMutateElement,
+      onCloseExternalMenus,
+    },
+    ref
+  ) => {
     const [globalMenu, setGlobalMenu] = useState<GlobalMenuState | null>(null);
     const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
 
     const spellEnabledRef = useRef(spellEnabled);
     spellEnabledRef.current = spellEnabled;
+    const onIgnoreWordRef = useRef(onIgnoreWord);
+    onIgnoreWordRef.current = onIgnoreWord;
+    const onAddDictionaryWordRef = useRef(onAddDictionaryWord);
+    onAddDictionaryWordRef.current = onAddDictionaryWord;
     const onBeforeMutateRef = useRef(onBeforeMutateElement);
     onBeforeMutateRef.current = onBeforeMutateElement;
     const onCloseExternalRef = useRef(onCloseExternalMenus);
     onCloseExternalRef.current = onCloseExternalMenus;
+
+    const localIgnoredSetRef = useRef<Set<string>>(new Set());
+    const ignoredPropSetRef = useRef<Set<string>>(new Set());
+    ignoredPropSetRef.current = new Set(
+      (ignoredWords || []).map((w) => normalizeDictionaryKey(w)).filter(Boolean)
+    );
+    const getEffectiveIgnoredSet = useCallback((): Set<string> => {
+      if (onIgnoreWordRef.current) {
+        return ignoredPropSetRef.current;
+      }
+      const combined = new Set<string>(ignoredPropSetRef.current);
+      localIgnoredSetRef.current.forEach((w) => combined.add(w));
+      return combined;
+    }, []);
 
     const aiCacheRef = useRef<Map<string, AiSpellCacheEntry>>(new Map());
     const prevValueMapRef = useRef<WeakMap<HTMLElement, string>>(new WeakMap());
@@ -284,9 +322,11 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
             });
           }
           if (Array.isArray(data.misspelled)) {
+            const effIgnored = getEffectiveIgnoredSet();
             data.misspelled.forEach((m: any) => {
               if (!m?.word) return;
-              const key = String(m.word).replace(/’/g, "'").toLowerCase();
+              const key = normalizeDictionaryKey(String(m.word));
+              if (!key || effIgnored.has(key) || isWordInCustomDictionary(key)) return;
               aiCacheRef.current.set(key, {
                 isValid: false,
                 autoCorrect: m.autoCorrect || null,
@@ -298,7 +338,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
           scheduleFn();
         } catch {}
       }, 420);
-    }, []);
+    }, [getEffectiveIgnoredSet]);
 
     const renderUnderlinesNow = useCallback(() => {
       const root = overlayRootRef.current;
@@ -311,6 +351,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
       const frag = document.createDocumentFragment();
       const pendingAiWords: string[] = [];
       let sampleText = '';
+      const effIgnored = getEffectiveIgnoredSet();
 
       nodes.forEach((node) => {
         if (!isEligibleTextElement(node)) return;
@@ -323,11 +364,24 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
         const cs = window.getComputedStyle(node);
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return;
 
-        const spans = scanTextMisspellings(val, aiCacheRef.current);
+        // Prevent background input underlines bleeding above covering dialog/modal overlays
+        if (typeof document.elementFromPoint === 'function') {
+          const cx = Math.min(window.innerWidth - 2, Math.max(2, rect.left + rect.width * 0.5));
+          const cy = Math.min(window.innerHeight - 2, Math.max(2, rect.top + Math.min(rect.height * 0.5, 18)));
+          const topHit = document.elementFromPoint(cx, cy);
+          if (topHit && topHit !== node && !node.contains(topHit)) {
+            const modalOverlay = topHit.closest('[role="dialog"], [aria-modal="true"], .fixed.inset-0');
+            if (modalOverlay && !modalOverlay.contains(node)) {
+              return;
+            }
+          }
+        }
+
+        const spans = scanTextMisspellings(val, aiCacheRef.current, effIgnored);
         if (spans.length === 0) return;
 
         for (const sp of spans) {
-          const key = sp.word.replace(/’/g, "'").toLowerCase();
+          const key = normalizeDictionaryKey(sp.word);
           if (!aiCacheRef.current.has(key) && pendingAiWords.length < 14) {
             pendingAiWords.push(sp.word);
           }
@@ -412,7 +466,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
           }
         });
       }
-    }, [queueAiBackgroundCheck, syncMirrorBox]);
+    }, [getEffectiveIgnoredSet, queueAiBackgroundCheck, syncMirrorBox]);
 
     const scheduleRedraw = useCallback(() => {
       if (rafRef.current) return;
@@ -424,7 +478,18 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
 
     useEffect(() => {
       scheduleRedraw();
-    }, [spellEnabled, scheduleRedraw]);
+    }, [spellEnabled, ignoredWords, scheduleRedraw]);
+
+    useEffect(() => {
+      const onStorage = (e: StorageEvent) => {
+        if (e.key === CUSTOM_DICTIONARY_STORAGE_KEY) {
+          loadCustomDictionaryFromStorage();
+          scheduleRedraw();
+        }
+      };
+      window.addEventListener('storage', onStorage);
+      return () => window.removeEventListener('storage', onStorage);
+    }, [scheduleRedraw]);
 
     const closeAllMenus = useCallback(() => {
       setGlobalMenu(null);
@@ -449,6 +514,20 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
       window.clearTimeout(hoverCloseTimerRef.current);
     }, []);
 
+    const isSpanCurrentlyUnderlined = useCallback(
+      (el: HTMLTextAreaElement | HTMLInputElement, wordSpan: WordSpanAtOffset | null): boolean => {
+        if (!spellEnabledRef.current || !wordSpan || !wordSpan.word.trim()) return false;
+        const val = String(el.value || '');
+        const spans = scanTextMisspellings(val, aiCacheRef.current, getEffectiveIgnoredSet());
+        return spans.some(
+          (sp) =>
+            (sp.start === wordSpan.start && sp.end === wordSpan.end) ||
+            (sp.start < wordSpan.end && sp.end > wordSpan.start)
+        );
+      },
+      [getEffectiveIgnoredSet]
+    );
+
     const openSubmenuForTarget = useCallback(
       async (
         anchorRect: DOMRect,
@@ -456,9 +535,10 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
         wordSpan: WordSpanAtOffset | null
       ) => {
         cancelHideSubmenu();
+        const isMisspelled = isSpanCurrentlyUnderlined(el, wordSpan);
         let initialSugs: string[] = [];
         if (wordSpan) {
-          const low = wordSpan.word.replace(/’/g, "'").toLowerCase();
+          const low = normalizeDictionaryKey(wordSpan.word);
           const cached = aiCacheRef.current.get(low);
           if (cached?.suggestions?.length) {
             initialSugs = cached.suggestions.map((w) => matchReplacementCase(wordSpan.word, w));
@@ -472,11 +552,16 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
           }
         }
 
-        const estW = 205;
-        const estH = Math.max(96, (initialSugs.length || 1) * 30 + 54);
+        const estW = 212;
+        const extraRowsHeight = isMisspelled ? 76 : 0;
+        const estH = Math.min(
+          window.innerHeight - 16,
+          Math.max(104, (initialSugs.length || 1) * 30 + 54 + extraRowsHeight)
+        );
         let x = anchorRect.right + 4;
         if (x + estW > window.innerWidth - 8) {
-          x = Math.max(8, anchorRect.left - estW - 4);
+          const leftCandidate = anchorRect.left - estW - 4;
+          x = leftCandidate >= 8 ? leftCandidate : Math.max(8, window.innerWidth - estW - 8);
         }
         let y = anchorRect.top - 4;
         if (y + estH > window.innerHeight - 8) {
@@ -489,6 +574,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
           el,
           wordSpan,
           suggestions: initialSugs,
+          isMisspelled,
         });
 
         if (wordSpan) {
@@ -515,6 +601,8 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
             if (!resp.ok || ctrl.signal.aborted) return;
             const data = await resp.json();
             const aiList: string[] = Array.isArray(data.cursorSuggestions) ? data.cursorSuggestions : [];
+            const lowWord = normalizeDictionaryKey(wordSpan.word);
+            if (isWordInCustomDictionary(lowWord) || getEffectiveIgnoredSet().has(lowWord)) return;
             if (aiList.length > 0) {
               const merged: string[] = [];
               const seen = new Set<string>();
@@ -526,9 +614,9 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
                 }
               }
               if (merged.length > 0 && !ctrl.signal.aborted) {
-                aiCacheRef.current.set(wordSpan.word.replace(/’/g, "'").toLowerCase(), {
-                  isValid: false,
-                  autoCorrect: data.cursorAutoCorrect || null,
+                aiCacheRef.current.set(lowWord, {
+                  isValid: !isMisspelled,
+                  autoCorrect: isMisspelled ? data.cursorAutoCorrect || null : null,
                   suggestions: merged,
                   updatedAt: Date.now(),
                 });
@@ -542,7 +630,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
           } catch {}
         }
       },
-      [cancelHideSubmenu]
+      [cancelHideSubmenu, getEffectiveIgnoredSet, isSpanCurrentlyUnderlined]
     );
 
     useImperativeHandle(
@@ -593,34 +681,36 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
             if (boundary && /^[\s.,!?;:]$/.test(boundary)) {
               const span = extractWordAtPosition(nextText, caret - 2);
               if (span && span.end === caret - 1 && !shouldSkipSpellToken(span.word, nextText, span.start, span.end)) {
-                const low = span.word.replace(/’/g, "'").toLowerCase();
-                const cached = aiCacheRef.current.get(low);
-                let replacement: string | null = null;
-                if (!cached?.isValid) {
-                  if (cached?.autoCorrect && cached.autoCorrect.toLowerCase() !== low) {
-                    replacement = matchReplacementCase(span.word, cached.autoCorrect);
-                  } else {
-                    const local = findLocalCorrectionAndSuggestions(
-                      span.word,
-                      span.contextBefore,
-                      span.contextAfter,
-                      5
-                    );
-                    if (local.autoCorrect && local.autoCorrect.toLowerCase() !== low) {
-                      replacement = local.autoCorrect;
+                const low = normalizeDictionaryKey(span.word);
+                if (!getEffectiveIgnoredSet().has(low) && !isWordInCustomDictionary(low)) {
+                  const cached = aiCacheRef.current.get(low);
+                  let replacement: string | null = null;
+                  if (!cached?.isValid) {
+                    if (cached?.autoCorrect && cached.autoCorrect.toLowerCase() !== low) {
+                      replacement = matchReplacementCase(span.word, cached.autoCorrect);
+                    } else {
+                      const local = findLocalCorrectionAndSuggestions(
+                        span.word,
+                        span.contextBefore,
+                        span.contextAfter,
+                        5
+                      );
+                      if (local.autoCorrect && local.autoCorrect.toLowerCase() !== low) {
+                        replacement = local.autoCorrect;
+                      }
                     }
                   }
-                }
-                if (replacement && replacement !== span.word) {
-                  const updated = nextText.slice(0, span.start) + replacement + nextText.slice(span.end);
-                  const nextCaret = caret + (replacement.length - span.word.length);
-                  prevValueMapRef.current.set(el, updated);
-                  window.requestAnimationFrame(() => {
-                    if (String(el.value || '') !== nextText) return;
-                    setReactElementValueAndCaret(el, updated, nextCaret, nextCaret, onBeforeMutateRef.current);
-                    scheduleRedraw();
-                  });
-                  return;
+                  if (replacement && replacement !== span.word) {
+                    const updated = nextText.slice(0, span.start) + replacement + nextText.slice(span.end);
+                    const nextCaret = caret + (replacement.length - span.word.length);
+                    prevValueMapRef.current.set(el, updated);
+                    window.requestAnimationFrame(() => {
+                      if (String(el.value || '') !== nextText) return;
+                      setReactElementValueAndCaret(el, updated, nextCaret, nextCaret, onBeforeMutateRef.current);
+                      scheduleRedraw();
+                    });
+                    return;
+                  }
                 }
               }
             }
@@ -723,12 +813,38 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
       scheduleRedraw();
     };
 
+    const handleIgnoreSpellingWord = () => {
+      const word = submenu?.wordSpan?.word || '';
+      const key = normalizeDictionaryKey(word);
+      closeAllMenus();
+      onCloseExternalRef.current?.();
+      if (!key) return;
+      localIgnoredSetRef.current.add(key);
+      ignoredPropSetRef.current.add(key);
+      onIgnoreWordRef.current?.(key);
+      renderUnderlinesNow();
+      scheduleRedraw();
+    };
+
+    const handleAddToDictionaryWord = () => {
+      const word = submenu?.wordSpan?.word || '';
+      const key = normalizeDictionaryKey(word);
+      closeAllMenus();
+      onCloseExternalRef.current?.();
+      if (!key) return;
+      addWordToCustomDictionary(key);
+      aiCacheRef.current.set(key, { isValid: true, updatedAt: Date.now() });
+      onAddDictionaryWordRef.current?.(key);
+      renderUnderlinesNow();
+      scheduleRedraw();
+    };
+
     return (
       <>
         <div
           ref={overlayRootRef}
           aria-hidden="true"
-          className="fixed inset-0 pointer-events-none z-[45] overflow-hidden"
+          className="fixed inset-0 pointer-events-none z-[135] overflow-hidden"
         />
 
         {globalMenu && (
@@ -740,7 +856,7 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
             style={{ left: globalMenu.x, top: globalMenu.y }}
             role="menu"
             aria-label="Text editing actions"
-            className="fixed z-[115] min-w-[208px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
+            className="fixed z-[145] min-w-[208px] max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
           >
             <button
               type="button"
@@ -830,6 +946,11 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
                 const rect = e.currentTarget.getBoundingClientRect();
                 void openSubmenuForTarget(rect, globalMenu.el, globalMenu.wordSpan);
               }}
+              onTouchStart={(e) => {
+                cancelHideSubmenu();
+                const rect = e.currentTarget.getBoundingClientRect();
+                void openSubmenuForTarget(rect, globalMenu.el, globalMenu.wordSpan);
+              }}
               onMouseLeave={scheduleHideSubmenu}
               onClick={(e) => {
                 e.stopPropagation();
@@ -849,13 +970,14 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
             ref={submenuElRef}
             onMouseEnter={cancelHideSubmenu}
             onMouseLeave={scheduleHideSubmenu}
+            onTouchStart={cancelHideSubmenu}
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
             style={{ left: submenu.x, top: submenu.y }}
             role="menu"
             aria-label="Spelling suggestions"
-            className="fixed z-[125] min-w-[192px] max-w-[260px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
+            className="fixed z-[150] min-w-[196px] max-w-[260px] max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
           >
             {submenu.wordSpan && submenu.suggestions.length > 0 ? (
               submenu.suggestions.map((opt, idx) => (
@@ -886,6 +1008,27 @@ export const GlobalSpellChecker = forwardRef<GlobalSpellCheckerHandle, GlobalSpe
               >
                 Right-click a word for suggestions
               </button>
+            )}
+            {submenu.wordSpan && submenu.isMisspelled && (
+              <>
+                <div className="h-px bg-zinc-800 my-1" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleIgnoreSpellingWord}
+                  className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  Ignore spelling
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleAddToDictionaryWord}
+                  className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  Add to dictionary
+                </button>
+              </>
             )}
             <div className="h-px bg-zinc-800 my-1" />
             <button

@@ -66,6 +66,57 @@ export function formatZoomBadge(z: number): string {
   return `${z.toFixed(1)}x`;
 }
 
+export function computeMonoMaxAmplitude(chL: Float32Array, chR?: Float32Array | null): number {
+  const total = chL.length;
+  if (total === 0) return 0;
+  const stride = Math.max(1, Math.floor(total / 20000));
+  let rawMax = 0;
+  for (let i = 0; i < total; i += stride) {
+    const mono = chR && i < chR.length ? 0.5 * (chL[i] + chR[i]) : chL[i];
+    const a = Math.abs(mono);
+    if (a > rawMax) rawMax = a;
+  }
+  return rawMax;
+}
+
+export interface BeatStarsMonoBarsOptions {
+  chL: Float32Array;
+  chR?: Float32Array | null;
+  startSample: number;
+  endSample: number;
+  barCount: number;
+  normGain: number;
+}
+
+export function computeBeatStarsMonoBarHeights(opts: BeatStarsMonoBarsOptions): Float32Array {
+  const { chL, chR, startSample, endSample, barCount, normGain } = opts;
+  const count = Math.max(1, barCount);
+  const out = new Float32Array(count);
+  if (!chL.length || normGain <= 0 || endSample <= startSample) return out;
+  const span = endSample - startSample;
+  const maxSamplesPerBar = 96;
+  for (let b = 0; b < count; b++) {
+    const s0 = startSample + Math.floor((b / count) * span);
+    const s1 = Math.min(endSample, Math.max(s0 + 1, startSample + Math.floor(((b + 1) / count) * span)));
+    const innerStride = Math.max(1, Math.floor((s1 - s0) / maxSamplesPerBar));
+    let pk = 0;
+    let sq = 0;
+    let cnt = 0;
+    for (let s = s0; s < s1; s += innerStride) {
+      const mono = chR && s < chR.length ? 0.5 * (chL[s] + chR[s]) : chL[s];
+      const v = Math.abs(mono) * normGain;
+      if (v > pk) pk = v;
+      sq += v * v;
+      cnt++;
+    }
+    const rms = Math.sqrt(sq / Math.max(1, cnt));
+    const clampedPeak = Math.min(1, pk);
+    const clampedRms = Math.min(1, rms * 1.65);
+    out[b] = Math.min(1, Math.pow(clampedPeak, 0.88) * 0.62 + clampedRms * 0.38);
+  }
+  return out;
+}
+
 const MagicWandIcon: React.FC<{ className?: string }> = ({ className = 'w-3.5 h-3.5' }) => (
   <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
     {/* Sparkle stars at tip */}
@@ -175,7 +226,9 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
 }) => {
   const trackWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const gridCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const unplayedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const playedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: compact ? 320 : 920,
     height: compact ? compactHeightPx : 170,
@@ -312,6 +365,9 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     const onMove = (ev: MouseEvent | TouchEvent) => {
       const st = dragStateRef.current;
       if (st.type === 'none') return;
+      if ('touches' in ev && ev.cancelable) {
+        ev.preventDefault();
+      }
       const clientX = 'touches' in ev && ev.touches.length ? ev.touches[0].clientX : (ev as MouseEvent).clientX;
       if (Math.abs(clientX - st.startX) > 2) {
         st.moved = true;
@@ -334,36 +390,52 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-    window.addEventListener('touchmove', onMove, { passive: true });
+    window.addEventListener('touchmove', onMove, { passive: false });
     window.addEventListener('touchend', onUp);
+    window.addEventListener('touchcancel', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('touchmove', onMove);
       window.removeEventListener('touchend', onUp);
+      window.removeEventListener('touchcancel', onUp);
     };
   });
 
-  // Pass 1: Render static Grid + Waveform layers onto offscreen cache ONLY when zoom/grid/waveform changes
+  // Pass 1: Render high-DPR static Grid layer + Mono BeatStars Unplayed (#54545c) & Played (#ffffff) canvases
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    if (!staticCanvasRef.current) {
-      staticCanvasRef.current = document.createElement('canvas');
-    }
-    const off = staticCanvasRef.current;
-    const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    if (!gridCanvasRef.current) gridCanvasRef.current = document.createElement('canvas');
+    if (!unplayedCanvasRef.current) unplayedCanvasRef.current = document.createElement('canvas');
+    if (!playedCanvasRef.current) playedCanvasRef.current = document.createElement('canvas');
+
+    const gridOff = gridCanvasRef.current;
+    const unplayedOff = unplayedCanvasRef.current;
+    const playedOff = playedCanvasRef.current;
+
+    const dpr = typeof window !== 'undefined' ? Math.min(4, window.devicePixelRatio || 1) : 1;
     const w = canvasSize.width;
     const h = canvasSize.height;
-    off.width = Math.round(w * dpr);
-    off.height = Math.round(h * dpr);
-    const ctx = off.getContext('2d');
-    if (!ctx) return;
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, w, h);
+    for (const c of [gridOff, unplayedOff, playedOff]) {
+      if (c.width !== targetW || c.height !== targetH) {
+        c.width = targetW;
+        c.height = targetH;
+      }
+    }
 
-    // Draw Pro Tools 2021 Bars/Beats grid in fullscreen when Grid ON
+    const gCtx = gridOff.getContext('2d');
+    const uCtx = unplayedOff.getContext('2d');
+    const pCtx = playedOff.getContext('2d');
+    if (!gCtx || !uCtx || !pCtx) return;
+
+    gCtx.save();
+    gCtx.scale(dpr, dpr);
+    gCtx.clearRect(0, 0, w, h);
+
+    // Draw Pro Tools 2021 Bars/Beats grid in fullscreen when Grid ON (strictly behind waveform bars)
     if (!compact && gridActive && effBpm && duration > 0) {
       const gridLines = computeBpmGridLines(
         duration,
@@ -379,82 +451,86 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       for (const gl of gridLines) {
         const x = ((gl.timeSec - clampedViewStart) / viewSpanSec) * w;
         if (x < -1 || x > w + 1) continue;
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
+        gCtx.beginPath();
+        gCtx.moveTo(x, 0);
+        gCtx.lineTo(x, h);
         if (gl.isBar) {
-          ctx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.85)';
-          ctx.lineWidth = effZoom > 2 ? 1.5 : 1;
+          gCtx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.90)' : 'rgba(255, 255, 255, 0.78)';
+          gCtx.lineWidth = effZoom > 2 ? 1.5 : 1;
         } else if (gl.isBeat) {
-          ctx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.68)' : 'rgba(255, 255, 255, 0.52)';
-          ctx.lineWidth = 1;
+          gCtx.strokeStyle = effZoom > 1.5 ? 'rgba(255, 255, 255, 0.60)' : 'rgba(255, 255, 255, 0.44)';
+          gCtx.lineWidth = 1;
         } else {
-          ctx.strokeStyle = effZoom > 2 ? 'rgba(255, 255, 255, 0.38)' : 'rgba(255, 255, 255, 0.25)';
-          ctx.lineWidth = 0.8;
+          gCtx.strokeStyle = effZoom > 2 ? 'rgba(255, 255, 255, 0.34)' : 'rgba(255, 255, 255, 0.22)';
+          gCtx.lineWidth = 0.8;
         }
-        ctx.stroke();
+        gCtx.stroke();
 
         if (w > 220) {
           if (gl.isBar && x - lastBarLabelX >= 26) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-            ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-            ctx.fillText(String(gl.barNumber), x + 3, 10);
+            gCtx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            gCtx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+            gCtx.fillText(String(gl.barNumber), x + 3, 10);
             lastBarLabelX = x;
             lastBeatLabelX = x;
           } else if (gl.isBeat && x - lastBeatLabelX >= 34 && x - lastBarLabelX >= 28) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
-            ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
-            ctx.fillText(`${gl.barNumber}|${gl.beatNumber}`, x + 3, 10);
+            gCtx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+            gCtx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            gCtx.fillText(`${gl.barNumber}|${gl.beatNumber}`, x + 3, 10);
             lastBeatLabelX = x;
           }
         }
       }
     }
+    gCtx.restore();
+
+    uCtx.save();
+    uCtx.scale(dpr, dpr);
+    uCtx.clearRect(0, 0, w, h);
+
+    pCtx.save();
+    pCtx.scale(dpr, dpr);
+    pCtx.clearRect(0, 0, w, h);
 
     if (disabled || (!peaks.length && !waveformData?.channels.length)) {
       const cy = Math.floor(h / 2);
-      ctx.fillStyle = '#27272c';
-      ctx.fillRect(0, cy - 1, w, 2);
-      ctx.restore();
+      uCtx.fillStyle = '#27272c';
+      uCtx.fillRect(0, cy - 1, w, 2);
+      pCtx.fillStyle = '#27272c';
+      pCtx.fillRect(0, cy - 1, w, 2);
+      uCtx.restore();
+      pCtx.restore();
       return;
     }
 
     const hasSampleData = Boolean(
       waveformData && waveformData.channels.length > 0 && waveformData.channels[0].length > 0 && waveformData.durationSec > 0
     );
-    const isStereo = Boolean(waveformData?.isStereo && (waveformData?.channels.length ?? 0) >= 2);
+    const hasStereoChannels = Boolean(waveformData?.isStereo && (waveformData?.channels.length ?? 0) >= 2);
+    const snapX = (val: number) => Math.round(val * dpr) / dpr;
+    const snapSize = (val: number, minVal = 1 / dpr) => Math.max(minVal, Math.round(val * dpr) / dpr);
 
-    if (!compact) {
-      if (isStereo) {
-        const midSplit = Math.round(h / 2);
-        const cyL = midSplit / 2;
-        const cyR = midSplit + (h - midSplit) / 2;
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-        ctx.fillRect(0, midSplit, w, 1);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.fillRect(0, cyL, w, 1);
-        ctx.fillRect(0, cyR, w, 1);
-
-        ctx.fillStyle = 'rgba(161, 161, 170, 0.5)';
-        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText('L', 4, cyL - Math.max(8, h * 0.14));
-        ctx.fillText('R', 4, cyR - Math.max(8, h * 0.14));
-      } else {
-        const cy = h / 2;
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
-        ctx.fillRect(0, cy, w, 1);
-        ctx.fillStyle = 'rgba(161, 161, 170, 0.45)';
-        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText('MONO', 4, h - 5);
-      }
-    } else if (isStereo) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
-      ctx.fillRect(0, Math.floor(h / 2), w, 1);
-    }
+    // MONO-ONLY BeatStars waveform rendering outside Studio DAW (even when source audio is stereo)
+    const drawBeatStarsMonoBars = (heights: Float32Array, stepPx: number, barWidth: number, cy: number, maxAmpH: number, minH: number) => {
+      const bw = snapSize(barWidth);
+      const count = heights.length;
+      const paintSet = (ctx: CanvasRenderingContext2D, color: string) => {
+        ctx.fillStyle = color;
+        for (let b = 0; b < count; b++) {
+          const amp = heights[b];
+          const barH = snapSize(Math.max(minH, amp * maxAmpH), minH);
+          const x = snapX(b * stepPx);
+          const y = cy - barH / 2;
+          ctx.fillRect(x, y, bw, barH);
+        }
+      };
+      paintSet(uCtx, '#54545c');
+      paintSet(pCtx, '#ffffff');
+    };
 
     if (hasSampleData && waveformData) {
       const chL = waveformData.channels[0];
-      const chR = isStereo ? waveformData.channels[1] : null;
+      const chR = hasStereoChannels ? waveformData.channels[1] : null;
       const totalSamples = chL.length;
       const startSampleF = Math.max(0, Math.min(totalSamples - 1, (clampedViewStart / safeDur) * totalSamples));
       const endSampleF = Math.min(totalSamples, Math.max(startSampleF + 1, (viewEndSec / safeDur) * totalSamples));
@@ -462,81 +538,42 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       const endSample = Math.min(totalSamples, Math.ceil(endSampleF));
       const visibleSamples = Math.max(1, endSampleF - startSampleF);
 
-      let rawMax = 1e-4;
-      const strideCheck = Math.max(1, Math.floor(totalSamples / 16000));
-      for (let i = 0; i < totalSamples; i += strideCheck) {
-        const a0 = Math.abs(chL[i]);
-        if (a0 > rawMax) rawMax = a0;
-        if (chR) {
-          const a1 = Math.abs(chR[i]);
-          if (a1 > rawMax) rawMax = a1;
-        }
-      }
-      const normGain = 1 / Math.max(0.05, rawMax);
+      const rawMax = computeMonoMaxAmplitude(chL, chR);
+      const normGain = rawMax < 1e-5 ? 0 : 1 / Math.max(0.02, rawMax);
 
       if (compact) {
         const barWidth = 2;
-        const barGap = 1;
+        const barGap = 1.25;
         const stepPx = barWidth + barGap;
-        const barCount = Math.max(8, Math.floor(w / stepPx));
-
-        const renderCompactLane = (samples: Float32Array, laneTop: number, laneHeight: number) => {
-          const cy = laneTop + laneHeight / 2;
-          const maxHalf = Math.max(2, laneHeight / 2 - 1);
-          for (let b = 0; b < barCount; b++) {
-            const s0 = startSample + Math.floor((b / barCount) * (endSample - startSample));
-            const s1 = Math.min(
-              endSample,
-              Math.max(s0 + 1, startSample + Math.floor(((b + 1) / barCount) * (endSample - startSample)))
-            );
-            const innerStride = Math.max(1, Math.floor((s1 - s0) / 36));
-            let pk = 0;
-            let sq = 0;
-            let cnt = 0;
-            for (let s = s0; s < s1; s += innerStride) {
-              const v = Math.abs(samples[s]) * normGain;
-              if (v > pk) pk = v;
-              sq += v * v;
-              cnt++;
-            }
-            const rms = Math.sqrt(sq / Math.max(1, cnt));
-            const peakNorm = Math.min(1, pk);
-            const rmsNorm = Math.min(1, rms * 1.15);
-            const x = b * stepPx;
-            const pkH = Math.max(2, peakNorm * maxHalf * 2);
-            const rmsH = Math.max(1, rmsNorm * maxHalf * 2);
-
-            ctx.fillStyle = 'rgba(108, 108, 120, 0.88)';
-            ctx.fillRect(x, cy - pkH / 2, barWidth, pkH);
-            if (rmsH > 1.5) {
-              ctx.fillStyle = '#a8a8b5';
-              ctx.fillRect(x, cy - rmsH / 2, barWidth, rmsH);
-            }
-          }
-        };
-
-        if (isStereo && chR) {
-          const splitY = Math.floor(h / 2);
-          renderCompactLane(chL, 0, splitY);
-          renderCompactLane(chR, splitY + 1, h - splitY - 1);
-        } else {
-          renderCompactLane(chL, 0, h);
-        }
+        const barCount = Math.max(8, Math.floor((w + barGap) / stepPx));
+        const heights = computeBeatStarsMonoBarHeights({
+          chL,
+          chR,
+          startSample,
+          endSample,
+          barCount,
+          normGain,
+        });
+        drawBeatStarsMonoBars(heights, stepPx, barWidth, h / 2, Math.max(4, h - 2), 2);
       } else {
         const topPad = gridActive ? 14 : 6;
         const bottomPad = 6;
         const usableH = Math.max(40, h - topPad - bottomPad);
+        const cy = topPad + usableH / 2;
         const samplesPerPx = visibleSamples / Math.max(1, w);
 
-        const renderDetailedLane = (samples: Float32Array, laneTop: number, laneHeight: number) => {
-          const cy = laneTop + laneHeight / 2;
-          const halfH = Math.max(8, laneHeight / 2 - 3);
+        if (samplesPerPx < 4.5) {
+          // Extreme zoom sample-level continuous curve + individual mono PCM points
+          const halfH = Math.max(8, usableH / 2 - 4);
+          const monoAt = (idx: number) => {
+            const clamped = Math.max(0, Math.min(totalSamples - 1, idx));
+            return chR && clamped < chR.length ? 0.5 * (chL[clamped] + chR[clamped]) : chL[clamped];
+          };
 
-          if (samplesPerPx < 4.5) {
-            // Pro Tools 2021 extreme sample-level continuous curve + individual sample points when zoomed far in
+          const drawZoomCurve = (ctx: CanvasRenderingContext2D, strokeColor: string, fillColor: string, dotColor: string) => {
             ctx.save();
             ctx.beginPath();
-            ctx.rect(0, laneTop, w, laneHeight);
+            ctx.rect(0, topPad, w, usableH);
             ctx.clip();
 
             ctx.beginPath();
@@ -546,13 +583,13 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
               const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(sFloat)));
               const s1 = Math.max(0, Math.min(totalSamples - 1, s0 + 1));
               const frac = sFloat - s0;
-              const val = samples[s0] * (1 - frac) + samples[s1] * frac;
+              const val = monoAt(s0) * (1 - frac) + monoAt(s1) * frac;
               const y = cy - Math.max(-1, Math.min(1, val * normGain)) * halfH;
               ctx.lineTo(px, y);
             }
             ctx.lineTo(w, cy);
             ctx.closePath();
-            ctx.fillStyle = 'rgba(130, 130, 145, 0.30)';
+            ctx.fillStyle = fillColor;
             ctx.fill();
 
             ctx.beginPath();
@@ -561,116 +598,88 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
               const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(sFloat)));
               const s1 = Math.max(0, Math.min(totalSamples - 1, s0 + 1));
               const frac = sFloat - s0;
-              const val = samples[s0] * (1 - frac) + samples[s1] * frac;
+              const val = monoAt(s0) * (1 - frac) + monoAt(s1) * frac;
               const y = cy - Math.max(-1, Math.min(1, val * normGain)) * halfH;
               if (px === 0) ctx.moveTo(px, y);
               else ctx.lineTo(px, y);
             }
-            ctx.strokeStyle = '#c4c4cc';
+            ctx.strokeStyle = strokeColor;
             ctx.lineWidth = 1.6;
             ctx.stroke();
 
-            // Render Pro Tools individual PCM sample nodes when zoomed into finest sample detail
             if (samplesPerPx <= 0.42) {
               const sFirst = Math.max(0, Math.floor(startSampleF));
               const sLast = Math.min(totalSamples - 1, Math.ceil(endSampleF));
               const dotR = samplesPerPx <= 0.14 ? 2.4 : 1.7;
-              ctx.fillStyle = '#e4e4e7';
+              ctx.fillStyle = dotColor;
               for (let idx = sFirst; idx <= sLast; idx++) {
                 const x = ((idx - startSampleF) / visibleSamples) * w;
-                const y = cy - Math.max(-1, Math.min(1, samples[idx] * normGain)) * halfH;
+                const y = cy - Math.max(-1, Math.min(1, monoAt(idx) * normGain)) * halfH;
                 ctx.beginPath();
                 ctx.arc(x, y, dotR, 0, Math.PI * 2);
                 ctx.fill();
               }
             }
             ctx.restore();
-          } else {
-            const stepPx = samplesPerPx > 120 ? 1.5 : 1;
-            const colWidth = stepPx > 1 ? 1.25 : 1;
+          };
 
-            for (let px = 0; px < w; px += stepPx) {
-              const s0 = startSample + Math.floor((px / w) * (endSample - startSample));
-              const s1 = Math.min(
-                endSample,
-                Math.max(s0 + 1, startSample + Math.floor(((px + stepPx) / w) * (endSample - startSample)))
-              );
-              const stride = Math.max(1, Math.floor((s1 - s0) / 64));
-              let posPeak = 0;
-              let negPeak = 0;
-              let sq = 0;
-              let cnt = 0;
-              for (let s = s0; s < s1; s += stride) {
-                const v = samples[s] * normGain;
-                if (v > posPeak) posPeak = v;
-                if (v < negPeak) negPeak = v;
-                sq += v * v;
-                cnt++;
-              }
-              const posClamped = Math.min(1, posPeak);
-              const negClamped = Math.min(1, Math.abs(negPeak));
-              const rmsNorm = Math.min(1, Math.sqrt(sq / Math.max(1, cnt)) * 1.15);
-
-              const timeAtPx = clampedViewStart + (px / w) * viewSpanSec;
-              const ovIdx = Math.max(
-                0,
-                Math.min(waveformData.overviewBars - 1, Math.floor((timeAtPx / safeDur) * waveformData.overviewBars))
-              );
-              const transientEnergy = Math.max(
-                waveformData.lowBand[ovIdx] * 0.9,
-                waveformData.highBand[ovIdx] * 0.85
-              );
-
-              const yTop = cy - Math.max(1, posClamped * halfH);
-              const yBot = cy + Math.max(1, negClamped * halfH);
-
-              ctx.fillStyle =
-                transientEnergy > 0.65 ? 'rgba(116, 116, 128, 0.96)' : 'rgba(88, 88, 98, 0.92)';
-              ctx.fillRect(px, yTop, colWidth, Math.max(1.5, yBot - yTop));
-
-              const rmsH = Math.max(1, rmsNorm * halfH);
-              ctx.fillStyle = '#a4a4b2';
-              ctx.fillRect(px, cy - rmsH, colWidth, Math.max(1.5, rmsH * 2));
-            }
-          }
-        };
-
-        if (isStereo && chR) {
-          const halfUsable = Math.floor(usableH / 2);
-          renderDetailedLane(chL, topPad, halfUsable - 1);
-          renderDetailedLane(chR, topPad + halfUsable + 1, usableH - halfUsable - 1);
+          drawZoomCurve(uCtx, '#828290', 'rgba(84, 84, 92, 0.30)', '#a1a1aa');
+          drawZoomCurve(pCtx, '#ffffff', 'rgba(255, 255, 255, 0.24)', '#ffffff');
         } else {
-          renderDetailedLane(chL, topPad, usableH);
+          // BeatStars crisp symmetric mono bars in fullscreen preview at any zoom >= 4.5 samples/px
+          const barWidth = 2.5;
+          const barGap = 1.5;
+          const stepPx = barWidth + barGap;
+          const barCount = Math.max(12, Math.floor((w + barGap) / stepPx));
+          const heights = computeBeatStarsMonoBarHeights({
+            chL,
+            chR,
+            startSample,
+            endSample,
+            barCount,
+            normGain,
+          });
+          drawBeatStarsMonoBars(heights, stepPx, barWidth, cy, Math.max(16, usableH - 4), 3);
         }
       }
     } else {
-      const barGap = compact ? 1 : 1.25;
+      // Fallback peak summary bars (summing L/R to mono if stereo DetailedWaveformData peaks are present)
+      const fallbackPeaks: number[] =
+        waveformData && waveformData.peaksR && waveformData.peaksR.length === waveformData.peaksL.length
+          ? Array.from(waveformData.peaksL, (v, idx) => 0.5 * (v + (waveformData.peaksR?.[idx] ?? v)))
+          : waveformData && waveformData.peaksL.length > 0
+          ? Array.from(waveformData.peaksL)
+          : peaks;
+
+      const barGap = compact ? 1.25 : 1.5;
       const barWidth = compact ? 2 : 2.5;
       const stepPx = barWidth + barGap;
-      const barCount = Math.max(8, Math.floor(w / stepPx));
-      const maxAmpH = compact ? h - 4 : h - 22;
-      const centerY = h / 2;
+      const barCount = Math.max(8, Math.floor((w + barGap) / stepPx));
+      const topPad = compact ? 1 : gridActive ? 14 : 6;
+      const bottomPad = compact ? 1 : 6;
+      const usableH = Math.max(compact ? 6 : 20, h - topPad - bottomPad);
+      const cy = topPad + usableH / 2;
+      const maxAmpH = compact ? usableH : Math.max(16, usableH - 4);
       const startBarRatio = Math.max(0, Math.min(1, clampedViewStart / safeDur));
       const endBarRatio = Math.max(startBarRatio + 1e-6, Math.min(1, viewEndSec / safeDur));
 
+      const heights = new Float32Array(barCount);
       for (let i = 0; i < barCount; i++) {
         const f0 = startBarRatio + (i / barCount) * (endBarRatio - startBarRatio);
         const f1 = startBarRatio + ((i + 1) / barCount) * (endBarRatio - startBarRatio);
-        const startIdx = Math.floor(f0 * peaks.length);
-        const endIdx = Math.max(startIdx + 1, Math.floor(f1 * peaks.length));
+        const startIdx = Math.floor(f0 * fallbackPeaks.length);
+        const endIdx = Math.max(startIdx + 1, Math.floor(f1 * fallbackPeaks.length));
         let peakVal = 0;
-        for (let j = startIdx; j < endIdx && j < peaks.length; j++) {
-          if (peaks[j] > peakVal) peakVal = peaks[j];
+        for (let j = startIdx; j < endIdx && j < fallbackPeaks.length; j++) {
+          if (fallbackPeaks[j] > peakVal) peakVal = fallbackPeaks[j];
         }
-        const barH = Math.max(compact ? 2 : 4, peakVal * maxAmpH);
-        const x = i * stepPx;
-        const y = centerY - barH / 2;
-        ctx.fillStyle = '#686874';
-        ctx.fillRect(x, y, barWidth, barH);
+        heights[i] = Math.max(0, Math.min(1, peakVal));
       }
+      drawBeatStarsMonoBars(heights, stepPx, barWidth, cy, maxAmpH, compact ? 2 : 3);
     }
 
-    ctx.restore();
+    uCtx.restore();
+    pCtx.restore();
   }, [
     peaks,
     waveformData,
@@ -686,6 +695,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     clampedViewStart,
     viewEndSec,
     viewSpanSec,
+    effZoom,
   ]);
 
   // Pass 2: Lightweight zero-latency 60fps overlay loop reading hardware live playback clock directly
@@ -701,6 +711,8 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     hideMarkers,
     draggingMarkerId,
     compact,
+    gridActive,
+    effBpm,
     canvasSize,
   });
   overlayStateRef.current = {
@@ -715,16 +727,20 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     hideMarkers,
     draggingMarkerId,
     compact,
+    gridActive,
+    effBpm,
     canvasSize,
   };
 
   useEffect(() => {
     const drawOverlay = () => {
       const canvas = canvasRef.current;
-      const off = staticCanvasRef.current;
+      const gridOff = gridCanvasRef.current;
+      const unplayedOff = unplayedCanvasRef.current;
+      const playedOff = playedCanvasRef.current;
       if (!canvas) return;
       const st = overlayStateRef.current;
-      const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      const dpr = typeof window !== 'undefined' ? Math.min(4, window.devicePixelRatio || 1) : 1;
       const w = st.canvasSize.width;
       const h = st.canvasSize.height;
       const targetW = Math.round(w * dpr);
@@ -739,25 +755,35 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       const liveTime = st.getLivePlaybackTime ? st.getLivePlaybackTime() : st.currentTime;
       const progressX =
         st.duration > 0 ? ((liveTime - st.clampedViewStart) / st.viewSpanSec) * w : -10;
+      const clampedPx = Math.max(0, Math.min(targetW, progressX * dpr));
 
       ctx.save();
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.clearRect(0, 0, targetW, targetH);
 
-      if (off && off.width > 0 && off.height > 0) {
-        ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+      // 1. Draw background Grid layer (fullscreen when Grid ON)
+      if (!st.compact && st.gridActive && st.effBpm && gridOff && gridOff.width > 0 && gridOff.height > 0) {
+        ctx.drawImage(gridOff, 0, 0, targetW, targetH);
+      }
+
+      // 2. Draw BeatStars pure white played bars left of playhead & dark-medium grey unplayed bars right of playhead
+      if (clampedPx > 0 && playedOff && playedOff.width > 0 && playedOff.height > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, clampedPx, targetH);
+        ctx.clip();
+        ctx.drawImage(playedOff, 0, 0, targetW, targetH);
+        ctx.restore();
+      }
+      if (clampedPx < targetW && unplayedOff && unplayedOff.width > 0 && unplayedOff.height > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clampedPx, 0, targetW - clampedPx, targetH);
+        ctx.clip();
+        ctx.drawImage(unplayedOff, 0, 0, targetW, targetH);
+        ctx.restore();
       }
 
       ctx.scale(dpr, dpr);
-
-      // Highlight played waveform portion up to exact live playhead X
-      if (st.duration > 0 && progressX > 0) {
-        const clampedX = Math.min(w, progressX);
-        ctx.save();
-        ctx.globalCompositeOperation = 'source-atop';
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
-        ctx.fillRect(0, 0, clampedX, h);
-        ctx.restore();
-      }
 
       // Vertical marker guide poles anchored directly at the marker bottom-left timestamp — turns pure White #ffffff while dragging
       if (!st.hideMarkers) {
@@ -985,7 +1011,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
           dragStateRef.current = { type: 'seek', startX: e.touches[0].clientX, moved: false };
           onSeek(timeFromClientX(e.touches[0].clientX, false));
         }}
-        className={`relative w-full ${
+        className={`relative w-full touch-none ${
           compact ? 'rounded' : 'flex-1 min-h-[140px] bg-[#0f0f13] border border-zinc-800 rounded-b overflow-hidden'
         } ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
       >
@@ -1227,7 +1253,7 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
 
   return (
     <div
-      className="fixed inset-0 z-[105] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-4 sm:p-6 select-none"
+      className="fixed inset-0 z-[105] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
       aria-label="Main Instrumental Fullscreen Waveform Editor"
@@ -1440,9 +1466,9 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
         </div>
       </div>
 
-      {/* Center High-Detail BeatStars + Pro Tools 2021 Waveform + Markers Lane + Bars/Beats Grid */}
-      <div className="flex-1 min-h-0 flex flex-col justify-center py-4">
-        <div className="w-full flex-1 min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
+      {/* Center High-Detail BeatStars Mono Waveform + Markers Lane + Bars/Beats Grid */}
+      <div className="flex-1 min-h-[180px] flex flex-col justify-center py-3 sm:py-4">
+        <div className="w-full flex-1 min-h-[170px] sm:min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
           <div className="flex-1 min-h-0 flex flex-col">
             <BeatStarsWaveformBar
               peaks={peaks}
@@ -1860,7 +1886,7 @@ export const AudioReferenceFullscreenModal: React.FC<AudioReferenceFullscreenMod
 
   return (
     <div
-      className="fixed inset-0 z-[108] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-4 sm:p-6 select-none"
+      className="fixed inset-0 z-[108] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
       aria-label="Audio Reference Fullscreen Preview"
@@ -2418,15 +2444,16 @@ export const AudioReferenceFullscreenModal: React.FC<AudioReferenceFullscreenMod
         </div>
       )}
 
-      {/* Center High-Detail BeatStars + Pro Tools 2021 Waveform (NO Grid lines or Marker icons) */}
-      <div className="flex-1 min-h-0 flex flex-col justify-center py-4">
-        <div className="w-full flex-1 min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
+      {/* Center High-Detail BeatStars Mono Waveform (NO Grid lines or Marker icons) */}
+      <div className="flex-1 min-h-[180px] flex flex-col justify-center py-3 sm:py-4">
+        <div className="w-full flex-1 min-h-[170px] sm:min-h-[260px] max-h-[450px] bg-[#111115] border border-zinc-800 rounded-xl p-3 sm:p-4 flex flex-col">
           <div className="flex-1 min-h-0 flex flex-col">
             <BeatStarsWaveformBar
               peaks={peaks}
               waveformData={waveformData}
               duration={safeDur}
               currentTime={currentTime}
+              getLivePlaybackTime={() => audioElRef.current?.currentTime ?? currentTime}
               isPlaying={isPlaying}
               disabled={!audioUrl}
               markers={[]}

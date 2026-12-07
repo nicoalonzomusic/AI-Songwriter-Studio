@@ -715,7 +715,7 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
     // 1) Pro Tools 2021 Dark Time Ruler (visible in Fullscreen)
     const rCanvas = rulerCanvasRef.current;
     if (rCanvas) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(4, window.devicePixelRatio || 1);
       const rW = Math.max(160, rCanvas.clientWidth || 600);
       const rH = Math.max(20, rCanvas.clientHeight || 26);
       if (rCanvas.width !== Math.round(rW * dpr) || rCanvas.height !== Math.round(rH * dpr)) {
@@ -784,7 +784,7 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
     // 2) Main Pro Tools Dark Waveform Canvas
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(4, window.devicePixelRatio || 1);
     const cssW = Math.max(160, canvas.clientWidth || 240);
     const cssH = Math.max(48, canvas.clientHeight || 72);
     if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {

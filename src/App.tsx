@@ -62,12 +62,16 @@ import {
 } from './audioPlugins';
 import { StudioDawWorkspace } from './StudioDawWorkspace';
 import { GlobalSpellChecker, GlobalSpellCheckerHandle } from './GlobalSpellChecker';
+import { normalizeDictionaryKey } from './spellcheckEngine';
 import {
   clearFilePickerPending,
+  getOrCreateCloudSessionId,
   loadCloudSessionDraft,
+  loadSessionIgnoredWordsFromSessionStorage,
   markCloudTabAlive,
   markFilePickerPending,
   saveCloudSessionDraft,
+  saveSessionIgnoredWordsToSessionStorage,
   shouldAttemptRecoveryRestore,
 } from './sessionDraftStore';
 
@@ -1581,6 +1585,20 @@ export default function App() {
       window.localStorage.setItem('ai_songwriter_spellcheck_enabled_v1', next ? 'true' : 'false');
     } catch {}
   }, []);
+  const sessionIdRef = useRef<string>(getOrCreateCloudSessionId());
+  const [ignoredSpellingWords, setIgnoredSpellingWords] = useState<string[]>(() =>
+    loadSessionIgnoredWordsFromSessionStorage()
+  );
+  const toMonoFallbackPeaks = useCallback((dw: DetailedWaveformData): number[] => {
+    if (dw.peaksR && dw.peaksR.length === dw.peaksL.length) {
+      const out = new Array<number>(dw.peaksL.length);
+      for (let i = 0; i < dw.peaksL.length; i++) {
+        out[i] = 0.5 * (dw.peaksL[i] + dw.peaksR[i]);
+      }
+      return out;
+    }
+    return Array.from(dw.peaksL);
+  }, []);
 
   interface ExportModalItem {
     id: string;
@@ -1967,6 +1985,7 @@ export default function App() {
     artworkModalLayout: ArtworkModalLayout;
     activeTab: string;
     refRecorderOpen: boolean;
+    ignoredSpellingWords: string[];
   }>({
     sheets,
     activeSheetId,
@@ -2012,6 +2031,7 @@ export default function App() {
     artworkModalLayout,
     activeTab,
     refRecorderOpen,
+    ignoredSpellingWords,
   });
 
   latestLyricsRef.current = {
@@ -2059,6 +2079,7 @@ export default function App() {
     artworkModalLayout,
     activeTab,
     refRecorderOpen,
+    ignoredSpellingWords,
   };
 
   const captureLyricsSnapshot = (
@@ -2425,6 +2446,8 @@ export default function App() {
       const snap = latestLyricsRef.current;
       await saveCloudSessionDraft({
         savedAt: Date.now(),
+        sessionId: sessionIdRef.current,
+        ignoredWords: snap.ignoredSpellingWords,
         titleDraft: snap.titleDraft,
         preview: {
           title: snap.preview.title,
@@ -2530,6 +2553,20 @@ export default function App() {
           setSheets(draft.sheets as PreviewLyricSheet[]);
           if (draft.activeSheetId) setActiveSheetId(draft.activeSheetId);
         }
+        if (
+          Array.isArray(draft.ignoredWords) &&
+          draft.ignoredWords.length > 0 &&
+          (!draft.sessionId || draft.sessionId === sessionIdRef.current)
+        ) {
+          const mergedIgnored = Array.from(
+            new Set([
+              ...loadSessionIgnoredWordsFromSessionStorage(),
+              ...draft.ignoredWords.map((w) => normalizeDictionaryKey(w)).filter(Boolean),
+            ])
+          );
+          setIgnoredSpellingWords(mergedIgnored);
+          saveSessionIgnoredWordsToSessionStorage(mergedIgnored);
+        }
 
         if (draft.mainAudioBlob && draft.mainAudioName) {
           const restoredFile =
@@ -2557,7 +2594,7 @@ export default function App() {
               maxChannelSamples: maxChCap,
             });
             setMainInstWaveformData(dw);
-            setMainInstWaveformPeaks(Array.from(dw.peaksL));
+            setMainInstWaveformPeaks(toMonoFallbackPeaks(dw));
             if (dw.durationSec > 0) setDuration((d) => (d > 0 ? d : dw.durationSec));
           });
         }
@@ -2601,7 +2638,7 @@ export default function App() {
               setAudioRefs((prev) =>
                 prev.map((item) =>
                   item.id === rr.id
-                    ? { ...item, waveformPeaks: Array.from(dw.peaksL), waveformData: dw, duration: dw.durationSec || item.duration }
+                    ? { ...item, waveformPeaks: toMonoFallbackPeaks(dw), waveformData: dw, duration: dw.durationSec || item.duration }
                     : item
                 )
               );
@@ -2664,6 +2701,7 @@ export default function App() {
     activeImageIndex,
     setupOpen,
     activeTab,
+    ignoredSpellingWords,
   ]);
 
   useEffect(() => {
@@ -5112,7 +5150,7 @@ export default function App() {
             audioBase64: compact?.audioBase64 ?? r.audioBase64,
             audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
             aiAnalyzing: Boolean(compact?.audioBase64),
-            waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
+            waveformPeaks: detailedWave ? toMonoFallbackPeaks(detailedWave) : r.waveformPeaks,
             waveformData: detailedWave ?? r.waveformData,
             duration: detailedWave?.durationSec || r.duration,
           };
@@ -5193,7 +5231,7 @@ export default function App() {
           audioBase64: compact?.audioBase64 ?? r.audioBase64,
           audioMimeType: compact?.audioMimeType ?? r.audioMimeType,
           aiAnalyzing: Boolean(compact?.audioBase64),
-          waveformPeaks: detailedWave ? Array.from(detailedWave.peaksL) : r.waveformPeaks,
+          waveformPeaks: detailedWave ? toMonoFallbackPeaks(detailedWave) : r.waveformPeaks,
           waveformData: detailedWave ?? r.waveformData,
           duration: detailedWave?.durationSec || r.duration,
           currentTime: 0,
@@ -5647,7 +5685,7 @@ export default function App() {
     mainAudioCompactRef.current = compact;
     if (detailedWaveform) {
       setMainInstWaveformData(detailedWaveform);
-      setMainInstWaveformPeaks(Array.from(detailedWaveform.peaksL));
+      setMainInstWaveformPeaks(toMonoFallbackPeaks(detailedWaveform));
       if (detailedWaveform.durationSec > 0) setDuration((d) => (d > 0 ? d : detailedWaveform.durationSec));
     }
 
@@ -7068,6 +7106,8 @@ export default function App() {
                                   waveformData={ref.waveformData || null}
                                   duration={ref.duration || 0}
                                   currentTime={ref.currentTime || 0}
+                                  isPlaying={isRefPlaying}
+                                  getLivePlaybackTime={() => refAudioMapRef.current[ref.id]?.currentTime ?? ref.currentTime ?? 0}
                                   disabled={!ref.url}
                                   markers={[]}
                                   compact={true}
@@ -8553,8 +8593,11 @@ export default function App() {
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.preventDefault()}
-              style={{ left: contextMenu.x, top: contextMenu.y }}
-              className="fixed z-[90] min-w-[210px] bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
+              style={{
+                left: typeof window !== 'undefined' ? Math.max(8, Math.min(contextMenu.x, window.innerWidth - 224)) : contextMenu.x,
+                top: typeof window !== 'undefined' ? Math.max(8, Math.min(contextMenu.y, window.innerHeight - 280)) : contextMenu.y,
+              }}
+              className="fixed z-[144] min-w-[210px] max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#19191d] border border-zinc-700 rounded-xl p-1.5 shadow-2xl flex flex-col gap-0.5"
             >
               <button
                 type="button"
@@ -8744,6 +8787,17 @@ export default function App() {
               <button
                 type="button"
                 onMouseEnter={(e) => {
+                  const node = sheetTextareaRefs.current[contextMenu.sheetId];
+                  if (!node) return;
+                  spellCheckerRef.current?.openSubmenuFromTrigger(
+                    e.currentTarget.getBoundingClientRect(),
+                    node,
+                    contextMenu.clientX,
+                    contextMenu.clientY
+                  );
+                }}
+                onTouchStart={(e) => {
+                  spellCheckerRef.current?.cancelHideSubmenu();
                   const node = sheetTextareaRefs.current[contextMenu.sheetId];
                   if (!node) return;
                   spellCheckerRef.current?.openSubmenuFromTrigger(
@@ -10953,6 +11007,22 @@ export default function App() {
         ref={spellCheckerRef}
         spellEnabled={spellCheckEnabled}
         onToggleSpellEnabled={handleToggleSpellCheck}
+        ignoredWords={ignoredSpellingWords}
+        onIgnoreWord={(normalizedWord) => {
+          const clean = normalizeDictionaryKey(normalizedWord);
+          if (!clean) return;
+          setIgnoredSpellingWords((prev) => {
+            if (prev.includes(clean)) return prev;
+            const next = [...prev, clean];
+            saveSessionIgnoredWordsToSessionStorage(next);
+            latestLyricsRef.current = { ...latestLyricsRef.current, ignoredSpellingWords: next };
+            void flushCloudRecoveryDraft();
+            return next;
+          });
+        }}
+        onAddDictionaryWord={() => {
+          spellCheckerRef.current?.refreshUnderlines();
+        }}
         onBeforeMutateElement={(el) => {
           if (el.dataset.lyricsSheetId) {
             pushSheetsHistory();
