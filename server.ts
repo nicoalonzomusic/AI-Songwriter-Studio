@@ -7,8 +7,12 @@ import { createServer as createViteServer } from 'vite';
 import zlib from 'zlib';
 
 const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
-const GEMINI_MODEL = (process.env.SONGWRITER_GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
-const GEMINI_FALLBACK_MODEL = (process.env.SONGWRITER_FALLBACK_MODEL || 'gemini-3.1-flash-lite').trim();
+function getPrimaryGeminiModel(): string {
+  return (process.env.SONGWRITER_GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+}
+function getFallbackGeminiModel(): string {
+  return (process.env.SONGWRITER_FALLBACK_MODEL || 'gemini-3.1-flash-lite').trim() || 'gemini-3.1-flash-lite';
+}
 let hydrogenQuotaExhaustedUntil = 0;
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -339,13 +343,56 @@ export function buildCompatibleModelRequest(
 ) {
   const origCfg = (params.config || {}) as Record<string, any>;
   const wantedJson = Boolean(origCfg.responseSchema || /json/i.test(String(origCfg.responseMimeType || '')));
-  const baseCfg = { ...origCfg };
-  if (opts.stripThinkingConfig && baseCfg.thinkingConfig) {
-    delete baseCfg.thinkingConfig;
-  } else if (/flash-lite/i.test(currentModel) && baseCfg.thinkingConfig) {
-    // Only Flash-Lite uses ThinkingLevel.MINIMAL; never force MINIMAL on Gemini 4 or unknown future models.
-    baseCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  const baseCfg: Record<string, any> = { ...origCfg };
+
+  const cleanModel = String(currentModel || '').trim();
+  const isGemini4 = /(?:^|\/)gemini-4(?!-live)/i.test(cleanModel);
+  const isGemini5Plus = /(?:^|\/)gemini-[5-9](?:[.-]|$)/i.test(cleanModel);
+  const isNonThinkingSpecialty = /(?:live|tts|image|transcribe|embedding|decision)/i.test(cleanModel);
+  const supportsThinkingLevel =
+    /(?:^|\/)gemini-[3-9](?:[.-]|$)/i.test(cleanModel) && !isNonThinkingSpecialty;
+
+  // Never send deprecated sampling parameters or thinkingBudget to Gemini 4+ models
+  if (isGemini4 || isGemini5Plus) {
+    delete baseCfg.temperature;
+    delete baseCfg.topP;
+    delete baseCfg.topK;
+    delete baseCfg.candidateCount;
+    if (baseCfg.thinkingConfig && typeof baseCfg.thinkingConfig === 'object') {
+      const tc = { ...baseCfg.thinkingConfig };
+      delete tc.thinkingBudget;
+      baseCfg.thinkingConfig = tc;
+    }
   }
+
+  if (opts.stripThinkingConfig || !supportsThinkingLevel) {
+    delete baseCfg.thinkingConfig;
+  } else if (baseCfg.thinkingConfig) {
+    const requestedLevel = baseCfg.thinkingConfig?.thinkingLevel;
+    if (/flash-lite/i.test(cleanModel) && !isGemini4 && !isGemini5Plus) {
+      baseCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+    } else if (isGemini4) {
+      let nextLevel = requestedLevel || ThinkingLevel.LOW;
+      if (nextLevel === ThinkingLevel.MINIMAL || String(nextLevel).toUpperCase() === 'MINIMAL') {
+        nextLevel = ThinkingLevel.LOW;
+      }
+      if (
+        String(nextLevel).toUpperCase() === 'XHIGH' &&
+        !/(?:hydrogen|neon)/i.test(cleanModel)
+      ) {
+        nextLevel = ThinkingLevel.HIGH;
+      }
+      baseCfg.thinkingConfig = { thinkingLevel: nextLevel };
+    } else if (/gemini-3/i.test(cleanModel)) {
+      let nextLevel = requestedLevel || ThinkingLevel.LOW;
+      if (String(nextLevel).toUpperCase() === 'XHIGH') nextLevel = ThinkingLevel.HIGH;
+      if (String(nextLevel).toUpperCase() === 'MINIMAL' && !/flash-lite/i.test(cleanModel)) {
+        nextLevel = ThinkingLevel.LOW;
+      }
+      baseCfg.thinkingConfig = { thinkingLevel: nextLevel };
+    }
+  }
+
   if (opts.stripSchemaConfig) {
     delete baseCfg.responseSchema;
     delete baseCfg.responseMimeType;
@@ -441,35 +488,57 @@ export function buildCompatibleModelRequest(
   };
 }
 
+function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout after ${Math.round(timeoutMs / 1000)}s waiting for ${label}`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
-  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string }
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'> & { model?: string },
+  options?: { forcePlainTextFallback?: boolean; timeoutMs?: number }
 ): Promise<GenerateResultWithModel> {
+  const primaryModel = getPrimaryGeminiModel();
+  const fallbackModel = getFallbackGeminiModel();
   const preferFallback = Date.now() < hydrogenQuotaExhaustedUntil;
   const requestedModel = typeof params.model === 'string' ? params.model.trim() : '';
   const modelsToTry = Array.from(
     new Set(
       (requestedModel
-        ? [requestedModel, GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+        ? [requestedModel, primaryModel, fallbackModel]
         : preferFallback
-        ? [GEMINI_FALLBACK_MODEL, GEMINI_MODEL]
-        : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+        ? [fallbackModel, primaryModel]
+        : [primaryModel, fallbackModel]
       ).filter(Boolean)
     )
   );
 
+  const attemptTimeoutMs = Math.max(15_000, Number(options?.timeoutMs || 55_000));
   let lastErr: unknown;
   for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     const currentModel = modelsToTry[mIdx];
-    const isPrimary = currentModel === GEMINI_MODEL;
+    const isPrimary = currentModel === primaryModel;
     let stripThinkingConfig = false;
-    let stripSchemaConfig = false;
+    let stripSchemaConfig = Boolean(options?.forcePlainTextFallback);
     let foldSystemInstruction = false;
     let stripUnsupportedInlineData = false;
     let transientRetries = 0;
-    const maxTransientRetries = isPrimary ? 0 : 1;
+    const maxTransientRetries = 1;
 
-    for (let compatPass = 0; compatPass < 5; compatPass++) {
+    for (let compatPass = 0; compatPass < 6; compatPass++) {
       try {
         const modelParams = buildCompatibleModelRequest(params, currentModel, {
           stripThinkingConfig,
@@ -477,13 +546,36 @@ export async function generateContentWithRetryAndFallback(
           foldSystemInstruction,
           stripUnsupportedInlineData,
         });
-        const resp = await ai.models.generateContent(modelParams);
+        const resp = await callWithTimeout(
+          ai.models.generateContent(modelParams),
+          attemptTimeoutMs,
+          currentModel
+        );
         if (!extractResponseTextSafe(resp)) {
-          if (!stripThinkingConfig && params.config?.thinkingConfig) {
+          const cfgObj = (params.config || {}) as Record<string, any>;
+          if (!stripThinkingConfig && cfgObj.thinkingConfig) {
             stripThinkingConfig = true;
             continue;
           }
-          throw new Error(`Empty response from ${currentModel}`);
+          if (!stripSchemaConfig && (cfgObj.responseSchema || cfgObj.responseMimeType)) {
+            stripSchemaConfig = true;
+            continue;
+          }
+          const c = params.contents as any;
+          const pts = Array.isArray(c?.parts) ? c.parts : Array.isArray(c) ? c : [];
+          const hasInlineData = pts.some(
+            (p: any) =>
+              Boolean(p?.inlineData) ||
+              (Array.isArray(p?.parts) && p.parts.some((sub: any) => Boolean(sub?.inlineData)))
+          );
+          if (hasInlineData && !stripUnsupportedInlineData) {
+            stripUnsupportedInlineData = true;
+            continue;
+          }
+          const finishReason = resp?.candidates?.[0]?.finishReason;
+          throw new Error(
+            `Empty response from ${currentModel}${finishReason ? ` (${String(finishReason)})` : ''}`
+          );
         }
         return { response: resp, modelUsed: currentModel };
       } catch (err: any) {
@@ -532,7 +624,7 @@ export async function generateContentWithRetryAndFallback(
         const needsMediaStrip =
           hasInlineData &&
           !stripUnsupportedInlineData &&
-          /(inline.?data|unsupported.*(mime|audio|image|modality|input)|does not support.*(audio|image|media|modality)|multimodal)/i.test(
+          /(inline.?data|payload size|too large|entity too large|413|unable to process input|failed to decode|cannot decode|unsupported.*(mime|audio|image|modality|input|file)|does not support.*(audio|image|media|modality)|multimodal)/i.test(
             msg
           );
 
@@ -560,12 +652,12 @@ export async function generateContentWithRetryAndFallback(
           continue;
         }
 
-        if (isPrimary && mIdx + 1 < modelsToTry.length) {
-          break;
-        }
-        if (transientRetries < maxTransientRetries) {
+        const isTransient = /\b(500|502|503|504|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|Timeout|ECONNRESET|ETIMEDOUT|fetch failed)\b/i.test(
+          msg
+        );
+        if (isTransient && transientRetries < maxTransientRetries) {
           transientRetries++;
-          await new Promise((r) => setTimeout(r, 600));
+          await new Promise((r) => setTimeout(r, 450));
           continue;
         }
         break;
@@ -728,7 +820,11 @@ function buildZipBuffer(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
-export function createApiApp(): express.Express {
+export function createApiApp(options?: {
+  getGeminiClientOverride?: () => GoogleGenAI | null;
+}): express.Express {
+  const resolveGeminiClient = (): GoogleGenAI | null =>
+    options?.getGeminiClientOverride ? options.getGeminiClientOverride() : getGeminiClient();
   const app = express();
   app.use(express.json({ limit: '50mb' }));
   app.use((_req, res, next) => {
@@ -737,7 +833,7 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/status', (_req, res) => {
-    const geminiConfigured = Boolean(getGeminiClient());
+    const geminiConfigured = Boolean(resolveGeminiClient());
     res.json({
       cloudPreview: true,
       windowsBackendReachable: false,
@@ -782,7 +878,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/analyze-image', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in server environment.',
@@ -855,7 +951,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/analyze-audio', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in server environment.',
@@ -968,7 +1064,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/grid-bpm', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     const body = req.body || {};
     const enteredBpmRaw = Number(body.enteredBpm);
     const localBpmRaw = Number(body.localBpm);
@@ -1081,7 +1177,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/crossfade-analyze', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     const body = req.body || {};
     const maxSafeSec = Math.max(0.02, Math.min(0.8, Number(body.maxSafeSec || 0.35) || 0.35));
     const localRecDuration = Math.max(0.015, Math.min(maxSafeSec, Number(body.localDurationSec || 0.12) || 0.12));
@@ -1161,10 +1257,10 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/lyrics-generate', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'Gemini API key is not configured in server environment.',
+        error: 'Gemini API key is not configured. Check GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -1715,10 +1811,33 @@ export function createApiApp(): express.Express {
         .filter(Boolean)
         .join('\n\n');
 
-      const { response, modelUsed } = await generateContentWithRetryAndFallback(ai, {
+      const includeSheetUpdatesInSchema =
+        visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom');
+
+      // Enforce safe combined inline media budget (<= 11.5 MB base64) so Gemini API 20 MB limit is never exceeded
+      const MAX_TOTAL_INLINE_B64_CHARS = 11_500_000;
+      const safeImageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+      const safeAudioParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+      let totalInlineB64Chars = 0;
+      for (const p of imageParts) {
+        const len = p.inlineData?.data?.length || 0;
+        if (len > 0 && totalInlineB64Chars + len <= MAX_TOTAL_INLINE_B64_CHARS) {
+          safeImageParts.push(p);
+          totalInlineB64Chars += len;
+        }
+      }
+      for (const p of audioParts) {
+        const len = p.inlineData?.data?.length || 0;
+        if (len > 0 && totalInlineB64Chars + len <= MAX_TOTAL_INLINE_B64_CHARS) {
+          safeAudioParts.push(p);
+          totalInlineB64Chars += len;
+        }
+      }
+
+      const lyricsGenParams = {
         ...(requestedModel ? { model: requestedModel } : {}),
         contents: {
-          parts: [...imageParts, ...audioParts, { text: userPrompt }],
+          parts: [...safeImageParts, ...safeAudioParts, { text: userPrompt }],
         },
         config: {
           systemInstruction:
@@ -1737,7 +1856,7 @@ export function createApiApp(): express.Express {
                     lyrics: {
                       type: Type.STRING,
                     },
-                    ...(visibleSheets.length > 1
+                    ...(includeSheetUpdatesInSchema
                       ? {
                           sheetUpdates: {
                             type: Type.ARRAY,
@@ -1762,13 +1881,53 @@ export function createApiApp(): express.Express {
               }
             : {}),
         },
-      });
+      };
 
-      const rawOutput = extractResponseTextSafe(response);
+      let { response, modelUsed } = await generateContentWithRetryAndFallback(ai, lyricsGenParams);
+
+      let rawOutput = extractResponseTextSafe(response);
       if (!rawOutput) {
-        res.status(502).json({ error: 'Gemini returned empty lyric suggestions.' });
+        res.status(502).json({ error: 'The AI model returned empty lyric suggestions.' });
         return;
       }
+
+      const resolveVisibleSheetId = (rawSid: string): string | null => {
+        const sid = String(rawSid || '').trim();
+        if (!sid) return null;
+        if (visibleSheets.some((s) => String(s.id) === sid)) return sid;
+        const low = sid.toLowerCase().replace(/\s+/g, '');
+        const numMatch = low.match(/(?:sheet[-_]?)?(\d+)/);
+        if (numMatch) {
+          const num = Number(numMatch[1]);
+          const found = visibleSheets.find((s) => Number(s.sheetNumber) === num || String(s.id) === `sheet-${num}`);
+          if (found) return String(found.id);
+        }
+        return null;
+      };
+
+      const extractLyricsFieldFromJson = (obj: Record<string, any>): string => {
+        const strKeys = ['lyrics', 'text', 'nextLine', 'next_line', 'line', 'continuation', 'suggestion', 'output', 'content', 'result', 'hook', 'chorus', 'verse'];
+        for (const k of strKeys) {
+          if (typeof obj[k] === 'string' && obj[k].trim()) {
+            return obj[k].trim();
+          }
+        }
+        const arrKeys = ['lines', 'suggestions', 'alternatives'];
+        for (const k of arrKeys) {
+          if (Array.isArray(obj[k])) {
+            const joined = obj[k].map((item: unknown) => String(item || '').trim()).filter(Boolean).join('\n');
+            if (joined) return joined;
+          }
+        }
+        if (Array.isArray(obj.sheetUpdates)) {
+          for (const u of obj.sheetUpdates) {
+            if (u && typeof u === 'object' && typeof u.lyrics === 'string' && u.lyrics.trim()) {
+              return u.lyrics.trim();
+            }
+          }
+        }
+        return '';
+      };
 
       if (isDirectMode) {
         let applyMode: 'append' | 'replace_all' | 'replace_selection' =
@@ -1779,7 +1938,7 @@ export function createApiApp(): express.Express {
             : lyricsText.trim()
             ? 'append'
             : 'replace_all';
-        let cleanLyrics = rawOutput;
+        let cleanLyrics = '';
         const combinedCmd = `${userInstruction} ${buttonInstruction}`.trim();
         const isExplicitEditAction =
           mode === 'rewrite' ||
@@ -1790,11 +1949,38 @@ export function createApiApp(): express.Express {
             combinedCmd
           );
         let validatedSheetUpdates: Array<{ sheetId: string; applyMode: 'append' | 'replace_all' | 'replace_selection'; lyrics: string }> = [];
-        const parsed = parseJsonObjectSafe(rawOutput);
+        let parsed = parseJsonObjectSafe(rawOutput);
+
+        if (parsed && !extractLyricsFieldFromJson(parsed)) {
+          // Schema JSON came back with empty lyric fields — retry once with plain-text output so we never insert blank JSON
+          try {
+            const retryRes = await generateContentWithRetryAndFallback(
+              ai,
+              {
+                ...lyricsGenParams,
+                contents: {
+                  parts: [
+                    ...safeImageParts,
+                    ...safeAudioParts,
+                    {
+                      text: `${userPrompt}\n\nIMPORTANT: Return ONLY the raw lyric lines themselves (plain text, no JSON wrapper, no commentary).`,
+                    },
+                  ],
+                },
+              },
+              { forcePlainTextFallback: true }
+            );
+            const retryRaw = extractResponseTextSafe(retryRes.response);
+            if (retryRaw) {
+              rawOutput = retryRaw;
+              modelUsed = retryRes.modelUsed;
+              parsed = parseJsonObjectSafe(rawOutput);
+            }
+          } catch {}
+        }
+
         if (parsed) {
-          if (typeof parsed.lyrics === 'string' && parsed.lyrics.trim()) {
-            cleanLyrics = parsed.lyrics.trim();
-          }
+          cleanLyrics = extractLyricsFieldFromJson(parsed);
           const candidateMode = String(parsed.applyMode || '').toLowerCase();
           if (!lyricsText.trim()) {
             applyMode = 'replace_all';
@@ -1804,7 +1990,7 @@ export function createApiApp(): express.Express {
               .map((ln) => ln.trim())
               .find((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
             const droppedExisting = Boolean(
-              firstExistingContent && !cleanLyrics.toLowerCase().includes(firstExistingContent.toLowerCase())
+              firstExistingContent && cleanLyrics && !cleanLyrics.toLowerCase().includes(firstExistingContent.toLowerCase())
             );
             if (
               selectedText.trim() &&
@@ -1834,10 +2020,10 @@ export function createApiApp(): express.Express {
             const visibleMap = new Map(visibleSheets.map((s) => [String(s.id), s]));
             for (const u of parsed.sheetUpdates) {
               if (!u || typeof u !== 'object') continue;
-              const sid = String(u.sheetId || '').trim();
-              const targetSheet = visibleMap.get(sid);
+              const sid = resolveVisibleSheetId(String(u.sheetId || ''));
+              const targetSheet = sid ? visibleMap.get(sid) : undefined;
               const uLyrics = typeof u.lyrics === 'string' ? u.lyrics.trim() : '';
-              if (!targetSheet || !uLyrics) continue;
+              if (!targetSheet || !sid || !uLyrics) continue;
               const targetExisting = String(targetSheet.lyricsText || '');
               const targetSel = String(targetSheet.selectedText || '').trim();
               const rawMode = String(u.applyMode || 'append').toLowerCase();
@@ -1859,12 +2045,29 @@ export function createApiApp(): express.Express {
             }
           }
         } else {
-          cleanLyrics = rawOutput.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+          cleanLyrics = rawOutput.replace(/^```(?:json|text|lyrics)?\s*/i, '').replace(/\s*```$/, '').trim();
         }
 
         // Clean any outermost wrapping quotes if present
         if (cleanLyrics.startsWith('"') && cleanLyrics.endsWith('"') && cleanLyrics.length > 2) {
           cleanLyrics = cleanLyrics.slice(1, -1).trim();
+        }
+        if (mode === 'next_line' && cleanLyrics && lyricsText.trim()) {
+          const singleCandidates = cleanLyrics
+            .split(/\r?\n/)
+            .map((ln) => ln.replace(/^\s*(?:[-*]|\d+[.)])\s+/, '').trim())
+            .filter((ln) => ln && !/^\[[^\]]+\]$/.test(ln));
+          if (singleCandidates.length > 0) {
+            cleanLyrics = singleCandidates[0].replace(/^["'](.*)["']$/, '$1').trim();
+          }
+        }
+
+        if (!cleanLyrics && validatedSheetUpdates.length === 0) {
+          res.status(502).json({ error: 'The AI model returned empty lyrics. Please try again.' });
+          return;
+        }
+        if (!cleanLyrics && validatedSheetUpdates.length > 0) {
+          cleanLyrics = validatedSheetUpdates[0].lyrics;
         }
 
         res.json({
@@ -1885,7 +2088,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/daw-ai', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in server environment.',
@@ -1909,9 +2112,10 @@ export function createApiApp(): express.Express {
       const trackLines = tracks.slice(0, 64).map((t: any, i: number) => {
         const inserts = Array.isArray(t.inserts)
           ? t.inserts
-              .map((ins: any, idx: number) =>
-                ins && ins.name ? `${'ABCDEFGHIJ'[idx]}:${ins.name}${ins.bypassed ? '(BYP)' : ''}` : null
-              )
+              .map((ins: any, idx: number) => {
+                const plugName = ins?.plugin?.name || ins?.name;
+                return plugName ? `${'ABCDEFGHIJ'[idx]}:${plugName}${ins.bypassed ? '(BYP)' : ''}` : null;
+              })
               .filter(Boolean)
           : [];
         const sends = Array.isArray(t.sends)
@@ -1921,7 +2125,13 @@ export function createApiApp(): express.Express {
               )
               .filter(Boolean)
           : [];
-        return `#${i + 1} ${t.name || 'Track'} [${t.type || 'audio'}/${t.signalFlow?.isMonoToStereo ? `mono->Stereo(${t.signalFlow.switchSlotLabel})` : t.channelFormat || 'mono'}] Vol=${t.volumeDb ?? 0}dB Pan=${t.pan ?? 0} Out=${t.outputBusId || 'master'} Inserts=[${inserts.join(', ') || 'none'}] Sends=[${sends.join(', ') || 'none'}] Clips=${Array.isArray(t.clips) ? t.clips.length : 0}`;
+        const clips: any[] = Array.isArray(t.clips) ? t.clips : [];
+        const midiNoteCount = clips.reduce((acc: number, c: any) => acc + (Array.isArray(c?.midiNotes) ? c.midiNotes.length : 0), 0);
+        const typeLabel =
+          t.type === 'midi' || t.type === 'instrument'
+            ? `${t.type}/${t.instrumentPreset || 'piano'}${midiNoteCount ? `/${midiNoteCount}notes` : ''}`
+            : `${t.type || 'audio'}/${t.signalFlow?.isMonoToStereo ? `mono->Stereo(${t.signalFlow.switchSlotLabel})` : t.channelFormat || 'mono'}`;
+        return `#${i + 1} ${t.name || 'Track'} [${typeLabel}] Vol=${t.volumeDb ?? 0}dB Pan=${t.pan ?? 0} Out=${t.outputBusId || 'master'} Inserts=[${inserts.join(', ') || 'none'}] Sends=[${sends.join(', ') || 'none'}] Clips=${clips.length}`;
       });
 
       const markerLines = markers
@@ -1930,12 +2140,12 @@ export function createApiApp(): express.Express {
 
       const userPrompt = [
         `SESSION CONTEXT:`,
-        `Song: ${songTitle} | BPM: ${bpm} | Key: ${musicalKey} | SampleRate: ${session.sampleRate || 48000}Hz / ${session.bitDepth || 24}-bit`,
+        `Song: ${songTitle} | BPM: ${bpm} | Key: ${musicalKey} | SampleRate: ${session.sampleRate || 48000}Hz / ${session.bitDepth || 24}-bit | Buffer: ${session.bufferSize || 64} samples`,
         `Buses (${buses.length}): ${buses.slice(0, 24).map((b: any) => b.name || b.id).join(', ') || 'Main Out'}`,
         `Tracks (${tracks.length} total):\n${trackLines.join('\n') || '(none)'}`,
         markerLines.length ? `Memory Locations:\n${markerLines.join('\n')}` : '',
         lyricsText ? `Current Lyrics:\n<<<\n${lyricsText.slice(0, 2500)}\n>>>` : '',
-        `\nUSER REQUEST:\n${prompt || 'Suggest an optimal vocal chain, Mono-to-Stereo insert placement, Bus-to-Aux routing, and mix balance for this session.'}`,
+        `\nUSER REQUEST:\n${prompt || 'Suggest an optimal vocal chain, Mono-to-Stereo insert placement, MIDI/Instrument arrangement, Bus-to-Aux routing, and mix balance for this session.'}`,
       ]
         .filter(Boolean)
         .join('\n');
@@ -1946,7 +2156,7 @@ export function createApiApp(): express.Express {
         contents: { parts: [{ text: userPrompt }] },
         config: {
           systemInstruction:
-            'You are an expert Pro Tools 2021.6/2021.7 mixing, vocal production, Bus-to-Aux routing, and arrangement assistant in AI Songwriter Studio. Reference the exact track names, Inserts A-J, Sends A-J, Mono/Mono-to-Stereo signal flow, BPM, Key, and lyrics concisely and actionably.',
+            'You are an expert Pro Tools 2021.6/2021.7 mixing, MIDI/Instrument production, vocal production, Bus-to-Aux routing, and arrangement assistant in AI Songwriter Studio. Reference the exact track names, MIDI/Instrument tracks, Inserts A-J, Sends A-J, Mono/Mono-to-Stereo signal flow, BPM, Key, and lyrics concisely and actionably.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
@@ -1965,7 +2175,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/preview/spellcheck', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveGeminiClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in server environment.',
@@ -1985,7 +2195,7 @@ export function createApiApp(): express.Express {
       const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
 
       if (!cursorWord && wordsToCheck.length === 0 && !text.trim()) {
-        res.json({ validWords: [], misspelled: [], cursorSuggestions: [], cursorAutoCorrect: null, model: requestedModel || GEMINI_MODEL });
+        res.json({ validWords: [], misspelled: [], cursorSuggestions: [], cursorAutoCorrect: null, model: requestedModel || getPrimaryGeminiModel() });
         return;
       }
 

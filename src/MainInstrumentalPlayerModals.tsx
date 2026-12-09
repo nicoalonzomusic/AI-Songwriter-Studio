@@ -88,6 +88,46 @@ export interface BeatStarsMonoBarsOptions {
   normGain: number;
 }
 
+export function computeContinuousMonoEnvelope(opts: {
+  chL: Float32Array;
+  chR?: Float32Array | null;
+  startSampleF: number;
+  endSampleF: number;
+  pixelCols: number;
+  normGain: number;
+}): { minArr: Float32Array; maxArr: Float32Array } {
+  const { chL, chR, startSampleF, endSampleF, pixelCols, normGain } = opts;
+  const cols = Math.max(2, Math.round(pixelCols));
+  const minArr = new Float32Array(cols);
+  const maxArr = new Float32Array(cols);
+  const total = chL.length;
+  if (!total || normGain <= 0 || endSampleF <= startSampleF) return { minArr, maxArr };
+  const spanF = endSampleF - startSampleF;
+  const maxSamplesPerCol = 64;
+  for (let c = 0; c < cols; c++) {
+    const s0F = startSampleF + (c / cols) * spanF;
+    const s1F = startSampleF + ((c + 1) / cols) * spanF;
+    const s0 = Math.max(0, Math.min(total - 1, Math.floor(s0F)));
+    const s1 = Math.max(s0 + 1, Math.min(total, Math.ceil(s1F)));
+    const innerStride = Math.max(1, Math.floor((s1 - s0) / maxSamplesPerCol));
+    let mn = 1;
+    let mx = -1;
+    for (let s = s0; s < s1; s += innerStride) {
+      const mono = chR && s < chR.length ? 0.5 * (chL[s] + chR[s]) : chL[s];
+      const scaled = Math.max(-1, Math.min(1, mono * normGain));
+      if (scaled < mn) mn = scaled;
+      if (scaled > mx) mx = scaled;
+    }
+    if (mn > mx) {
+      mn = 0;
+      mx = 0;
+    }
+    minArr[c] = mn;
+    maxArr[c] = mx;
+  }
+  return { minArr, maxArr };
+}
+
 export function computeBeatStarsMonoBarHeights(opts: BeatStarsMonoBarsOptions): Float32Array {
   const { chL, chR, startSample, endSample, barCount, normGain } = opts;
   const count = Math.max(1, barCount);
@@ -185,6 +225,7 @@ interface BeatStarsWaveformBarProps {
   compact?: boolean;
   hideMarkers?: boolean;
   compactHeightPx?: number;
+  allowCompactWheelZoom?: boolean;
   bpm?: number | null;
   gridActive?: boolean;
   gridDivision?: BpmGridDivision;
@@ -211,6 +252,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
   compact = true,
   hideMarkers = false,
   compactHeightPx = 22,
+  allowCompactWheelZoom = false,
   bpm = null,
   gridActive = false,
   gridDivision = '1/4',
@@ -252,7 +294,8 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
   const safeDur = Math.max(0.001, Number(duration) || 0);
   const computedMaxZoom = maxZoomProp ?? computeProToolsMaxZoom(safeDur, waveformData?.sampleRate || 44100);
   const effBpm = bpm && bpm > 0 ? bpm : null;
-  const effZoom = !compact && Number.isFinite(zoom) && zoom > 1 ? Math.min(computedMaxZoom, zoom) : 1;
+  const zoomEnabled = !compact || allowCompactWheelZoom;
+  const effZoom = zoomEnabled && Number.isFinite(zoom) && zoom > 1 ? Math.min(computedMaxZoom, zoom) : 1;
   const viewSpanSec = safeDur / effZoom;
   const clampedViewStart =
     effZoom > 1 ? Math.max(0, Math.min(Math.max(0, safeDur - viewSpanSec), Number(viewStartSec) || 0)) : 0;
@@ -266,7 +309,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     safeDur,
     duration,
     disabled,
-    compact,
+    zoomEnabled,
     onZoomChange,
   });
   zoomStateRef.current = {
@@ -277,7 +320,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     safeDur,
     duration,
     disabled,
-    compact,
+    zoomEnabled,
     onZoomChange,
   };
 
@@ -308,13 +351,13 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     return () => window.removeEventListener('resize', measure);
   }, [compact, compactHeightPx]);
 
-  // Non-passive mouse scroll wheel zoom anchored to cursor down to sample-level detail (Grid ON or OFF)
+  // Non-passive mouse scroll wheel zoom anchored to cursor down to sample-level detail (fullscreen & bottom Main Instrumental bar)
   useEffect(() => {
     const el = trackWrapRef.current;
-    if (!el || compact) return;
+    if (!el || (!compact ? false : !allowCompactWheelZoom)) return;
     const handleWheel = (e: WheelEvent) => {
       const st = zoomStateRef.current;
-      if (st.compact || st.disabled || st.duration <= 0 || !st.onZoomChange) return;
+      if (!st.zoomEnabled || st.disabled || st.duration <= 0 || !st.onZoomChange) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -347,7 +390,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
 
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
-  }, [compact]);
+  }, [compact, allowCompactWheelZoom]);
 
   const timeFromClientX = (clientX: number, allowGridSnap: boolean): number => {
     const el = trackWrapRef.current;
@@ -528,6 +571,73 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       paintSet(pCtx, '#ffffff');
     };
 
+    const renderContinuousEnvelope = (
+      minArr: Float32Array,
+      maxArr: Float32Array,
+      cy: number,
+      halfH: number,
+      drawAxis = true
+    ) => {
+      const cols = minArr.length;
+      const paintSet = (
+        ctx: CanvasRenderingContext2D,
+        fillColor: string,
+        strokeColor: string,
+        axisColor: string
+      ) => {
+        if (drawAxis) {
+          ctx.beginPath();
+          ctx.moveTo(0, cy);
+          ctx.lineTo(w, cy);
+          ctx.strokeStyle = axisColor;
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        for (let c = 0; c < cols; c++) {
+          const x = (c / Math.max(1, cols - 1)) * w;
+          const yTop = cy - Math.max(-1, Math.min(1, maxArr[c])) * halfH;
+          if (c === 0) ctx.moveTo(x, yTop);
+          else ctx.lineTo(x, yTop);
+        }
+        for (let c = cols - 1; c >= 0; c--) {
+          const x = (c / Math.max(1, cols - 1)) * w;
+          const yBot = cy - Math.max(-1, Math.min(1, minArr[c])) * halfH;
+          ctx.lineTo(x, yBot);
+        }
+        ctx.closePath();
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+
+        // Smooth continuous outer contour stroke along top & bottom envelopes
+        ctx.beginPath();
+        for (let c = 0; c < cols; c++) {
+          const x = (c / Math.max(1, cols - 1)) * w;
+          const yTop = cy - Math.max(-1, Math.min(1, maxArr[c])) * halfH;
+          if (c === 0) ctx.moveTo(x, yTop);
+          else ctx.lineTo(x, yTop);
+        }
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+
+        ctx.beginPath();
+        for (let c = 0; c < cols; c++) {
+          const x = (c / Math.max(1, cols - 1)) * w;
+          const yBot = cy - Math.max(-1, Math.min(1, minArr[c])) * halfH;
+          if (c === 0) ctx.moveTo(x, yBot);
+          else ctx.lineTo(x, yBot);
+        }
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+      };
+      paintSet(uCtx, '#54545c', '#6e6e7a', 'rgba(255,255,255,0.09)');
+      paintSet(pCtx, 'rgba(244,244,245,0.90)', '#ffffff', 'rgba(255,255,255,0.22)');
+    };
+
+    const useSmoothDawRender = !compact || (allowCompactWheelZoom && effZoom > 1.02);
+
     if (hasSampleData && waveformData) {
       const chL = waveformData.channels[0];
       const chR = hasStereoChannels ? waveformData.channels[1] : null;
@@ -541,7 +651,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       const rawMax = computeMonoMaxAmplitude(chL, chR);
       const normGain = rawMax < 1e-5 ? 0 : 1 / Math.max(0.02, rawMax);
 
-      if (compact) {
+      if (!useSmoothDawRender) {
         const barWidth = 2;
         const barGap = 1.25;
         const stepPx = barWidth + barGap;
@@ -556,15 +666,15 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         });
         drawBeatStarsMonoBars(heights, stepPx, barWidth, h / 2, Math.max(4, h - 2), 2);
       } else {
-        const topPad = gridActive ? 14 : 6;
-        const bottomPad = 6;
-        const usableH = Math.max(40, h - topPad - bottomPad);
+        const topPad = compact ? 1 : gridActive ? 14 : 6;
+        const bottomPad = compact ? 1 : 6;
+        const usableH = Math.max(compact ? 10 : 40, h - topPad - bottomPad);
         const cy = topPad + usableH / 2;
+        const halfH = Math.max(4, usableH / 2 - (compact ? 1 : 4));
         const samplesPerPx = visibleSamples / Math.max(1, w);
 
         if (samplesPerPx < 4.5) {
           // Extreme zoom sample-level continuous curve + individual mono PCM points
-          const halfH = Math.max(8, usableH / 2 - 4);
           const monoAt = (idx: number) => {
             const clamped = Math.max(0, Math.min(totalSamples - 1, idx));
             return chR && clamped < chR.length ? 0.5 * (chL[clamped] + chR[clamped]) : chL[clamped];
@@ -575,6 +685,13 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
             ctx.beginPath();
             ctx.rect(0, topPad, w, usableH);
             ctx.clip();
+
+            ctx.beginPath();
+            ctx.moveTo(0, cy);
+            ctx.lineTo(w, cy);
+            ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
 
             ctx.beginPath();
             ctx.moveTo(0, cy);
@@ -626,24 +743,21 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
           drawZoomCurve(uCtx, '#828290', 'rgba(84, 84, 92, 0.30)', '#a1a1aa');
           drawZoomCurve(pCtx, '#ffffff', 'rgba(255, 255, 255, 0.24)', '#ffffff');
         } else {
-          // BeatStars crisp symmetric mono bars in fullscreen preview at any zoom >= 4.5 samples/px
-          const barWidth = 2.5;
-          const barGap = 1.5;
-          const stepPx = barWidth + barGap;
-          const barCount = Math.max(12, Math.floor((w + barGap) / stepPx));
-          const heights = computeBeatStarsMonoBarHeights({
+          // Smooth high-detail continuous Pro Tools DAW waveform envelope (zero vertical comb gaps at any zoom!)
+          const pixelCols = Math.max(16, Math.round(w * (dpr >= 2 ? 1.5 : 1)));
+          const { minArr, maxArr } = computeContinuousMonoEnvelope({
             chL,
             chR,
-            startSample,
-            endSample,
-            barCount,
+            startSampleF,
+            endSampleF,
+            pixelCols,
             normGain,
           });
-          drawBeatStarsMonoBars(heights, stepPx, barWidth, cy, Math.max(16, usableH - 4), 3);
+          renderContinuousEnvelope(minArr, maxArr, cy, halfH, !compact);
         }
       }
     } else {
-      // Fallback peak summary bars (summing L/R to mono if stereo DetailedWaveformData peaks are present)
+      // Fallback peak summary (smooth continuous envelope in fullscreen/zoomed mode, BeatStars bars in 1x compact row)
       const fallbackPeaks: number[] =
         waveformData && waveformData.peaksR && waveformData.peaksR.length === waveformData.peaksL.length
           ? Array.from(waveformData.peaksL, (v, idx) => 0.5 * (v + (waveformData.peaksR?.[idx] ?? v)))
@@ -651,31 +765,51 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
           ? Array.from(waveformData.peaksL)
           : peaks;
 
-      const barGap = compact ? 1.25 : 1.5;
-      const barWidth = compact ? 2 : 2.5;
-      const stepPx = barWidth + barGap;
-      const barCount = Math.max(8, Math.floor((w + barGap) / stepPx));
       const topPad = compact ? 1 : gridActive ? 14 : 6;
       const bottomPad = compact ? 1 : 6;
       const usableH = Math.max(compact ? 6 : 20, h - topPad - bottomPad);
       const cy = topPad + usableH / 2;
-      const maxAmpH = compact ? usableH : Math.max(16, usableH - 4);
       const startBarRatio = Math.max(0, Math.min(1, clampedViewStart / safeDur));
       const endBarRatio = Math.max(startBarRatio + 1e-6, Math.min(1, viewEndSec / safeDur));
 
-      const heights = new Float32Array(barCount);
-      for (let i = 0; i < barCount; i++) {
-        const f0 = startBarRatio + (i / barCount) * (endBarRatio - startBarRatio);
-        const f1 = startBarRatio + ((i + 1) / barCount) * (endBarRatio - startBarRatio);
-        const startIdx = Math.floor(f0 * fallbackPeaks.length);
-        const endIdx = Math.max(startIdx + 1, Math.floor(f1 * fallbackPeaks.length));
-        let peakVal = 0;
-        for (let j = startIdx; j < endIdx && j < fallbackPeaks.length; j++) {
-          if (fallbackPeaks[j] > peakVal) peakVal = fallbackPeaks[j];
+      if (!useSmoothDawRender) {
+        const barGap = 1.25;
+        const barWidth = 2;
+        const stepPx = barWidth + barGap;
+        const barCount = Math.max(8, Math.floor((w + barGap) / stepPx));
+        const maxAmpH = usableH;
+        const heights = new Float32Array(barCount);
+        for (let i = 0; i < barCount; i++) {
+          const f0 = startBarRatio + (i / barCount) * (endBarRatio - startBarRatio);
+          const f1 = startBarRatio + ((i + 1) / barCount) * (endBarRatio - startBarRatio);
+          const startIdx = Math.floor(f0 * fallbackPeaks.length);
+          const endIdx = Math.max(startIdx + 1, Math.floor(f1 * fallbackPeaks.length));
+          let peakVal = 0;
+          for (let j = startIdx; j < endIdx && j < fallbackPeaks.length; j++) {
+            if (fallbackPeaks[j] > peakVal) peakVal = fallbackPeaks[j];
+          }
+          heights[i] = Math.max(0, Math.min(1, peakVal));
         }
-        heights[i] = Math.max(0, Math.min(1, peakVal));
+        drawBeatStarsMonoBars(heights, stepPx, barWidth, cy, maxAmpH, 2);
+      } else {
+        const cols = Math.max(32, Math.round(w));
+        const minArr = new Float32Array(cols);
+        const maxArr = new Float32Array(cols);
+        for (let i = 0; i < cols; i++) {
+          const f0 = startBarRatio + (i / cols) * (endBarRatio - startBarRatio);
+          const f1 = startBarRatio + ((i + 1) / cols) * (endBarRatio - startBarRatio);
+          const startIdx = Math.floor(f0 * fallbackPeaks.length);
+          const endIdx = Math.max(startIdx + 1, Math.floor(f1 * fallbackPeaks.length));
+          let peakVal = 0;
+          for (let j = startIdx; j < endIdx && j < fallbackPeaks.length; j++) {
+            if (fallbackPeaks[j] > peakVal) peakVal = fallbackPeaks[j];
+          }
+          const clamped = Math.max(0, Math.min(1, peakVal));
+          maxArr[i] = clamped;
+          minArr[i] = -clamped;
+        }
+        renderContinuousEnvelope(minArr, maxArr, cy, Math.max(4, usableH / 2 - 2), !compact);
       }
-      drawBeatStarsMonoBars(heights, stepPx, barWidth, cy, maxAmpH, compact ? 2 : 3);
     }
 
     uCtx.restore();
@@ -696,6 +830,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     viewEndSec,
     viewSpanSec,
     effZoom,
+    allowCompactWheelZoom,
   ]);
 
   // Pass 2: Lightweight zero-latency 60fps overlay loop reading hardware live playback clock directly
@@ -999,6 +1134,12 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         aria-valuemax={Math.round(duration || 100)}
         aria-valuenow={Math.round(currentTime)}
         style={compact ? { height: `${compactHeightPx}px` } : undefined}
+        onDoubleClick={(e) => {
+          if (compact && allowCompactWheelZoom && effZoom > 1.02 && onZoomChange) {
+            e.stopPropagation();
+            onZoomChange(1, 0);
+          }
+        }}
         onMouseDown={(e) => {
           if (e.button !== 0 || disabled || duration <= 0) return;
           e.stopPropagation();
@@ -1016,6 +1157,20 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         } ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
       >
         <canvas ref={canvasRef} className="w-full h-full block" />
+        {compact && allowCompactWheelZoom && effZoom > 1.02 && onZoomChange && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onZoomChange(1, 0);
+            }}
+            title="Click or double-click waveform to reset zoom to 1x"
+            className="absolute right-1 top-0.5 px-1 rounded bg-zinc-900/85 border border-zinc-700 text-[8px] font-mono text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          >
+            {formatZoomBadge(effZoom)} ×
+          </button>
+        )}
       </div>
     </div>
   );

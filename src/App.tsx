@@ -1109,6 +1109,14 @@ async function renderCroppedImageBase64(
 ): Promise<string | null> {
   if (!imageUrl || crop.zoom <= 1.01) return null;
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      resolve(val);
+    };
+    const timeoutId = window.setTimeout(() => finish(null), 2500);
     const img = new Image();
     img.onload = () => {
       try {
@@ -1118,7 +1126,7 @@ async function renderCroppedImageBase64(
         canvas.height = side;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(null);
+          finish(null);
           return;
         }
         ctx.fillStyle = '#09090b';
@@ -1134,12 +1142,12 @@ async function renderCroppedImageBase64(
         ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
         ctx.restore();
         const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-        resolve(dataUrl.split(',')[1] || null);
+        finish(dataUrl.split(',')[1] || null);
       } catch {
-        resolve(null);
+        finish(null);
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => finish(null);
     img.src = imageUrl;
   });
 }
@@ -1399,6 +1407,7 @@ export default function App() {
   const numAlternatives = 1;
   const [aiRequest, setAiRequest] = useState<string>('');
   const [previewAiLoading, setPreviewAiLoading] = useState<boolean>(false);
+  const previewAiLoadingRef = useRef<boolean>(false);
   const [previewAiError, setPreviewAiError] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState<string>('');
   const [lyricists, setLyricists] = useState<PreviewLyricist[]>([]);
@@ -1484,7 +1493,7 @@ export default function App() {
   } | null>(null);
   const aiBtnHoldTimerRef = useRef<number | null>(null);
   const aiBtnHoldOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const aiBtnHoldTriggeredRef = useRef<boolean>(false);
+  const aiBtnHoldSuppressRef = useRef<{ key: string; releasedAt: number } | null>(null);
   const aiBtnHoldMenuRef = useRef<HTMLDivElement | null>(null);
   const [lastPreviewSelection, setLastPreviewSelection] = useState<{ selStart: number; selEnd: number }>({
     selStart: 0,
@@ -1656,6 +1665,12 @@ export default function App() {
   const [mainInstFullscreenOpen, setMainInstFullscreenOpen] = useState<boolean>(false);
   const mainInstFullscreenRef = useRef<boolean>(false);
   mainInstFullscreenRef.current = mainInstFullscreenOpen;
+  const [mainCompactZoom, setMainCompactZoom] = useState<number>(1);
+  const [mainCompactViewStartSec, setMainCompactViewStartSec] = useState<number>(0);
+  useEffect(() => {
+    setMainCompactZoom(1);
+    setMainCompactViewStartSec(0);
+  }, [audioUrl]);
   const [bpmGridActive, setBpmGridActive] = useState<boolean>(false);
   const [bpmGridDivision, setBpmGridDivision] = useState<BpmGridDivision>('1/4');
   const [manualBpmDraft, setManualBpmDraft] = useState<string>('');
@@ -3835,6 +3850,9 @@ export default function App() {
       aiBtnHoldTimerRef.current = null;
     }
     aiBtnHoldOriginRef.current = null;
+    if (aiBtnHoldSuppressRef.current && aiBtnHoldSuppressRef.current.releasedAt === 0) {
+      aiBtnHoldSuppressRef.current.releasedAt = Date.now();
+    }
   };
 
   const startAiBtnHold = (
@@ -3844,7 +3862,8 @@ export default function App() {
   ) => {
     if (e.button !== 0) return;
     cancelAiBtnHoldTimer();
-    aiBtnHoldTriggeredRef.current = false;
+    const btnKey = `${kind}:${id}`;
+    aiBtnHoldSuppressRef.current = null;
     aiBtnHoldOriginRef.current = { x: e.clientX, y: e.clientY };
     const rect = e.currentTarget.getBoundingClientRect();
     const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
@@ -3853,7 +3872,7 @@ export default function App() {
     aiBtnHoldTimerRef.current = window.setTimeout(() => {
       aiBtnHoldTimerRef.current = null;
       aiBtnHoldOriginRef.current = null;
-      aiBtnHoldTriggeredRef.current = true;
+      aiBtnHoldSuppressRef.current = { key: btnKey, releasedAt: 0 };
       setAiBtnHoldMenu({
         kind,
         id,
@@ -4673,6 +4692,8 @@ export default function App() {
       ? (opts?.customButton?.instruction || '')
       : (opts?.label || defaultLabel);
 
+    if (previewAiLoadingRef.current) return;
+    previewAiLoadingRef.current = true;
     setPreviewAiError(null);
     setPreviewAiLoading(true);
     const targetSheetId = resolveTargetSheetId(opts?.sheetId);
@@ -4784,16 +4805,62 @@ export default function App() {
           promptText: m.promptText.trim(),
         }));
 
-      // Include all uploaded images metadata + base64 bytes for active image & extra images up to safe payload cap
-      let totalImgB64 = imageRef?.imageBase64 ? imageRef.imageBase64.length + (croppedImageBase64?.length || 0) : 0;
+      // Keep total inline base64 attachments safely within Cloud Run / Gemini request caps across desktop & mobile
+      const MAX_CLIENT_INLINE_MEDIA_B64 = 10_000_000;
+      let totalInlineMediaB64 = 0;
+
+      let attachMainImgBase64: string | undefined;
+      if (imageRef?.imageBase64 && totalInlineMediaB64 + imageRef.imageBase64.length <= MAX_CLIENT_INLINE_MEDIA_B64) {
+        attachMainImgBase64 = imageRef.imageBase64;
+        totalInlineMediaB64 += imageRef.imageBase64.length;
+      }
+      let attachCroppedImgBase64: string | null = null;
+      if (croppedImageBase64 && totalInlineMediaB64 + croppedImageBase64.length <= MAX_CLIENT_INLINE_MEDIA_B64) {
+        attachCroppedImgBase64 = croppedImageBase64;
+        totalInlineMediaB64 += croppedImageBase64.length;
+      }
+
+      const liveMainCompact = mainAudioCompactRef.current;
+      let attachMainAudioBase64: string | undefined;
+      if (
+        audioUrl &&
+        liveMainCompact?.audioBase64 &&
+        totalInlineMediaB64 + liveMainCompact.audioBase64.length <= MAX_CLIENT_INLINE_MEDIA_B64
+      ) {
+        attachMainAudioBase64 = liveMainCompact.audioBase64;
+        totalInlineMediaB64 += liveMainCompact.audioBase64.length;
+      }
+
+      const audioReferencesPayload = audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => {
+        const activePlugins = (audioRefPluginSlotsMap[r.id] || [])
+          .filter((s) => s.plugin && !s.bypassed)
+          .map((s) => `${s.slotLabel}: ${s.plugin!.name} (${s.plugin!.format})`);
+        let attachRefAudio: string | undefined;
+        if (r.audioBase64 && totalInlineMediaB64 + r.audioBase64.length <= MAX_CLIENT_INLINE_MEDIA_B64) {
+          attachRefAudio = r.audioBase64;
+          totalInlineMediaB64 += r.audioBase64.length;
+        }
+        return {
+          id: r.id,
+          name: r.name,
+          vibeSummary: r.vibeSummary,
+          userLockedVibe: Boolean(r.userLockedVibe),
+          userClearedVibe: Boolean(r.userClearedVibe),
+          estimatedBpm: r.estimatedBpm ?? null,
+          estimatedKey: r.estimatedKey ?? '',
+          detectedLyrics: r.detectedLyrics || '',
+          lyricsText: r.lyricsText || '',
+          ...(activePlugins.length > 0 ? { activePlugins } : {}),
+          ...(attachRefAudio ? { audioBase64: attachRefAudio, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
+        };
+      });
+
       const allImagesPayload = imageRefs.map((imgItem, idx) => {
         const isCurrent = idx === safeImageIndex;
         let attachBase64: string | undefined;
-        if (isCurrent) {
+        if (!isCurrent && imgItem.imageBase64 && totalInlineMediaB64 + imgItem.imageBase64.length <= MAX_CLIENT_INLINE_MEDIA_B64) {
           attachBase64 = imgItem.imageBase64;
-        } else if (imgItem.imageBase64 && totalImgB64 + imgItem.imageBase64.length <= 8_000_000) {
-          attachBase64 = imgItem.imageBase64;
-          totalImgB64 += imgItem.imageBase64.length;
+          totalInlineMediaB64 += imgItem.imageBase64.length;
         }
         return {
           index1Based: idx + 1,
@@ -4804,12 +4871,11 @@ export default function App() {
           vibeSummary: imgItem.vibeSummary,
           userLockedDescription: imgItem.userLockedDescription,
           isCurrentlyDisplayed: isCurrent,
-          ...(isCurrent ? { croppedImageBase64, cropSummary: describePreviewArtworkCrop(curCrop) } : {}),
+          ...(isCurrent ? { cropSummary: describePreviewArtworkCrop(curCrop) } : {}),
           ...(attachBase64 ? { imageBase64: attachBase64, mimeType: imgItem.mimeType || 'image/jpeg' } : {}),
         };
       });
 
-      const liveMainCompact = mainAudioCompactRef.current;
       const waveformContourSummary = summarizeWaveformContour(
         mainInstWaveformData,
         duration || mainInstWaveformData?.durationSec || 0,
@@ -4866,29 +4932,12 @@ export default function App() {
           playheadBarBeat: effBpmNum ? formatBarBeatLabel(currentTime || 0, effBpmNum, gridOriginVal) : '',
           waveformChannelMode: mainInstWaveformData ? (mainInstWaveformData.isStereo ? 'Stereo' : 'Mono') : '',
           waveformContour: waveformContourSummary,
-          ...(audioUrl && liveMainCompact?.audioBase64
-            ? { audioBase64: liveMainCompact.audioBase64, audioMimeType: liveMainCompact.audioMimeType || 'audio/wav' }
+          ...(attachMainAudioBase64
+            ? { audioBase64: attachMainAudioBase64, audioMimeType: liveMainCompact?.audioMimeType || 'audio/wav' }
             : {}),
           markers: sortedMarkersPayload,
         },
-        audioReferences: audioRefs.slice(0, MAX_AUDIO_REFERENCES).map((r) => {
-          const activePlugins = (audioRefPluginSlotsMap[r.id] || [])
-            .filter((s) => s.plugin && !s.bypassed)
-            .map((s) => `${s.slotLabel}: ${s.plugin!.name} (${s.plugin!.format})`);
-          return {
-            id: r.id,
-            name: r.name,
-            vibeSummary: r.vibeSummary,
-            userLockedVibe: Boolean(r.userLockedVibe),
-            userClearedVibe: Boolean(r.userClearedVibe),
-            estimatedBpm: r.estimatedBpm ?? null,
-            estimatedKey: r.estimatedKey ?? '',
-            detectedLyrics: r.detectedLyrics || '',
-            lyricsText: r.lyricsText || '',
-            ...(activePlugins.length > 0 ? { activePlugins } : {}),
-            ...(r.audioBase64 ? { audioBase64: r.audioBase64, audioMimeType: r.audioMimeType || 'audio/wav' } : {}),
-          };
-        }),
+        audioReferences: audioReferencesPayload,
         imageReference: imageRef
           ? {
               index1Based: safeImageIndex + 1,
@@ -4899,9 +4948,9 @@ export default function App() {
               vibeSummary: imageRef.vibeSummary,
               userLockedDescription: imageRef.userLockedDescription,
               regionNotes: imageRef.regionNotes,
-              imageBase64: imageRef.imageBase64,
+              ...(attachMainImgBase64 ? { imageBase64: attachMainImgBase64 } : {}),
               mimeType: imageRef.mimeType || 'image/jpeg',
-              croppedImageBase64,
+              croppedImageBase64: attachCroppedImgBase64,
               cropSummary: describePreviewArtworkCrop(curCrop),
               crop: {
                 ...curCrop,
@@ -4912,14 +4961,34 @@ export default function App() {
         allImages: allImagesPayload,
       };
 
-      const resp = await fetch('/api/preview/lyrics-generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await resp.json().catch(() => ({}));
+      const reqAbort = new AbortController();
+      const reqTimeoutId = window.setTimeout(() => reqAbort.abort(), 95_000);
+      let resp: Response;
+      try {
+        resp = await fetch('/api/preview/lyrics-generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: reqAbort.signal,
+        });
+      } finally {
+        window.clearTimeout(reqTimeoutId);
+      }
+      const rawRespText = await resp.text();
+      let data: any = {};
+      if (rawRespText) {
+        try {
+          data = JSON.parse(rawRespText);
+        } catch {
+          data = { rawText: rawRespText };
+        }
+      }
       if (!resp.ok) {
-        throw new Error(data.error || `AI request failed (${resp.status})`);
+        const snippet =
+          typeof data?.rawText === 'string'
+            ? data.rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180)
+            : '';
+        throw new Error(data?.error || snippet || `AI request failed (${resp.status})`);
       }
 
       const applyTextToSheet = (
@@ -4954,6 +5023,17 @@ export default function App() {
           nextCaret = nextText.length;
         }
         return { nextText, nextCaret };
+      };
+
+      const focusTextareaPreservingScroll = (node: HTMLTextAreaElement, caretPos: number) => {
+        try {
+          node.focus({ preventScroll: true });
+        } catch {
+          node.focus();
+        }
+        try {
+          node.setSelectionRange(caretPos, caretPos);
+        } catch {}
       };
 
       const visibleIds = new Set(sheetsRef.current.filter((s) => !s.minimized).map((s) => s.id));
@@ -5015,9 +5095,9 @@ export default function App() {
         requestAnimationFrame(() => {
           const node = sheetTextareaRefs.current[primaryUpdated];
           if (node && typeof caret === 'number') {
-            node.focus();
-            node.setSelectionRange(caret, caret);
+            focusTextareaPreservingScroll(node, caret);
           }
+          spellCheckerRef.current?.refreshUnderlines();
         });
         return;
       }
@@ -5025,39 +5105,58 @@ export default function App() {
       const generatedText = String(
         data.text || (Array.isArray(data.suggestions) && data.suggestions[0]) || ''
       ).trim();
-      if (generatedText) {
-        const applyMode = String(data.applyMode || 'append').toLowerCase();
-        const currentSheet = sheetsRef.current.find((s) => s.id === targetSheetId);
-        if (!currentSheet || currentSheet.minimized) return;
-        const cur = currentSheet.lyricsText || '';
-        if (applyMode === 'replace_selection' && anchor.selEnd > anchor.selStart) {
-          const targetSlice = cur.slice(anchor.selStart, anchor.selEnd);
-          const hit = currentSheet.lockedLines.find((lk) => lk && targetSlice.includes(lk));
-          if (hit) {
-            setPreviewAiError(`Protected locked line cannot be replaced: "${hit}"`);
-            return;
-          }
-        }
-        pushSheetsHistory();
-        const { nextText, nextCaret } = applyTextToSheet(currentSheet, generatedText, applyMode, anchor);
-        setSheets((prev) =>
-          prev.map((s) =>
-            s.id === targetSheetId
-              ? { ...s, lyricsText: nextText, lastSelection: { selStart: nextCaret, selEnd: nextCaret } }
-              : s
-          )
-        );
-        requestAnimationFrame(() => {
-          const node = sheetTextareaRefs.current[targetSheetId];
-          if (node) {
-            node.focus();
-            node.setSelectionRange(nextCaret, nextCaret);
-          }
-        });
+      if (!generatedText) {
+        throw new Error('AI did not return lyrics. Please try again.');
       }
+
+      const applyMode = String(data.applyMode || 'append').toLowerCase();
+      const currentSheet =
+        sheetsRef.current.find((s) => s.id === targetSheetId && !s.minimized) ||
+        sheetsRef.current.find((s) => !s.minimized) ||
+        sheetsRef.current.find((s) => s.id === targetSheetId) ||
+        sheetsRef.current[0];
+      if (!currentSheet) {
+        throw new Error('No lyric sheet available for generated lyrics.');
+      }
+      const destinationSheetId = currentSheet.id;
+      const effectiveAnchor =
+        destinationSheetId === targetSheetId ? anchor : computePreviewAnchor(destinationSheetId);
+      const cur = currentSheet.lyricsText || '';
+      if (applyMode === 'replace_selection' && effectiveAnchor.selEnd > effectiveAnchor.selStart) {
+        const targetSlice = cur.slice(effectiveAnchor.selStart, effectiveAnchor.selEnd);
+        const hit = currentSheet.lockedLines.find((lk) => lk && targetSlice.includes(lk));
+        if (hit) {
+          setPreviewAiError(`Protected locked line cannot be replaced: "${hit}"`);
+          return;
+        }
+      }
+      pushSheetsHistory();
+      const { nextText, nextCaret } = applyTextToSheet(currentSheet, generatedText, applyMode, effectiveAnchor);
+      setSheets((prev) =>
+        prev.map((s) =>
+          s.id === destinationSheetId
+            ? { ...s, lyricsText: nextText, lastSelection: { selStart: nextCaret, selEnd: nextCaret } }
+            : s
+        )
+      );
+      setActiveSheetId(destinationSheetId);
+      requestAnimationFrame(() => {
+        const node = sheetTextareaRefs.current[destinationSheetId];
+        if (node) {
+          focusTextareaPreservingScroll(node, nextCaret);
+        }
+        spellCheckerRef.current?.refreshUnderlines();
+      });
     } catch (err) {
-      setPreviewAiError(err instanceof Error ? err.message : String(err));
+      const msg =
+        err instanceof Error
+          ? err.name === 'AbortError'
+            ? 'AI request timed out. Please try again.'
+            : err.message
+          : String(err);
+      setPreviewAiError(msg);
     } finally {
+      previewAiLoadingRef.current = false;
       setPreviewAiLoading(false);
     }
   };
@@ -7890,7 +7989,10 @@ export default function App() {
                               e.stopPropagation();
                               spellCheckerRef.current?.closeAllMenus();
                               setActiveSheetId(sheet.id);
-                              const ta = sheetTextareaRefs.current[sheet.id];
+                              const ta = sheetTextareaRefs.current[sheet.id] || e.currentTarget;
+                              const rect = ta.getBoundingClientRect();
+                              const rawX = e.clientX === 0 && e.clientY === 0 ? Math.round(rect.left + Math.min(rect.width * 0.4, 80)) : e.clientX;
+                              const rawY = e.clientX === 0 && e.clientY === 0 ? Math.round(rect.top + 32) : e.clientY;
                               const currText = ta ? ta.value || '' : sheet.lyricsText || '';
                               const selStart =
                                 ta && Number.isFinite(ta.selectionStart) ? ta.selectionStart : currText.length;
@@ -7908,10 +8010,10 @@ export default function App() {
                                 )
                               );
                               setContextMenu({
-                                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 225)),
-                                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 445)),
-                                clientX: e.clientX,
-                                clientY: e.clientY,
+                                x: Math.max(8, Math.min(rawX, window.innerWidth - 225)),
+                                y: Math.max(8, Math.min(rawY, window.innerHeight - 280)),
+                                clientX: rawX,
+                                clientY: rawY,
                                 sheetId: sheet.id,
                                 hasSelection,
                                 selStart: safeStart,
@@ -8304,12 +8406,19 @@ export default function App() {
                             onMouseMove={moveAiBtnHold}
                             onMouseUp={cancelAiBtnHoldTimer}
                             onMouseLeave={cancelAiBtnHoldTimer}
+                            onBlur={cancelAiBtnHoldTimer}
                             onClick={(e) => {
-                              if (aiBtnHoldTriggeredRef.current) {
-                                aiBtnHoldTriggeredRef.current = false;
-                                e.preventDefault();
-                                e.stopPropagation();
-                                return;
+                              const sup = aiBtnHoldSuppressRef.current;
+                              if (sup) {
+                                aiBtnHoldSuppressRef.current = null;
+                                if (
+                                  sup.key === `default:${db.id}` &&
+                                  (sup.releasedAt === 0 || Date.now() - sup.releasedAt < 300)
+                                ) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  return;
+                                }
                               }
                               setAiBtnHoldMenu(null);
                               if (db.edited) {
@@ -8346,12 +8455,19 @@ export default function App() {
                           onMouseMove={moveAiBtnHold}
                           onMouseUp={cancelAiBtnHoldTimer}
                           onMouseLeave={cancelAiBtnHoldTimer}
+                          onBlur={cancelAiBtnHoldTimer}
                           onClick={(e) => {
-                            if (aiBtnHoldTriggeredRef.current) {
-                              aiBtnHoldTriggeredRef.current = false;
-                              e.preventDefault();
-                              e.stopPropagation();
-                              return;
+                            const sup = aiBtnHoldSuppressRef.current;
+                            if (sup) {
+                              aiBtnHoldSuppressRef.current = null;
+                              if (
+                                sup.key === `custom:${cb.id}` &&
+                                (sup.releasedAt === 0 || Date.now() - sup.releasedAt < 300)
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                return;
+                              }
                             }
                             setAiBtnHoldMenu(null);
                             setActiveMode('custom');
@@ -8466,9 +8582,10 @@ export default function App() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
+                          if (previewAiLoadingRef.current) return;
                           const trimmedPrompt = aiRequest.trim();
                           if (trimmedPrompt) {
-                            runPreviewAiGeneration(trimmedPrompt ? 'prompt' : activeMode, { label: trimmedPrompt });
+                            runPreviewAiGeneration('prompt', { label: trimmedPrompt });
                             setAiRequest('');
                           } else {
                             runPreviewAiGeneration(activeMode);
@@ -8568,6 +8685,14 @@ export default function App() {
                 )}
               </div>
               )}
+              {previewAiLoading && (dockMinimized || lyricsPreviewFullscreen) && (
+                <div
+                  role="status"
+                  className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[80] px-3 py-1.5 rounded-xl border border-zinc-700 bg-[#19191d] text-xs text-zinc-200 shadow-2xl animate-pulse"
+                >
+                  Generating lyrics...
+                </div>
+              )}
               {previewAiError && (dockMinimized || lyricsPreviewFullscreen) && (
                 <div
                   role="alert"
@@ -8592,6 +8717,7 @@ export default function App() {
             <div
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.preventDefault()}
               style={{
                 left: typeof window !== 'undefined' ? Math.max(8, Math.min(contextMenu.x, window.innerWidth - 224)) : contextMenu.x,
@@ -8712,6 +8838,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={previewAiLoading}
                 onClick={() => {
                   const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
@@ -8721,14 +8848,14 @@ export default function App() {
                     anchorOverride: { selStart, selEnd, insertPos, priorContext },
                   });
                 }}
-                className="text-left px-2.5 py-1.5 rounded text-xs font-bold text-white hover:bg-zinc-800 cursor-pointer"
+                className="text-left px-2.5 py-1.5 rounded text-xs font-bold text-white hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
                 Generate next line
               </button>
               <div className="h-px bg-zinc-800 my-1" />
               <button
                 type="button"
-                disabled={!contextMenu.hasSelection}
+                disabled={!contextMenu.hasSelection || previewAiLoading}
                 onClick={() => {
                   const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
@@ -8744,6 +8871,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={previewAiLoading}
                 onClick={() => {
                   const { sheetId, selStart, selEnd, insertPos, priorContext } = contextMenu;
                   setContextMenu(null);
@@ -8753,7 +8881,7 @@ export default function App() {
                     anchorOverride: { selStart, selEnd, insertPos, priorContext },
                   });
                 }}
-                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
                 Suggest rhymes
               </button>
@@ -8964,6 +9092,13 @@ export default function App() {
                 disabled={!audioUrl}
                 markers={mainMarkers}
                 compact={true}
+                allowCompactWheelZoom={true}
+                zoom={mainCompactZoom}
+                viewStartSec={mainCompactViewStartSec}
+                onZoomChange={(nextZoom, nextStart) => {
+                  setMainCompactZoom(nextZoom);
+                  setMainCompactViewStartSec(nextStart);
+                }}
                 bpm={getEffectiveGridBpm()}
                 gridActive={bpmGridActive}
                 gridDivision={bpmGridDivision}

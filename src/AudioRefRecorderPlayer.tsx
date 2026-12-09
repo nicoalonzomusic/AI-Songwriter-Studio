@@ -866,7 +866,7 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
         ctx.lineWidth = 1;
         ctx.strokeRect(cX0 + 0.5, 0.5, Math.max(1, cW - 1), cssH - 1);
 
-        // Clip waveform bars scaled cleanly to viewport
+        // Continuous smooth Pro Tools DAW clip waveform (no vertical comb gaps)
         const visStartSec = Math.max(span.startSec, vStart);
         const visEndSec = Math.min(span.endSec, vEnd);
         const localStartSample = Math.max(0, Math.floor((visStartSec - span.startSec) * sr));
@@ -874,27 +874,107 @@ export const AudioRefRecorderPlayer: React.FC<AudioRefRecorderPlayerProps> = ({
         const localEndSample = Math.min(clipLen, Math.ceil((visEndSec - span.startSec) * sr));
         const visX0 = secToX(visStartSec);
         const visX1 = secToX(visEndSec);
-        const cols = Math.max(2, Math.floor(visX1 - visX0));
+        const spanW = Math.max(2, visX1 - visX0);
+        const cols = Math.max(4, Math.min(2400, Math.round(spanW)));
 
         if (clipLen > 0 && localEndSample > localStartSample) {
-          const env = computeWaveformEnvelope(span.clip.channels, clipLen, cols, localStartSample, localEndSample);
+          const ch0 = span.clip.channels[0];
+          const ch1 = span.clip.channels[1] || null;
           const wfTopPad = isFullscreenRef.current ? 16 : 6;
-          for (let b = 0; b < cols; b++) {
-            const px = visX0 + (b / cols) * (visX1 - visX0);
-            const tSec = visStartSec + ((b + 0.5) / cols) * (visEndSec - visStartSec);
-            const localSec = tSec - span.startSec;
-            let amp = (env[b] || 0) * clipGain * vZoom;
-            if (span.clip.fadeInSec > 0 && localSec < span.clip.fadeInSec) {
-              amp *= equalPowerGain(localSec / span.clip.fadeInSec, 'in');
+          const halfH = Math.max(4, (cssH - wfTopPad * 2) * 0.5);
+          const samplesPerPx = (localEndSample - localStartSample) / Math.max(1, spanW);
+          const inKeepMid = visStartSec >= trimStartSecRef.current - 0.001 && visEndSec <= trimEndSecRef.current + 0.001;
+          const strokeCol = !inKeepMid ? '#52525b' : isSelClip ? '#dbeafe' : '#93c5fd';
+          const fillCol = !inKeepMid ? 'rgba(63,63,70,0.45)' : isSelClip ? 'rgba(191,219,254,0.42)' : 'rgba(147,197,253,0.36)';
+
+          if (samplesPerPx < 4.5) {
+            ctx.beginPath();
+            for (let b = 0; b <= cols; b++) {
+              const px = visX0 + (b / cols) * spanW;
+              const sF = localStartSample + (b / cols) * (localEndSample - localStartSample);
+              const s0 = Math.max(0, Math.min(clipLen - 1, Math.floor(sF)));
+              const s1 = Math.max(0, Math.min(clipLen - 1, s0 + 1));
+              const frac = sF - s0;
+              const v0 = ch1 ? 0.5 * (ch0[s0] + ch1[s0]) : ch0[s0];
+              const v1 = ch1 ? 0.5 * (ch0[s1] + ch1[s1]) : ch0[s1];
+              const localSec = (sF / sr);
+              let amp = (v0 * (1 - frac) + v1 * frac) * clipGain * vZoom;
+              if (span.clip.fadeInSec > 0 && localSec < span.clip.fadeInSec) {
+                amp *= equalPowerGain(localSec / span.clip.fadeInSec, 'in');
+              }
+              const rem = span.rawDurSec - localSec;
+              if (span.clip.fadeOutSec > 0 && rem < span.clip.fadeOutSec) {
+                amp *= equalPowerGain(Math.max(0, rem) / span.clip.fadeOutSec, 'in');
+              }
+              const y = midY - Math.max(-1, Math.min(1, amp)) * halfH;
+              if (b === 0) ctx.moveTo(px, y);
+              else ctx.lineTo(px, y);
             }
-            const rem = span.rawDurSec - localSec;
-            if (span.clip.fadeOutSec > 0 && rem < span.clip.fadeOutSec) {
-              amp *= equalPowerGain(Math.max(0, rem) / span.clip.fadeOutSec, 'in');
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          } else {
+            const topPts: Array<[number, number, boolean]> = [];
+            const botPts: Array<[number, number]> = [];
+            for (let b = 0; b <= cols; b++) {
+              const px = visX0 + (b / cols) * spanW;
+              const s0 = Math.max(0, Math.min(clipLen - 1, Math.floor(localStartSample + (b / cols) * (localEndSample - localStartSample))));
+              const s1 = Math.max(s0 + 1, Math.min(clipLen, Math.ceil(localStartSample + ((b + 1) / cols) * (localEndSample - localStartSample))));
+              const stride = Math.max(1, Math.floor((s1 - s0) / 32));
+              let mn = 1;
+              let mx = -1;
+              for (let s = s0; s < s1; s += stride) {
+                const raw = ch1 ? 0.5 * (ch0[s] + ch1[s]) : ch0[s];
+                if (raw < mn) mn = raw;
+                if (raw > mx) mx = raw;
+              }
+              if (mn > mx) {
+                mn = 0;
+                mx = 0;
+              }
+              const tSec = visStartSec + (b / cols) * (visEndSec - visStartSec);
+              const localSec = tSec - span.startSec;
+              let gainEnv = clipGain * vZoom;
+              if (span.clip.fadeInSec > 0 && localSec < span.clip.fadeInSec) {
+                gainEnv *= equalPowerGain(localSec / span.clip.fadeInSec, 'in');
+              }
+              const rem = span.rawDurSec - localSec;
+              if (span.clip.fadeOutSec > 0 && rem < span.clip.fadeOutSec) {
+                gainEnv *= equalPowerGain(Math.max(0, rem) / span.clip.fadeOutSec, 'in');
+              }
+              const yTop = midY - Math.max(-1, Math.min(1, mx * gainEnv)) * halfH;
+              const yBot = midY - Math.max(-1, Math.min(1, mn * gainEnv)) * halfH;
+              const inKeep = tSec >= trimStartSecRef.current - 0.001 && tSec <= trimEndSecRef.current + 0.001;
+              topPts.push([px, yTop, inKeep]);
+              botPts.push([px, yBot]);
             }
-            const barH = Math.max(1.5, Math.min(1, amp) * (cssH - wfTopPad * 2));
-            const inKeep = tSec >= trimStartSecRef.current - 0.001 && tSec <= trimEndSecRef.current + 0.001;
-            ctx.fillStyle = !inKeep ? '#3f3f46' : isSelClip ? '#bfdbfe' : '#93c5fd';
-            ctx.fillRect(px, midY - barH / 2, Math.max(1, (visX1 - visX0) / cols - 0.25), barH);
+            ctx.beginPath();
+            for (let b = 0; b < topPts.length; b++) {
+              if (b === 0) ctx.moveTo(topPts[b][0], topPts[b][1]);
+              else ctx.lineTo(topPts[b][0], topPts[b][1]);
+            }
+            for (let b = botPts.length - 1; b >= 0; b--) {
+              ctx.lineTo(botPts[b][0], botPts[b][1]);
+            }
+            ctx.closePath();
+            ctx.fillStyle = fillCol;
+            ctx.fill();
+
+            ctx.beginPath();
+            for (let b = 0; b < topPts.length; b++) {
+              if (b === 0) ctx.moveTo(topPts[b][0], topPts[b][1]);
+              else ctx.lineTo(topPts[b][0], topPts[b][1]);
+            }
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            ctx.beginPath();
+            for (let b = 0; b < botPts.length; b++) {
+              if (b === 0) ctx.moveTo(botPts[b][0], botPts[b][1]);
+              else ctx.lineTo(botPts[b][0], botPts[b][1]);
+            }
+            ctx.stroke();
           }
         }
 
