@@ -408,18 +408,66 @@ class StudioDawEngineTests(unittest.TestCase):
             hw_items = [c for c in diag["components"] if "Hardware & PTX Acceptance" in c["name"]]
             self.assertEqual(len(hw_items), 1)
             self.assertEqual(hw_items[0]["status"], "Offline acceptance not yet tested")
+
+            # MIDI devices endpoint (returns real mido/onnxruntime flags, never fake ports)
+            st, midi_devs = get_json("/api/daw/midi-devices")
+            self.assertEqual(st, 200)
+            self.assertIn("inputs", midi_devs)
+            self.assertIn("onnxruntimeInstalled", midi_devs)
         finally:
             server.shutdown()
             server.server_close()
 
-        # Verify SETUP.bat & requirements.txt include pedalboard, sounddevice, soundfile, numpy
+        # Verify SETUP.bat & requirements.txt include pedalboard, sounddevice, soundfile, numpy, onnxruntime, mido, python-rtmidi
         win_dir = Path(__file__).resolve().parents[1]
         req_text = (win_dir / "requirements.txt").read_text(encoding="utf-8")
-        for pkg in ("pedalboard", "sounddevice", "soundfile", "numpy"):
+        for pkg in ("pedalboard", "sounddevice", "soundfile", "numpy", "onnxruntime", "mido", "python-rtmidi"):
             self.assertIn(pkg, req_text)
         setup_text = (win_dir / "SETUP.bat").read_text(encoding="utf-8")
         self.assertIn("requirements.txt", setup_text)
         self.assertIn("PIP_CACHE_DIR", setup_text)
+
+    def test_audio_to_midi_audiosuite_and_midi_track_bounce(self) -> None:
+        melody_wav = self.paths.projects_dir / self.pid / "vox_melody.wav"
+        # Synthesize A4 (440 Hz) followed by E5 (659.25 Hz)
+        s1 = _make_sine(48000, 0.16, 440.0, 0.5)
+        s2 = _make_sine(48000, 0.16, 659.25, 0.5)
+        write_wav_pcm(melody_wav, [s1 + s2], 48000, bit_depth=24)
+        before_sha = hashlib.sha256(melody_wav.read_bytes()).hexdigest()
+
+        a2m = self.daw.convert_audio_to_midi(self.pid, f"abs:{melody_wav.resolve()}", bpm=120.0, project_store=self.store)
+        self.assertTrue(a2m["ok"])
+        self.assertTrue(a2m["sourceUntouched"])
+        pitches = [n["pitch"] for n in a2m["notes"]]
+        self.assertTrue(any(abs(p - 69) <= 1 for p in pitches), f"Expected ~A4(69), got {pitches}")
+        self.assertTrue(any(abs(p - 76) <= 1 for p in pitches), f"Expected ~E5(76), got {pitches}")
+
+        # AudioSuite normalize writes a separate WAV and leaves original byte-identical
+        as_res = self.daw.apply_audiosuite(
+            self.pid, f"abs:{melody_wav.resolve()}", operation="normalize", target_peak_db=-1.0, project_store=self.store
+        )
+        self.assertTrue(as_res["ok"])
+        self.assertTrue(as_res["fileRelPath"].startswith("daw_recordings/as_normalize_"))
+        self.assertEqual(before_sha, hashlib.sha256(melody_wav.read_bytes()).hexdigest())
+
+        # Instrument track + Audio track bounce uses 64-bit internal summing
+        sess = self.daw.add_tracks(self.pid, track_type="instrument", count=1, base_name="SynthLead", project_store=self.store)
+        inst_trk = [t for t in sess["tracks"] if t["type"] == "instrument"][0]
+        inst_trk["clips"].append({
+            "id": "midi-1",
+            "name": "Converted MIDI",
+            "kind": "midi",
+            "startSec": 0.0,
+            "durationSec": 0.4,
+            "offsetSec": 0.0,
+            "gainDb": 0.0,
+            "muted": False,
+            "midiNotes": a2m["notes"],
+        })
+        self.daw.save_session(self.pid, sess)
+        b_res = self.daw.bounce_to_disk(self.pid, output_filename="MidiSynth64.wav", bit_depth=24, project_store=self.store)
+        self.assertEqual(b_res["internalSumming"], "float64")
+        self.assertGreater(b_res["peakLinear"], 0.01)
 
 
 if __name__ == "__main__":

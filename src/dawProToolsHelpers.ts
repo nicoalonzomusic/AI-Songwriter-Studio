@@ -8,13 +8,13 @@ export interface DawMidiNote {
   velocity: number; // 1..127
 }
 
-export type DawGridDivision = '1/1' | '1/2' | '1/4' | '1/8' | '1/16' | '1/32' | '1/4T' | '1/8T' | '1/16T';
+export type DawGridDivision = '1/1' | '1/2' | '1/4' | '1/8' | '1/16' | '1/32' | '1/64' | '1/4T' | '1/8T' | '1/16T';
 
 export const DAW_MIN_TRACK_HEIGHT = 24;
 export const DAW_DEFAULT_TRACK_HEIGHT = 86;
 export const DAW_MAX_TRACK_HEIGHT = 480;
 
-export const DAW_TRACK_HEIGHT_PRESETS: Array<{ label: string; heightPx: number }> = [
+export const DAW_TRACK_HEIGHT_PRESETS: Array<{ label: string; heightPx: number; isFitToWindow?: boolean }> = [
   { label: 'Micro', heightPx: 24 },
   { label: 'Mini', heightPx: 42 },
   { label: 'Small', heightPx: 62 },
@@ -22,6 +22,7 @@ export const DAW_TRACK_HEIGHT_PRESETS: Array<{ label: string; heightPx: number }
   { label: 'Large', heightPx: 132 },
   { label: 'Jumbo', heightPx: 210 },
   { label: 'Extreme', heightPx: 340 },
+  { label: 'Fit to Window', heightPx: -1, isFitToWindow: true },
 ];
 
 export const DAW_INSTRUMENT_PRESETS: Array<{ id: DawMidiInstrumentPreset; name: string }> = [
@@ -231,6 +232,7 @@ export function getGridDivisionStepSec(bpm: number, division: DawGridDivision): 
     '1/8': quarter * 0.5,
     '1/16': quarter * 0.25,
     '1/32': quarter * 0.125,
+    '1/64': quarter * 0.0625,
     '1/4T': (quarter * 2) / 3,
     '1/8T': quarter / 3,
     '1/16T': quarter / 6,
@@ -250,14 +252,15 @@ export function computeDawGridLines(
   endSec: number,
   bpm: number,
   division: DawGridDivision,
-  pixelsPerSec: number
+  pixelsPerSec: number,
+  explicitStepSec?: number
 ): DawGridLine[] {
   const safeStart = Math.max(0, startSec);
   const safeEnd = Math.max(safeStart + 0.01, endSec);
   const safeBpm = Math.max(30, Math.min(300, Number(bpm) || 120));
   const beatSec = 60 / safeBpm;
   const barSec = beatSec * 4;
-  let stepSec = getGridDivisionStepSec(safeBpm, division);
+  let stepSec = explicitStepSec && explicitStepSec > 0 ? explicitStepSec : getGridDivisionStepSec(safeBpm, division);
 
   // Adaptive decimation so high-BPM / zoomed-out views never overwhelm the canvas while staying exact
   while (stepSec * pixelsPerSec < 8 && stepSec < barSec * 8) {

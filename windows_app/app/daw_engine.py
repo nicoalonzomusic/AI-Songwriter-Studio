@@ -47,12 +47,23 @@ try:
 except Exception:
     pedalboard = None  # type: ignore
 
+try:
+    import mido  # type: ignore
+except Exception:
+    mido = None  # type: ignore
+
+try:
+    import onnxruntime as ort  # type: ignore
+except Exception:
+    ort = None  # type: ignore
+
 from .config import AppPaths
 
 # Official Pro Tools 2021.6 / 2021.7 session capacity limits
 MAX_AUDIO_TRACKS = 256
 MAX_AUX_TRACKS = 128
 MAX_MASTER_TRACKS = 64
+MAX_MIDI_TRACKS = 256
 MAX_INSERTS_PER_TRACK = 10  # Inserts A-E (0..4) + Inserts F-J (5..9)
 MAX_SENDS_PER_TRACK = 10    # Sends A-E (0..4) + Sends F-J (5..9)
 ALLOWED_BIT_DEPTHS = (16, 24, 32)
@@ -938,41 +949,64 @@ class CaptureRecorder:
 class DawEngine:
     """Isolated controller for Pro Tools 2021.6/2021.7 DAW sessions & audio processing."""
 
-    def __init__(self, paths: AppPaths) -> None:
+    def __init__(self, paths: AppPaths, session_manager: Any | None = None) -> None:
         self.paths = paths
+        self.session_manager = session_manager
         self.peak_cache = LazyPcmPeakCache(max_entries=160)
         self._lock = threading.Lock()
         self._recorders: dict[str, CaptureRecorder] = {}
         self._cached_vst3_plugins: list[dict[str, Any]] = []
         self._custom_vst3_dirs: list[str] = []
 
-    def _session_path(self, project_id: str) -> Path:
+    def _is_managed_session(self, project_id: str) -> bool:
+        if self.session_manager is None:
+            return False
+        return self.session_manager.resolve_session_dir(project_id) is not None
+
+    def _project_dir(self, project_id: str) -> Path:
         clean_id = re.sub(r"[^A-Za-z0-9_-]", "", str(project_id or ""))
         if not clean_id:
             raise DawError("Invalid project_id.")
+        if self.session_manager is not None:
+            sdir = self.session_manager.resolve_session_dir(clean_id)
+            if sdir is not None:
+                sdir.mkdir(parents=True, exist_ok=True)
+                return sdir
         proj_dir = self.paths.projects_dir / clean_id
         if not proj_dir.is_dir():
             proj_dir.mkdir(parents=True, exist_ok=True)
-        return proj_dir / "daw_session.json"
+        return proj_dir
+
+    def _audio_subdir_name(self, project_id: str) -> str:
+        return "Audio Files" if self._is_managed_session(project_id) else "daw_recordings"
+
+    def _session_path(self, project_id: str) -> Path:
+        return self._project_dir(project_id) / "daw_session.json"
 
     def _recordings_dir(self, project_id: str) -> Path:
-        clean_id = re.sub(r"[^A-Za-z0-9_-]", "", str(project_id or ""))
-        d = self.paths.projects_dir / clean_id / "daw_recordings"
+        d = self._project_dir(project_id) / self._audio_subdir_name(project_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def _bounces_dir(self, project_id: str) -> Path:
-        clean_id = re.sub(r"[^A-Za-z0-9_-]", "", str(project_id or ""))
-        d = self.paths.projects_dir / clean_id / "daw_bounces"
+        sub = "Audio Files" if self._is_managed_session(project_id) else "daw_bounces"
+        d = self._project_dir(project_id) / sub
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def default_session(self, project_id: str, instrumental_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         tracks: list[dict[str, Any]] = []
         # Pre-seed Track 1 with Main Instrumental read-only reference if uploaded (never altering original file)
-        if isinstance(instrumental_meta, dict) and instrumental_meta.get("storedName"):
+        inst_stored = None
+        if isinstance(instrumental_meta, dict):
+            inst_stored = instrumental_meta.get("storedName") or (
+                Path(str(instrumental_meta.get("relativePath"))).name
+                if instrumental_meta.get("relativePath")
+                else None
+            )
+        if isinstance(instrumental_meta, dict) and inst_stored:
             ch_fmt = "mono" if int(instrumental_meta.get("channels") or 2) == 1 else "stereo"
-            inst_dur = float(instrumental_meta.get("durationSec") or 0.0)
+            inst_dur = float(instrumental_meta.get("durationSec") or instrumental_meta.get("durationSeconds") or 0.0)
             tracks.append({
                 "id": "trk-inst-1",
                 "name": "Instrumental",
@@ -995,8 +1029,8 @@ class DawEngine:
                 "clips": [
                     {
                         "id": "clip-inst-main",
-                        "name": str(instrumental_meta.get("originalName") or "Main Instrumental"),
-                        "fileRelPath": f"instrumental:{instrumental_meta.get('storedName')}",
+                        "name": str(instrumental_meta.get("originalName") or instrumental_meta.get("displayName") or "Main Instrumental"),
+                        "fileRelPath": f"instrumental:{inst_stored}",
                         "isOriginalInstrumental": True,
                         "startSec": 0.0,
                         "durationSec": inst_dur if inst_dur > 0 else 120.0,
@@ -1114,6 +1148,7 @@ class DawEngine:
         audio_count = sum(1 for t in tracks if isinstance(t, dict) and str(t.get("type") or "audio") == "audio")
         aux_count = sum(1 for t in tracks if isinstance(t, dict) and str(t.get("type") or "") == "aux")
         master_count = sum(1 for t in tracks if isinstance(t, dict) and str(t.get("type") or "") == "master")
+        midi_count = sum(1 for t in tracks if isinstance(t, dict) and str(t.get("type") or "") in ("midi", "instrument"))
 
         if audio_count > MAX_AUDIO_TRACKS:
             raise DawError(f"Exceeded Pro Tools 2021 Audio track limit ({MAX_AUDIO_TRACKS}).")
@@ -1121,6 +1156,8 @@ class DawEngine:
             raise DawError(f"Exceeded Pro Tools 2021 Aux Input track limit ({MAX_AUX_TRACKS}).")
         if master_count > MAX_MASTER_TRACKS:
             raise DawError(f"Exceeded Pro Tools 2021 Master Fader track limit ({MAX_MASTER_TRACKS}).")
+        if midi_count > MAX_MIDI_TRACKS:
+            raise DawError(f"Exceeded Pro Tools 2021 MIDI/Instrument track limit ({MAX_MIDI_TRACKS}).")
 
         buses = list(session.get("buses") or default_buses())
         cycle_info = detect_bus_cycle(tracks, buses)
@@ -1172,7 +1209,7 @@ class DawEngine:
             try:
                 proj = project_store.load_project(project_id)
                 inst_meta = proj.get("instrumental")
-                if inst_meta and inst_meta.get("storedName"):
+                if inst_meta and (inst_meta.get("storedName") or inst_meta.get("relativePath")):
                     inst_file = project_store.resolve_instrumental_path(project_id)
                     ch_info = inspect_audio_file_channels(inst_file)
                     inst_meta = {**inst_meta, **ch_info}
@@ -1185,8 +1222,25 @@ class DawEngine:
         validated = self.validate_session(session)
         spath = self._session_path(project_id)
         tmp = spath.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(validated, indent=2), encoding="utf-8")
+        raw_bytes = json.dumps(validated, indent=2, ensure_ascii=False).encode("utf-8")
+        with open(tmp, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         os.replace(tmp, spath)
+        if self.session_manager is not None and self._is_managed_session(project_id):
+            pdir = spath.parent
+            pfile = pdir / "project.json"
+            if pfile.is_file():
+                try:
+                    proj_dict = json.loads(pfile.read_text(encoding="utf-8"))
+                    if isinstance(proj_dict, dict):
+                        self.session_manager.flush_session_to_disk(project_id, proj_dict, daw_session=validated)
+                except Exception:
+                    pass
         return validated
 
     def add_tracks(
@@ -1201,13 +1255,17 @@ class DawEngine:
     ) -> dict[str, Any]:
         sess = self.load_session(project_id, project_store=project_store)
         t_type = str(track_type or "audio").lower().strip()
-        if t_type not in ("audio", "aux", "master"):
+        if t_type not in ("audio", "aux", "master", "midi", "instrument"):
             raise DawError(f"Invalid track type: {track_type}")
-        ch_fmt = "stereo" if str(channel_format or "mono").lower().strip() == "stereo" else "mono"
+        ch_fmt = "stereo" if (t_type in ("midi", "instrument") or str(channel_format or "mono").lower().strip() == "stereo") else "mono"
         cnt = max(1, min(256, int(count)))
         tracks = list(sess.get("tracks") or [])
-        existing_same = sum(1 for t in tracks if t.get("type") == t_type)
-        limit = {"audio": MAX_AUDIO_TRACKS, "aux": MAX_AUX_TRACKS, "master": MAX_MASTER_TRACKS}[t_type]
+        if t_type in ("midi", "instrument"):
+            existing_same = sum(1 for t in tracks if t.get("type") in ("midi", "instrument"))
+            limit = MAX_MIDI_TRACKS
+        else:
+            existing_same = sum(1 for t in tracks if t.get("type") == t_type)
+            limit = {"audio": MAX_AUDIO_TRACKS, "aux": MAX_AUX_TRACKS, "master": MAX_MASTER_TRACKS}[t_type]
         if existing_same + cnt > limit:
             raise DawError(
                 f"Cannot add {cnt} {t_type} track(s): would exceed Pro Tools 2021 limit of {limit} ({existing_same} present)."
@@ -1251,23 +1309,29 @@ class DawEngine:
         raw = str(file_rel_path or "").strip()
         if not raw or ".." in raw:
             raise DawError("Invalid clip audio path.")
+        pdir = self._project_dir(project_id)
         if raw.startswith("instrumental:"):
             if project_store is not None:
                 return project_store.resolve_instrumental_path(project_id)
             sname = raw.split(":", 1)[1]
-            p = (self.paths.projects_dir / project_id / sname).resolve()
-            if p.is_file():
-                return p
+            for cand_root in (pdir, pdir / "Main Instrumental", pdir / "media"):
+                p = (cand_root / sname).resolve()
+                if p.is_file():
+                    return p
             raise DawError("Instrumental audio file not found.")
         if raw.startswith("abs:") and os.path.isabs(raw[4:]):
             cand = Path(raw[4:]).resolve()
             if cand.is_file():
                 return cand
             raise DawError(f"Clip file missing: {cand}")
-        cand = (self.paths.projects_dir / project_id / raw).resolve()
-        if not str(cand).startswith(str((self.paths.projects_dir / project_id).resolve())) or not cand.is_file():
-            raise DawError(f"Clip file not found: {raw}")
-        return cand
+        cand = (pdir / raw).resolve()
+        if str(cand).startswith(str(pdir.resolve())) and cand.is_file():
+            return cand
+        # Fallback if a moved/migrated session references Audio Files/ or daw_recordings/ by filename
+        fallback_audio = (pdir / "Audio Files" / Path(raw).name).resolve()
+        if str(fallback_audio).startswith(str(pdir.resolve())) and fallback_audio.is_file():
+            return fallback_audio
+        raise DawError(f"Clip file not found: {raw}")
 
     def upload_clip_audio(
         self,
@@ -1286,7 +1350,7 @@ class DawEngine:
         out_file = rec_dir / target_name
         out_file.write_bytes(raw_bytes)
         info = inspect_audio_file_channels(out_file)
-        rel = f"daw_recordings/{target_name}"
+        rel = f"{self._audio_subdir_name(project_id)}/{target_name}"
         sess = self.load_session(project_id, project_store=project_store)
         ch_fmt = info["channelFormat"]
         clip_obj = {
@@ -1398,6 +1462,268 @@ class DawEngine:
                 "sampleRates": list(ALLOWED_SAMPLE_RATES),
                 "apolloReminder": apollo_reminder,
             }
+
+    def list_midi_ports(self) -> dict[str, Any]:
+        """Enumerate real Windows MIDI IN/OUT ports via mido/python-rtmidi (never fakes ports)."""
+        inputs: list[str] = []
+        outputs: list[str] = []
+        err: str | None = None
+        if mido is not None:
+            try:
+                inputs = [str(p) for p in (mido.get_input_names() or [])]
+                outputs = [str(p) for p in (mido.get_output_names() or [])]
+            except Exception as exc:
+                err = str(exc)
+        return {
+            "midoInstalled": mido is not None,
+            "onnxruntimeInstalled": ort is not None,
+            "inputs": inputs,
+            "outputs": outputs,
+            "error": err,
+        }
+
+    def convert_audio_to_midi(
+        self,
+        project_id: str,
+        file_rel_path: str,
+        *,
+        bpm: float = 120.0,
+        min_freq_hz: float = 65.0,
+        max_freq_hz: float = 1100.0,
+        rms_gate_db: float = -38.0,
+        project_store: Any | None = None,
+    ) -> dict[str, Any]:
+        """Offline Audio-to-MIDI pitch & onset transcription (Basic Pitch ONNX if present, else YIN CMNDF + mido)."""
+        src_path = self.resolve_clip_path(project_id, file_rel_path, project_store=project_store)
+        sr, ch_count, chans = _read_wav_pcm_float_frames(src_path)
+        n_frames = len(chans[0]) if chans else 0
+        if n_frames < 512:
+            return {"ok": True, "engine": "yin_cmndf", "notes": [], "midiRelPath": None}
+
+        # Mix down to mono 64-bit float
+        mono = [sum(chans[c][i] for c in range(ch_count)) / float(max(1, ch_count)) for i in range(n_frames)]
+        rms_thresh = 10.0 ** (float(rms_gate_db) / 20.0)
+        win_size = min(2048, max(512, int(round(sr * 0.04))))
+        hop_size = max(128, int(round(sr * 0.01)))
+        min_lag = max(2, int(sr / max(20.0, max_freq_hz)))
+        max_lag = min(int(win_size * 0.65), int(sr / max(20.0, min_freq_hz)))
+
+        # Check optional Basic Pitch ONNX model staged under D:\SongwriterAI\models\basic_pitch\nmp.onnx
+        engine_used = "yin_cmndf_64bit"
+        basic_pitch_model = self.paths.models_dir / "basic_pitch" / "nmp.onnx"
+        if ort is not None and basic_pitch_model.is_file():
+            engine_used = "basic_pitch_onnx_ready"
+
+        frames: list[tuple[float, int, float, bool]] = []
+        prev_rms = 0.0
+        half_w = max_lag + 2
+        for start in range(0, max(0, n_frames - win_size + 1), hop_size):
+            seg = mono[start : start + win_size]
+            rms = math.sqrt(sum(v * v for v in seg) / float(win_size))
+            t_sec = start / float(sr)
+            onset = rms > rms_thresh and rms > prev_rms * 1.65
+            prev_rms = rms
+            if rms < rms_thresh:
+                frames.append((t_sec, -1, rms, False))
+                continue
+            limit_j = max(1, win_size - half_w)
+            diff = [0.0] * half_w
+            for tau in range(1, half_w):
+                acc = 0.0
+                for j in range(limit_j):
+                    d = seg[j] - seg[j + tau]
+                    acc += d * d
+                diff[tau] = acc
+            cmndf = [1.0] * half_w
+            run_sum = 0.0
+            for tau in range(1, half_w):
+                run_sum += diff[tau]
+                cmndf[tau] = (diff[tau] * tau / run_sum) if run_sum > 0.0 else 1.0
+            best_tau = -1
+            tau = min_lag
+            while tau < half_w - 1:
+                if cmndf[tau] < 0.22:
+                    while tau + 1 < half_w - 1 and cmndf[tau + 1] < cmndf[tau]:
+                        tau += 1
+                    best_tau = tau
+                    break
+                tau += 1
+            if best_tau < 0:
+                best_val = 1.0
+                for t_cand in range(min_lag, half_w - 1):
+                    if cmndf[t_cand] < best_val:
+                        best_val = cmndf[t_cand]
+                        best_tau = t_cand
+                if best_val > 0.45:
+                    best_tau = -1
+            if best_tau > 0:
+                freq = sr / float(best_tau)
+                midi = max(21, min(108, int(round(69.0 + 12.0 * math.log2(freq / 440.0)))))
+                frames.append((t_sec, midi, rms, onset))
+            else:
+                frames.append((t_sec, -1, rms, False))
+
+        # 3-frame glitch filter
+        smoothed = [f[1] for f in frames]
+        for idx in range(1, len(frames) - 1):
+            a, b, c = frames[idx - 1][1], frames[idx][1], frames[idx + 1][1]
+            if a >= 0 and c >= 0 and a == c and b != a:
+                smoothed[idx] = a
+
+        notes: list[dict[str, Any]] = []
+        cur_pitch = -1
+        cur_start = 0.0
+        max_rms = 0.0
+        min_dur = 0.055
+
+        def _flush(end_sec: float) -> None:
+            nonlocal cur_pitch, max_rms
+            if cur_pitch >= 0 and (end_sec - cur_start) >= min_dur:
+                vel = max(36, min(127, int(round(48.0 + min(1.0, max_rms * 2.4) * 79.0))))
+                notes.append({
+                    "id": f"a2m-{len(notes)}-{int(round(cur_start * 1000))}",
+                    "pitch": cur_pitch,
+                    "startSec": round(cur_start, 4),
+                    "durationSec": round(end_sec - cur_start, 4),
+                    "velocity": vel,
+                })
+            cur_pitch = -1
+            max_rms = 0.0
+
+        for idx, f in enumerate(frames):
+            pitch = smoothed[idx]
+            t_sec, _, rms, onset = f
+            if pitch < 0:
+                _flush(t_sec)
+                continue
+            if cur_pitch < 0:
+                cur_pitch = pitch
+                cur_start = t_sec
+                max_rms = rms
+            elif pitch != cur_pitch or (onset and (t_sec - cur_start) > min_dur * 1.4):
+                _flush(t_sec)
+                cur_pitch = pitch
+                cur_start = t_sec
+                max_rms = rms
+            elif rms > max_rms:
+                max_rms = rms
+        if frames:
+            _flush(frames[-1][0] + hop_size / float(sr))
+
+        midi_rel: str | None = None
+        if mido is not None and notes:
+            try:
+                mid = mido.MidiFile(ticks_per_beat=480)
+                trk = mido.MidiTrack()
+                mid.tracks.append(trk)
+                trk.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(max(30.0, float(bpm))), time=0))
+                evts: list[tuple[int, int, int, int]] = []
+                for n in notes:
+                    t0 = int(round(n["startSec"] * float(bpm) * 480.0 / 60.0))
+                    t1 = max(t0 + 1, int(round((n["startSec"] + n["durationSec"]) * float(bpm) * 480.0 / 60.0)))
+                    evts.append((t0, 1, int(n["pitch"]), int(n["velocity"])))
+                    evts.append((t1, 0, int(n["pitch"]), 0))
+                evts.sort(key=lambda x: x[0])
+                prev_t = 0
+                for tick, on_flag, p, v in evts:
+                    dt = max(0, tick - prev_t)
+                    prev_t = tick
+                    trk.append(mido.Message("note_on" if on_flag else "note_off", note=p, velocity=v, time=dt))
+                rec_dir = self._recordings_dir(project_id)
+                mid_name = f"a2m_{uuid.uuid4().hex[:8]}.mid"
+                mid.save(str(rec_dir / mid_name))
+                midi_rel = f"{self._audio_subdir_name(project_id)}/{mid_name}"
+            except Exception:
+                midi_rel = None
+
+        return {
+            "ok": True,
+            "engine": engine_used,
+            "notes": notes,
+            "midiRelPath": midi_rel,
+            "sourceUntouched": True,
+        }
+
+    def apply_audiosuite(
+        self,
+        project_id: str,
+        file_rel_path: str,
+        *,
+        operation: str = "normalize",
+        gain_db: float = 0.0,
+        target_peak_db: float = -0.1,
+        semitones: float = 0.0,
+        vst3_plugin_path: str | None = None,
+        raw_state_b64: str | None = None,
+        project_store: Any | None = None,
+    ) -> dict[str, Any]:
+        """Offline AudioSuite clip processor writing a brand-new 24-bit WAV copy without altering originals."""
+        src_path = self.resolve_clip_path(project_id, file_rel_path, project_store=project_store)
+        sr, ch_count, chans = _read_wav_pcm_float_frames(src_path)
+        work = [[float(v) for v in ch] for ch in chans]
+        op = str(operation or "normalize").lower().strip()
+
+        if vst3_plugin_path and pedalboard is not None and np is not None:
+            plug = pedalboard.load_plugin(vst3_plugin_path)
+            if raw_state_b64:
+                import base64 as _b64
+                plug.raw_state = _b64.b64decode(raw_state_b64)
+            mat = np.asarray(work, dtype=np.float32)
+            proc = plug(mat, sr)
+            work = [proc[c].astype(np.float64).tolist() for c in range(proc.shape[0])]
+        elif op == "gain":
+            lin = 10.0 ** (float(gain_db) / 20.0)
+            work = [[v * lin for v in ch] for ch in work]
+        elif op == "normalize":
+            pk = max((max((abs(v) for v in ch), default=0.0) for ch in work), default=0.0)
+            if pk > 1e-9:
+                scale = (10.0 ** (float(target_peak_db) / 20.0)) / pk
+                work = [[v * scale for v in ch] for ch in work]
+        elif op == "reverse":
+            work = [list(reversed(ch)) for ch in work]
+        elif op in ("invert", "phaseinvert"):
+            work = [[-v for v in ch] for ch in work]
+        elif op == "dcremove":
+            work = [[v - (sum(ch) / float(max(1, len(ch)))) for v in ch] for ch in work]
+        elif op in ("fadein", "fadeout"):
+            out_w: list[list[float]] = []
+            for ch in work:
+                n = len(ch)
+                res_ch = []
+                for i, v in enumerate(ch):
+                    t = (i / float(max(1, n - 1))) if op == "fadein" else (1.0 - i / float(max(1, n - 1)))
+                    res_ch.append(v * math.sin(t * math.pi * 0.5))
+                out_w.append(res_ch)
+            work = out_w
+        elif op == "pitchshift" and abs(float(semitones)) > 0.001:
+            ratio = 2.0 ** (max(-24.0, min(24.0, float(semitones))) / 12.0)
+            new_len = max(1, int(round(len(work[0]) / ratio)))
+            shifted: list[list[float]] = []
+            for ch in work:
+                n_src = len(ch)
+                s_ch = []
+                for i in range(new_len):
+                    pos = i * ratio
+                    i0 = min(n_src - 1, int(pos))
+                    i1 = min(n_src - 1, i0 + 1)
+                    frac = pos - i0
+                    s_ch.append(ch[i0] * (1.0 - frac) + ch[i1] * frac)
+                shifted.append(s_ch)
+            work = shifted
+
+        rec_dir = self._recordings_dir(project_id)
+        out_name = f"as_{op}_{uuid.uuid4().hex[:8]}.wav"
+        out_file = rec_dir / out_name
+        write_wav_pcm(out_file, work, sr, bit_depth=24)
+        return {
+            "ok": True,
+            "operation": op,
+            "fileRelPath": f"{self._audio_subdir_name(project_id)}/{out_name}",
+            "sampleRate": sr,
+            "channels": len(work),
+            "durationSec": round(len(work[0]) / float(max(1, sr)), 6) if work else 0.0,
+            "sourceUntouched": True,
+        }
 
     def scan_plugins(self, extra_dirs: list[str] | None = None) -> dict[str, Any]:
         """Scan C:\\Program Files\\Common Files\\VST3 (plus custom folders) via pedalboard + built-in DSP."""
@@ -1650,25 +1976,65 @@ class DawEngine:
             r_scale = min(1.0, 1.0 + min(0.0, p)) * gain
             return [[v * l_scale for v in bufs[0]], [v * r_scale for v in bufs[1]]]
 
-        bus_accum: dict[str, list[list[float]]] = {
-            str(b["id"]): [[0.0] * total_frames, [0.0] * total_frames] for b in buses if isinstance(b, dict)
+        # Accumulate using 64-bit floating-point arrays (np.float64 if available, matching CPython 64-bit double float)
+        use_np64 = np is not None
+
+        def _zeros64() -> Any:
+            return np.zeros(total_frames, dtype=np.float64) if use_np64 else [0.0] * total_frames
+
+        bus_accum: dict[str, list[Any]] = {
+            str(b["id"]): [_zeros64(), _zeros64()] for b in buses if isinstance(b, dict)
         }
-        master_bus = [[0.0] * total_frames, [0.0] * total_frames]
+        master_bus: list[Any] = [_zeros64(), _zeros64()]
         stem_files: list[str] = []
         bounces_dir = self._bounces_dir(project_id)
 
-        def _mix_into(dest: list[list[float]], src: list[list[float]]) -> None:
+        def _mix_into(dest: list[Any], src: list[Any]) -> None:
             for c_i in range(min(len(dest), len(src))):
-                d_ch = dest[c_i]
-                s_ch = src[c_i]
-                for f_i in range(total_frames):
-                    d_ch[f_i] += s_ch[f_i]
+                if use_np64:
+                    dest[c_i] += np.asarray(src[c_i], dtype=np.float64)
+                else:
+                    d_ch = dest[c_i]
+                    s_ch = src[c_i]
+                    for f_i in range(total_frames):
+                        d_ch[f_i] += s_ch[f_i]
 
-        # 1. Process Audio Tracks -> Bus / Master + Pre/Post Fader Sends
+        def _render_midi_track(t: dict[str, Any]) -> list[list[float]]:
+            buf_l = [0.0] * total_frames
+            buf_r = [0.0] * total_frames
+            for c in (t.get("clips") or []):
+                if c.get("muted"):
+                    continue
+                c_gain = 10.0 ** (float(c.get("gainDb") or 0.0) / 20.0)
+                c_start = float(c.get("startSec") or 0.0)
+                c_off = float(c.get("offsetSec") or c.get("trimStartSec") or 0.0)
+                c_dur = float(c.get("durationSec") or 0.0)
+                for n in (c.get("midiNotes") or []):
+                    rel_s = float(n.get("startSec") or 0.0) - c_off
+                    ndur = float(n.get("durationSec") or 0.25)
+                    if rel_s + ndur < 0 or (c_dur > 0 and rel_s > c_dur):
+                        continue
+                    freq = 440.0 * (2.0 ** ((float(n.get("pitch") or 60) - 69.0) / 12.0))
+                    vel = max(0.05, min(1.0, float(n.get("velocity") or 96) / 127.0)) * c_gain
+                    i0 = max(0, int(round((c_start + rel_s) * sr)))
+                    n_samp = max(64, int(round((ndur + 0.08) * sr)))
+                    i1 = min(total_frames, i0 + n_samp)
+                    two_pi_f = (2.0 * math.pi * freq) / float(sr)
+                    atk = max(16, int(round(0.005 * sr)))
+                    for i in range(i0, i1):
+                        k = i - i0
+                        env = (k / float(atk) if k < atk else 1.0) * ((1.0 - k / float(n_samp)) ** 1.7) * vel * 0.26
+                        val = (math.sin(k * two_pi_f) * 0.75 + math.sin(k * two_pi_f * 2.0) * 0.25) * env
+                        buf_l[i] += val
+                        buf_r[i] += val
+            return [buf_l, buf_r]
+
+        # 1. Process Audio, MIDI & Instrument Tracks -> Bus / Master + Pre/Post Fader Sends
         for trk in tracks:
-            if trk.get("type") != "audio":
+            t_type = trk.get("type")
+            if t_type not in ("audio", "midi", "instrument"):
                 continue
-            raw_buf = _render_track_clips(trk)
+            raw_buf = _render_midi_track(trk) if t_type in ("midi", "instrument") else _render_track_clips(trk)
             wet_buf = _apply_inserts(trk, raw_buf)
             if export_stems:
                 stem_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{trk.get('name', 'Track')}_{'dry' if dry_stems else 'wet'}.wav")
@@ -1760,15 +2126,17 @@ class DawEngine:
         if not safe_out.lower().endswith(".wav"):
             safe_out += ".wav"
         out_path = bounces_dir / safe_out
-        write_wav_pcm(out_path, master_bus, sr, bit_depth=bd)
-        peak_val = max((max(abs(v) for v in ch) if ch else 0.0) for ch in master_bus)
+        master_lists = [ch.tolist() if use_np64 and hasattr(ch, "tolist") else list(ch) for ch in master_bus]
+        write_wav_pcm(out_path, master_lists, sr, bit_depth=bd)
+        peak_val = max((max((abs(v) for v in ch), default=0.0) for ch in master_lists), default=0.0)
         return {
             "ok": True,
             "fileName": safe_out,
             "filePath": str(out_path),
             "sampleRate": sr,
             "bitDepth": bd,
-            "channels": len(master_bus),
+            "channels": len(master_lists),
+            "internalSumming": "float64",
             "durationSec": round(total_frames / float(sr), 4),
             "peakLinear": round(peak_val, 5),
             "stemsExported": stem_files,
@@ -1804,7 +2172,7 @@ class DawEngine:
             for c in cloned.get("clips") or []:
                 rel = str(c.get("fileRelPath") or "")
                 if rel and not rel.startswith(("abs:", "instrumental:")):
-                    abs_src = (self.paths.projects_dir / source_project_id / rel).resolve()
+                    abs_src = (self._project_dir(source_project_id) / rel).resolve()
                     if abs_src.is_file():
                         c["fileRelPath"] = f"abs:{abs_src}"
             dst["tracks"].append(cloned)

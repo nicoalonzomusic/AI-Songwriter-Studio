@@ -60,7 +60,7 @@ import {
   createEmptyInsertSlots,
   extractPluginsFromFileList,
 } from './audioPlugins';
-import { StudioDawWorkspace } from './StudioDawWorkspace';
+import { StudioDawWorkspace, DawSessionState } from './StudioDawWorkspace';
 import { GlobalSpellChecker, GlobalSpellCheckerHandle } from './GlobalSpellChecker';
 import { normalizeDictionaryKey } from './spellcheckEngine';
 import {
@@ -74,6 +74,35 @@ import {
   saveSessionIgnoredWordsToSessionStorage,
   shouldAttemptRecoveryRestore,
 } from './sessionDraftStore';
+import {
+  CloudSessionRecord,
+  RecentSessionEntry,
+  SessionSavePayload,
+  buildCloudLyricsPdfBytes,
+  createBlankCloudSession,
+  createFolderCloudSession,
+  deleteAiDataInCloudSession,
+  flushCloudSession,
+  getSessionPreferences,
+  importAisongManifestText,
+  listRecentCloudSessions,
+  migrateOrSaveAsCloudSession,
+  openCloudSessionById,
+  readCloudSessionBlob,
+  removeRecentCloudSessionEntry,
+  sanitizeFolderName,
+  updateSessionPreferences,
+} from './sessionFolderSimulator';
+import {
+  DashboardTab,
+  GlobalSaveToastBanner,
+  SaveSessionModal,
+  SessionPrefsModal,
+  ShortcutsHelpModal,
+  StartupDashboardModal,
+  VirtualFolderInspectorModal,
+} from './StartupDashboardModal';
+import { LyricsFontSizeMode, LyricsTopMenuBar } from './LyricsTopMenuBar';
 
 const MAX_IMAGE_REFERENCES = 24;
 
@@ -1736,6 +1765,37 @@ export default function App() {
     return [];
   });
 
+  // Per-session folder engine + Startup Dashboard state
+  const [activeSessionRecord, setActiveSessionRecord] = useState<CloudSessionRecord>(() => createBlankCloudSession());
+  const activeSessionRecordRef = useRef<CloudSessionRecord>(activeSessionRecord);
+  activeSessionRecordRef.current = activeSessionRecord;
+  const [dashboardOpen, setDashboardOpen] = useState<boolean>(() => {
+    try {
+      return !shouldAttemptRecoveryRestore();
+    } catch {
+      return true;
+    }
+  });
+  const [dashboardTab, setDashboardTab] = useState<DashboardTab>('create');
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [recentSessionsList, setRecentSessionsList] = useState<RecentSessionEntry[]>(() => listRecentCloudSessions());
+  const [saveModalMode, setSaveModalMode] = useState<null | 'save_blank' | 'save_as'>(null);
+  const [prefsModalOpen, setPrefsModalOpen] = useState<boolean>(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean>(false);
+  const [folderInspectorOpen, setFolderInspectorOpen] = useState<boolean>(false);
+  const [globalSaveToast, setGlobalSaveToast] = useState<string | null>(null);
+  const globalToastTimerRef = useRef<number | null>(null);
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => getSessionPreferences().autoSaveEnabled);
+  const [lastSaveRootPref, setLastSaveRootPref] = useState<string>(() => getSessionPreferences().lastSaveRoot);
+  const [syllableCounterEnabled, setSyllableCounterEnabled] = useState<boolean>(false);
+  const [rhymeHelperEnabled, setRhymeHelperEnabled] = useState<boolean>(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState<boolean>(false);
+  const [fontSizeMode, setFontSizeMode] = useState<LyricsFontSizeMode>('standard');
+  const [sessionLoadToken, setSessionLoadToken] = useState<number>(0);
+  const [loadedDawSession, setLoadedDawSession] = useState<Partial<DawSessionState> | null>(null);
+  const dawStateSnapshotRef = useRef<DawSessionState | null>(null);
+  const [dawDirtyTick, setDawDirtyTick] = useState<number>(0);
+
   const refreshInstalledOsPlugins = useCallback(() => {
     fetch('/api/audio-plugins/installed')
       .then((r) => (r.ok ? r.json() : null))
@@ -2735,6 +2795,422 @@ export default function App() {
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [flushCloudRecoveryDraft]);
+
+  const showGlobalSaveToastMsg = useCallback((msg: string) => {
+    setGlobalSaveToast(msg);
+    if (globalToastTimerRef.current !== null) {
+      window.clearTimeout(globalToastTimerRef.current);
+    }
+    globalToastTimerRef.current = window.setTimeout(() => {
+      setGlobalSaveToast(null);
+    }, 3200);
+  }, []);
+
+  const buildCurrentSessionPayload = useCallback((): SessionSavePayload => {
+    const snap = latestLyricsRef.current;
+    const rawBpmText = String(snap.manualBpmDraft || snap.preview.manualBpm || '').trim();
+    return {
+      songSetup: {
+        title: snap.titleDraft || snap.preview.title || '',
+        subject: snap.preview.subject || '',
+        perspective: snap.preview.perspective || 'First person (I)',
+        emotionalDirection: snap.preview.emotionalDirection || '',
+        emotionalIntensity: snap.preview.emotionalIntensity || 'Medium',
+        syllableTarget: snap.preview.syllableTarget || 8,
+        acceptedReferences: snap.preview.acceptedReferences || '',
+        manualBpm: rawBpmText,
+        manualKey: String(snap.manualKeyDraft || snap.preview.manualKey || '').trim(),
+        detectedBpm: snap.detectedBpm,
+        detectedKey: snap.detectedKey || '',
+        bpmSource: snap.bpmSource,
+        keySource: snap.keySource,
+      },
+      sheets: snap.sheets.map((sh) => {
+        const ta = sheetTextareaRefs.current[sh.id];
+        return {
+          ...sh,
+          title: sh.title ?? null,
+          lyricsText: ta ? ta.value || '' : sh.lyricsText || '',
+        };
+      }),
+      activeSheetId: snap.activeSheetId,
+      sharedSheetHeight: snap.sharedSheetHeight,
+      fullscreenSheetWidths: snap.fullscreenSheetWidths,
+      fullscreenSheetHeight: snap.fullscreenSheetHeight,
+      ignoredSpellingWords: [...snap.ignoredSpellingWords],
+      mainInstrumental: {
+        name: snap.audioName || 'No instrumental loaded',
+        blob: snap.mainAudioFile,
+        mimeType: snap.mainAudioFile?.type || '',
+        notes: snap.mainInstNotes || '',
+        vibe: snap.detectedInstVibe || '',
+        userLockedVibe: Boolean(snap.mainInstUserLockedVibe),
+        detectedLyrics: snap.mainInstDetectedLyrics || '',
+        gridOriginSec: Number(snap.mainInstGridOriginSec) || 0,
+        bpmGridActive: Boolean(snap.bpmGridActive),
+        bpmGridDivision: snap.bpmGridDivision || '1/4',
+        markers: snap.mainMarkers as unknown as Array<Record<string, unknown>>,
+        metadata: snap.mainInstMeta as unknown as Record<string, unknown> | null,
+      },
+      audioReferences: snap.audioRefs.map((r) => ({
+        id: r.id,
+        name: r.name,
+        blob: r.file || null,
+        mimeType: r.file?.type || '',
+        vibeSummary: r.vibeSummary || '',
+        userLockedVibe: r.userLockedVibe,
+        userClearedVibe: r.userClearedVibe,
+        estimatedBpm: r.estimatedBpm ?? null,
+        estimatedKey: r.estimatedKey || '',
+        lyricsText: r.lyricsText || '',
+        detectedLyrics: r.detectedLyrics || '',
+      })),
+      imageReferences: snap.imageRefs.map((im) => ({
+        id: im.id,
+        name: im.name,
+        blob: im.file || null,
+        mimeType: im.mimeType || im.file?.type || '',
+        description: im.description || '',
+        dimensionsText: im.dimensionsText || '',
+        width: im.width || 0,
+        height: im.height || 0,
+        regionNotes: im.regionNotes || {},
+        vibeSummary: im.vibeSummary || '',
+        userLockedDescription: im.userLockedDescription,
+        crop: im.crop || { zoom: 1, panX: 0, panY: 0 },
+      })),
+      aiData: {
+        activeMode: snap.activeMode,
+        defaultAiButtons: snap.defaultAiButtons as unknown as Array<Record<string, unknown>>,
+        customButtons: snap.customButtons as unknown as Array<Record<string, unknown>>,
+        lyricists: snap.lyricists as unknown as Array<Record<string, unknown>>,
+        activeLyricistIds: [...snap.activeLyricistIds],
+        savedLibraryRefs: savedLibraryRefs as unknown as Array<Record<string, unknown>>,
+      },
+      dawSession: dawStateSnapshotRef.current
+        ? (dawStateSnapshotRef.current as unknown as Record<string, unknown>)
+        : null,
+    };
+  }, [savedLibraryRefs]);
+
+  const applySessionRecordToApp = useCallback(async (record: CloudSessionRecord, hydrateBlobs = true) => {
+    const m = record.manifest;
+    setActiveSessionRecord(record);
+    activeSessionRecordRef.current = record;
+    sessionIdRef.current = record.sessionId;
+    setRecentSessionsList(listRecentCloudSessions());
+
+    // Clear audio playback before swapping assets
+    try {
+      if (gaplessLoopRef.current.source) {
+        gaplessLoopRef.current.source.stop();
+      }
+    } catch {}
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setUndoStack([]);
+    setRedoStack([]);
+    setContextMenu(null);
+    setEditingSheetTitleId(null);
+
+    const setup = m.songSetup || INITIAL_PREVIEW;
+    const nextTitle = setup.title || '';
+    setTitleDraft(nextTitle);
+    setManualBpmDraft(setup.manualBpm || '');
+    setManualKeyDraft(setup.manualKey || '');
+    setBpmSource(setup.bpmSource || null);
+    setKeySource(setup.keySource || null);
+    setDetectedBpm(setup.detectedBpm ?? null);
+    setDetectedKey(setup.detectedKey || '');
+    setPreview({
+      ...INITIAL_PREVIEW,
+      title: nextTitle,
+      subject: setup.subject || '',
+      perspective: setup.perspective || 'First person (I)',
+      emotionalDirection: setup.emotionalDirection || '',
+      emotionalIntensity: setup.emotionalIntensity || 'Medium',
+      syllableTarget: setup.syllableTarget || 8,
+      acceptedReferences: setup.acceptedReferences || '',
+      manualBpm: setup.manualBpm || '',
+      manualKey: setup.manualKey || '',
+      lyricsText: m.lyrics?.sheets?.[0]?.lyricsText || '',
+      lockedLines: m.lyrics?.sheets?.[0]?.lockedLines || [],
+    });
+
+    const loadedSheets: PreviewLyricSheet[] =
+      Array.isArray(m.lyrics?.sheets) && m.lyrics.sheets.length > 0
+        ? m.lyrics.sheets.map((s, idx) => ({
+            id: s.id || `sheet-${idx + 1}`,
+            sheetNumber: s.sheetNumber || idx + 1,
+            title: s.title ?? null,
+            lyricsText: s.lyricsText || '',
+            lockedLines: Array.isArray(s.lockedLines) ? [...s.lockedLines] : [],
+            width: typeof s.width === 'number' ? s.width : null,
+            minimized: Boolean(s.minimized),
+            minimizedAt: s.minimizedAt ?? null,
+            lastSelection: s.lastSelection || { selStart: 0, selEnd: 0 },
+          }))
+        : [
+            {
+              id: 'sheet-1',
+              sheetNumber: 1,
+              title: null,
+              lyricsText: '',
+              lockedLines: [],
+              width: null,
+              minimized: false,
+              minimizedAt: null,
+              lastSelection: { selStart: 0, selEnd: 0 },
+            },
+            {
+              id: 'sheet-2',
+              sheetNumber: 2,
+              title: null,
+              lyricsText: '',
+              lockedLines: [],
+              width: null,
+              minimized: false,
+              minimizedAt: null,
+              lastSelection: { selStart: 0, selEnd: 0 },
+            },
+          ];
+    setSheets(loadedSheets);
+    setActiveSheetId(m.lyrics?.activeSheetId || loadedSheets[0]?.id || 'sheet-1');
+    setSharedSheetHeight(m.lyrics?.sharedSheetHeight ?? null);
+    setFullscreenSheetWidths(m.lyrics?.fullscreenSheetWidths || {});
+    setFullscreenSheetHeight(m.lyrics?.fullscreenSheetHeight ?? null);
+
+    // Strictly isolate ignored spelling words per session
+    const nextIgnored = Array.isArray(m.lyrics?.ignoredSpellingWords)
+      ? m.lyrics.ignoredSpellingWords.map((w) => normalizeDictionaryKey(w)).filter(Boolean)
+      : [];
+    setIgnoredSpellingWords(nextIgnored);
+    saveSessionIgnoredWordsToSessionStorage(nextIgnored);
+    requestAnimationFrame(() => spellCheckerRef.current?.refreshUnderlines());
+
+    // Hydrate isolated AI Data (safely resets if AI Data was deleted)
+    const ai = record.aiData;
+    setActiveMode(((ai?.activeMode as CoWriterMode) || 'continue'));
+    setLyricists(Array.isArray(ai?.lyricists) ? (ai.lyricists as unknown as PreviewLyricist[]) : []);
+    setActiveLyricistIds(Array.isArray(ai?.activeLyricistIds) ? [...ai.activeLyricistIds] : []);
+    if (Array.isArray(ai?.defaultAiButtons) && ai.defaultAiButtons.length > 0) {
+      setDefaultAiButtons(ai.defaultAiButtons as unknown as DefaultAiButtonState[]);
+    } else {
+      setDefaultAiButtons(createInitialDefaultAiButtons());
+    }
+    setCustomButtons(Array.isArray(ai?.customButtons) ? (ai.customButtons as unknown as PreviewCustomButton[]) : []);
+    if (Array.isArray(ai?.savedLibraryRefs)) {
+      setSavedLibraryRefs(ai.savedLibraryRefs as unknown as PreviewBrowseCandidate[]);
+    }
+
+    // Hydrate DAW session strictly isolated per session
+    setLoadedDawSession(m.dawSession ? (m.dawSession as unknown as Partial<DawSessionState>) : null);
+    setSessionLoadToken((t) => t + 1);
+
+    // Clear & optionally hydrate Main Instrumental / Audio References / Image References Blobs
+    const mi = m.mainInstrumental;
+    setMainAudioFile(null);
+    setAudioUrl(null);
+    setAudioName(mi?.name || 'No instrumental loaded');
+    setMainInstNotes(mi?.notes || '');
+    setDetectedInstVibe(mi?.vibe || '');
+    setMainInstUserLockedVibe(Boolean(mi?.userLockedVibe));
+    setMainInstDetectedLyrics(mi?.detectedLyrics || '');
+    setMainInstGridOriginSec(Number(mi?.gridOriginSec) || 0);
+    setBpmGridActive(Boolean(mi?.bpmGridActive));
+    setBpmGridDivision((mi?.bpmGridDivision as BpmGridDivision) || '1/4');
+    setMainMarkers(Array.isArray(mi?.markers) ? (mi.markers as unknown as MainInstrumentalMarker[]) : []);
+    setMainInstWaveformData(null);
+    setMainInstWaveformPeaks([]);
+
+    if (hydrateBlobs && record.mode === 'saved' && mi?.relativePath) {
+      const mainBlob = await readCloudSessionBlob(record.sessionId, mi.relativePath);
+      if (mainBlob) {
+        const mf = mainBlob instanceof File ? mainBlob : new File([mainBlob], mi.name || 'instrumental.wav', { type: mi.mimeType || 'audio/wav' });
+        const mUrl = trackMediaBlobUrl(URL.createObjectURL(mf)) || URL.createObjectURL(mf);
+        setMainAudioFile(mf);
+        setAudioUrl(mUrl);
+        setAudioName(mf.name);
+        const maxChCap = isConstrainedMemoryBrowser() ? 4_000_000 : 12_000_000;
+        decodeAudioFileOnce(mf).then((dec) => {
+          if (!dec) return;
+          const dw = extractDetailedWaveformFromAudioBuffer(dec, 480, setup.detectedBpm, {
+            skipOnsetGrid: false,
+            maxChannelSamples: maxChCap,
+          });
+          setMainInstWaveformData(dw);
+          setMainInstWaveformPeaks(toMonoFallbackPeaks(dw));
+          if (dw.durationSec > 0) setDuration(dw.durationSec);
+        });
+      }
+    }
+
+    const nextAudioRefs: PreviewAudioRef[] = [];
+    for (const ar of m.audioReferences || []) {
+      let rf: File | undefined;
+      let rUrl = '';
+      if (hydrateBlobs && record.mode === 'saved' && ar.relativePath) {
+        const b = await readCloudSessionBlob(record.sessionId, ar.relativePath);
+        if (b) {
+          rf = b instanceof File ? b : new File([b], ar.name, { type: ar.mimeType || 'audio/wav' });
+          rUrl = trackMediaBlobUrl(URL.createObjectURL(rf)) || URL.createObjectURL(rf);
+        }
+      }
+      nextAudioRefs.push({
+        id: ar.id,
+        name: ar.name,
+        url: rUrl,
+        file: rf,
+        vibeSummary: ar.vibeSummary || '',
+        userLockedVibe: ar.userLockedVibe,
+        userClearedVibe: ar.userClearedVibe,
+        estimatedBpm: ar.estimatedBpm ?? null,
+        estimatedKey: ar.estimatedKey || '',
+        lyricsText: ar.lyricsText || '',
+        detectedLyrics: ar.detectedLyrics || '',
+        waveformPeaks: [],
+        waveformData: null,
+        currentTime: 0,
+        duration: 0,
+      });
+    }
+    setAudioRefs(nextAudioRefs);
+
+    const nextImages: PreviewImageRef[] = [];
+    for (const ir of m.imageReferences || []) {
+      let imf: File | undefined;
+      let imUrl = '';
+      if (hydrateBlobs && record.mode === 'saved' && ir.relativePath) {
+        const b = await readCloudSessionBlob(record.sessionId, ir.relativePath);
+        if (b) {
+          imf = b instanceof File ? b : new File([b], ir.name, { type: ir.mimeType || 'image/png' });
+          imUrl = trackMediaBlobUrl(URL.createObjectURL(imf)) || URL.createObjectURL(imf);
+        }
+      }
+      nextImages.push({
+        id: ir.id,
+        name: ir.name,
+        url: imUrl,
+        file: imf,
+        description: ir.description || '',
+        dimensionsText: ir.dimensionsText || '',
+        width: ir.width || 0,
+        height: ir.height || 0,
+        regionNotes:
+          ir.regionNotes && !Array.isArray(ir.regionNotes)
+            ? (ir.regionNotes as Record<string, string>)
+            : {},
+        vibeSummary: ir.vibeSummary || '',
+        userLockedDescription: Boolean(ir.userLockedDescription),
+        crop: ir.crop || { zoom: 1, panX: 0, panY: 0 },
+      });
+    }
+    setImageRefs(nextImages);
+    setActiveImageIndex(0);
+  }, []);
+
+  const triggerGlobalSave = useCallback(async () => {
+    const cur = activeSessionRecordRef.current;
+    if (cur.mode === 'blank') {
+      setSaveModalMode('save_blank');
+      return;
+    }
+    try {
+      const updated = await flushCloudSession(cur, buildCurrentSessionPayload(), { createBackup: true });
+      setActiveSessionRecord(updated);
+      activeSessionRecordRef.current = updated;
+      setRecentSessionsList(listRecentCloudSessions());
+      showGlobalSaveToastMsg(`Saved "${updated.sessionName}" (${updated.folderPath})`);
+    } catch (err) {
+      showGlobalSaveToastMsg(err instanceof Error ? err.message : 'Save failed');
+    }
+  }, [buildCurrentSessionPayload, showGlobalSaveToastMsg]);
+
+  const triggerGlobalSaveRef = useRef(triggerGlobalSave);
+  triggerGlobalSaveRef.current = triggerGlobalSave;
+
+  // Real-Time Auto-Save when inside a saved session
+  useEffect(() => {
+    if (!autoSaveEnabled || activeSessionRecord.mode !== 'saved') return;
+    const t = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const updated = await flushCloudSession(
+            activeSessionRecordRef.current,
+            buildCurrentSessionPayload(),
+            { createBackup: false }
+          );
+          setActiveSessionRecord(updated);
+          activeSessionRecordRef.current = updated;
+          setRecentSessionsList(listRecentCloudSessions());
+        } catch {}
+      })();
+    }, 1100);
+    return () => window.clearTimeout(t);
+  }, [
+    autoSaveEnabled,
+    activeSessionRecord.mode,
+    activeSessionRecord.sessionId,
+    buildCurrentSessionPayload,
+    titleDraft,
+    preview,
+    manualBpmDraft,
+    manualKeyDraft,
+    sheets,
+    activeSheetId,
+    mainAudioFile,
+    mainInstNotes,
+    mainMarkers,
+    audioRefs,
+    imageRefs,
+    ignoredSpellingWords,
+    lyricists,
+    activeLyricistIds,
+    customButtons,
+    defaultAiButtons,
+    dawDirtyTick,
+  ]);
+
+  // Global Ctrl+S / Ctrl+Shift+S / Ctrl+N / Ctrl+O capture listener across EVERY tab
+  useEffect(() => {
+    const onGlobalKeyCapture = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = String(e.key || '').toLowerCase();
+      if (key === 's') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) {
+          setSaveModalMode('save_as');
+        } else {
+          void triggerGlobalSaveRef.current();
+        }
+        return;
+      }
+      if (key === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDashboardTab('create');
+        setDashboardOpen(true);
+        return;
+      }
+      if (key === 'o' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setRecentSessionsList(listRecentCloudSessions());
+        setDashboardTab('open');
+        setDashboardOpen(true);
+        return;
+      }
+      if (key === 'h' && !e.shiftKey && latestLyricsRef.current.activeTab === 'preview') {
+        e.preventDefault();
+        e.stopPropagation();
+        setFindReplaceOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyCapture, true);
+    return () => window.removeEventListener('keydown', onGlobalKeyCapture, true);
+  }, []);
 
   const syncDockScroll = () => {
     const row = dockChipsRowRef.current;
@@ -6617,6 +7093,18 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setRecentSessionsList(listRecentCloudSessions());
+              setDashboardTab('recent');
+              setDashboardOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-zinc-200 bg-[#232329] hover:bg-[#3a6ea5] border border-zinc-700 rounded-sm whitespace-nowrap cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Sessions</span>
+          </button>
           <a
             href="/api/export-source-review"
             className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded whitespace-nowrap"
@@ -6656,6 +7144,150 @@ export default function App() {
               : `flex-1 flex flex-col min-h-0 ${isPreviewViewportLocked ? 'overflow-hidden' : ''} relative`
           }
         >
+          <LyricsTopMenuBar
+            activeRecord={activeSessionRecord}
+            autoSaveEnabled={autoSaveEnabled}
+            syllableCounterEnabled={syllableCounterEnabled}
+            rhymeHelperEnabled={rhymeHelperEnabled}
+            spellCheckEnabled={spellCheckEnabled}
+            fontSizeMode={fontSizeMode}
+            activeLyricsText={
+              sheets.find((s) => s.id === activeSheetId)?.lyricsText || sheets[0]?.lyricsText || ''
+            }
+            findReplaceOpen={findReplaceOpen}
+            onSetFindReplaceOpen={setFindReplaceOpen}
+            onOpenDashboard={(tab = 'recent') => {
+              setRecentSessionsList(listRecentCloudSessions());
+              setDashboardTab(tab);
+              setDashboardOpen(true);
+            }}
+            onSaveSession={() => void triggerGlobalSave()}
+            onSaveAsSession={() => setSaveModalMode('save_as')}
+            onExportLyricsTxt={openExportModal}
+            onExportLyricsPdf={() => {
+              const title = (preview.title || titleDraft || '').trim() || activeSessionRecord.sessionName || 'Untitled Song';
+              const bytes = buildCloudLyricsPdfBytes({
+                songTitle: title,
+                bpm: manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : ''),
+                musicalKey: manualKeyDraft || preview.manualKey || detectedKey || '',
+                sheets: (visibleSheets.length ? visibleSheets : sheets).map((s) => ({
+                  sheetNumber: s.sheetNumber,
+                  title: s.title,
+                  lyricsText: s.lyricsText,
+                })),
+              });
+              const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+              void saveBlobToDevice(
+                new Blob([ab], { type: 'application/pdf' }),
+                `${sanitizeFolderName(title, 'Lyrics')}.pdf`,
+                'application/pdf'
+              );
+            }}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onEditAction={(op) => {
+              const targetId = resolveTargetSheetId();
+              const ta = sheetTextareaRefs.current[targetId];
+              const sheet = sheetsRef.current.find((s) => s.id === targetId);
+              if (!sheet) return;
+              const val = ta ? ta.value : sheet.lyricsText;
+              const sStart = ta && Number.isFinite(ta.selectionStart) ? ta.selectionStart : 0;
+              const sEnd = ta && Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : val.length;
+              if (op === 'select_all') {
+                if (ta) {
+                  ta.focus();
+                  ta.setSelectionRange(0, val.length);
+                }
+                return;
+              }
+              if (op === 'copy') {
+                const chosen = sEnd > sStart ? val.slice(sStart, sEnd) : val;
+                void writePreviewClipboard(chosen);
+                return;
+              }
+              if (op === 'cut') {
+                const cutStart = sEnd > sStart ? sStart : 0;
+                const cutEnd = sEnd > sStart ? sEnd : val.length;
+                const chosen = val.slice(cutStart, cutEnd);
+                void writePreviewClipboard(chosen);
+                pushSheetsHistory();
+                const nextTxt = val.slice(0, cutStart) + val.slice(cutEnd);
+                setSheets((prev) => prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextTxt } : s)));
+                return;
+              }
+              if (op === 'paste') {
+                const applyPaste = (pasteTxt: string) => {
+                  if (!pasteTxt) return;
+                  pushSheetsHistory();
+                  const nextTxt = val.slice(0, sStart) + pasteTxt + val.slice(sEnd);
+                  setSheets((prev) => prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextTxt } : s)));
+                };
+                if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+                  navigator.clipboard
+                    .readText()
+                    .then((txt) => applyPaste(txt || internalClipboard))
+                    .catch(() => applyPaste(internalClipboard));
+                } else {
+                  applyPaste(internalClipboard);
+                }
+              }
+            }}
+            onFindReplaceApply={(findTxt, replTxt, replaceAll) => {
+              if (!findTxt) return 0;
+              const targetId = resolveTargetSheetId();
+              const sheet = sheetsRef.current.find((s) => s.id === targetId);
+              if (!sheet) return 0;
+              const src = sheet.lyricsText || '';
+              if (replaceAll) {
+                const parts = src.split(findTxt);
+                const count = Math.max(0, parts.length - 1);
+                if (count > 0) {
+                  pushSheetsHistory();
+                  setSheets((prev) =>
+                    prev.map((s) => (s.id === targetId ? { ...s, lyricsText: parts.join(replTxt) } : s))
+                  );
+                }
+                return count;
+              }
+              const idx = src.indexOf(findTxt);
+              if (idx === -1) return 0;
+              pushSheetsHistory();
+              const nextTxt = src.slice(0, idx) + replTxt + src.slice(idx + findTxt.length);
+              setSheets((prev) =>
+                prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextTxt } : s))
+              );
+              return 1;
+            }}
+            onSaveLyricSnapshot={() => void triggerGlobalSave()}
+            onToggleAutoSave={() => {
+              const next = !autoSaveEnabled;
+              setAutoSaveEnabled(next);
+              updateSessionPreferences({ autoSaveEnabled: next });
+            }}
+            onToggleSyllableCounter={() => setSyllableCounterEnabled((v) => !v)}
+            onToggleRhymeHelper={() => setRhymeHelperEnabled((v) => !v)}
+            onToggleSpellCheck={() => handleToggleSpellCheck(!spellCheckEnabled)}
+            onSetFontSizeMode={setFontSizeMode}
+            onInsertRhymeWord={(word) => {
+              const targetId = resolveTargetSheetId();
+              const sheet = sheetsRef.current.find((s) => s.id === targetId);
+              const ta = sheetTextareaRefs.current[targetId];
+              if (!sheet) return;
+              const val = ta ? ta.value : sheet.lyricsText || '';
+              const pos = ta && Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : val.length;
+              const needSpace = pos > 0 && !/[\s\n]$/.test(val.slice(0, pos));
+              const insert = `${needSpace ? ' ' : ''}${word}`;
+              pushSheetsHistory();
+              const nextTxt = val.slice(0, pos) + insert + val.slice(pos);
+              setSheets((prev) => prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextTxt } : s)));
+            }}
+            onOpenPreferences={() => setPrefsModalOpen(true)}
+            onOpenAudioSetup={() => setActiveTab('studio')}
+            onOpenAiSetup={() => setCowriterDropdownOpen(true)}
+            onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
+            onOpenFolderInspector={() => setFolderInspectorOpen(true)}
+            onOpenDiagnostics={() => setActiveTab('tests')}
+          />
           <div
             className={`flex-1 grid min-h-0 ${
               isPreviewViewportLocked || lyricsPreviewFullscreen ? 'overflow-hidden' : ''
@@ -8027,7 +8659,13 @@ export default function App() {
                             }
                             className={`w-full flex-1 ${
                               isPreviewViewportLocked || lyricsPreviewFullscreen ? 'min-h-0' : 'min-h-[300px]'
-                            } resize-none overflow-y-auto bg-transparent border border-transparent focus:border-zinc-800 focus:bg-[#111114] rounded-lg pl-2.5 pr-6 pt-2.5 pb-6 text-[15px] leading-[1.75] text-zinc-200 placeholder-zinc-500 focus:outline-none`}
+                            } resize-none overflow-y-auto bg-transparent border border-transparent focus:border-zinc-800 focus:bg-[#111114] rounded-lg pl-2.5 pr-6 pt-2.5 pb-6 ${
+                              fontSizeMode === 'compact'
+                                ? 'text-[13px] leading-[1.6]'
+                                : fontSizeMode === 'large'
+                                ? 'text-[17px] leading-[1.85]'
+                                : 'text-[15px] leading-[1.75]'
+                            } text-zinc-200 placeholder-zinc-500 focus:outline-none`}
                           />
                           <button
                             type="button"
@@ -10893,7 +11531,7 @@ export default function App() {
       {/* TAB 1B: ISOLATED PRO TOOLS 2021 STUDIO DAW */}
       {activeTab === 'studio' && (
         <StudioDawWorkspace
-          songTitle={preview.title || ''}
+          songTitle={preview.title || (activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : '')}
           bpmText={manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : '120')}
           musicalKey={manualKeyDraft || preview.manualKey || detectedKey || 'C'}
           lyricsSheets={sheets.map((s) => ({
@@ -10912,6 +11550,21 @@ export default function App() {
             file: r.file,
           }))}
           availablePlugins={[...osInstalledPlugins, ...browserLoadedPlugins]}
+          sessionLoadToken={sessionLoadToken}
+          initialDawSession={loadedDawSession}
+          sessionBitDepth={activeSessionRecord.bitDepth}
+          sessionSampleRate={activeSessionRecord.sampleRate}
+          onDawStateChange={(snap) => {
+            dawStateSnapshotRef.current = snap;
+            setDawDirtyTick((v) => v + 1);
+          }}
+          onRequestSaveSession={() => void triggerGlobalSave()}
+          onRequestSaveAsSession={() => setSaveModalMode('save_as')}
+          onRequestOpenDashboard={(tab = 'recent') => {
+            setRecentSessionsList(listRecentCloudSessions());
+            setDashboardTab(tab);
+            setDashboardOpen(true);
+          }}
         />
       )}
 
@@ -11165,6 +11818,122 @@ export default function App() {
         }}
         onCloseExternalMenus={() => setContextMenu(null)}
       />
+
+      <StartupDashboardModal
+        open={dashboardOpen}
+        initialTab={dashboardTab}
+        recentSessions={recentSessionsList}
+        activeRecord={activeSessionRecord}
+        errorMessage={dashboardError}
+        onDismissToBlank={() => {
+          setDashboardError(null);
+          setDashboardOpen(false);
+        }}
+        onCreateSession={async ({ sessionName, saveRoot, bitDepth, sampleRate }) => {
+          setDashboardError(null);
+          const created = await createFolderCloudSession({ sessionName, saveRoot, bitDepth, sampleRate });
+          setLastSaveRootPref(created.saveRoot);
+          await applySessionRecordToApp(created, false);
+          setDashboardOpen(false);
+          showGlobalSaveToastMsg(`Created "${created.sessionName}" (${created.folderPath})`);
+        }}
+        onOpenRecent={async (sid) => {
+          setDashboardError(null);
+          const opened = await openCloudSessionById(sid);
+          await applySessionRecordToApp(opened, true);
+          setDashboardOpen(false);
+          showGlobalSaveToastMsg(`Opened "${opened.sessionName}"`);
+        }}
+        onRemoveRecent={(sid) => {
+          setRecentSessionsList(removeRecentCloudSessionEntry(sid));
+        }}
+        onRefreshRecent={() => {
+          setRecentSessionsList(listRecentCloudSessions());
+        }}
+        onImportAisongFile={async (file) => {
+          const text = await file.text();
+          const imported = await importAisongManifestText(text);
+          await applySessionRecordToApp(imported, false);
+          setDashboardOpen(false);
+          showGlobalSaveToastMsg(`Imported "${imported.sessionName}"`);
+        }}
+        onOpenBlankSession={() => {
+          const blank = createBlankCloudSession();
+          void applySessionRecordToApp(blank, false);
+          setDashboardError(null);
+          setDashboardOpen(false);
+        }}
+      />
+
+      <SaveSessionModal
+        open={saveModalMode !== null}
+        mode={saveModalMode || 'save_blank'}
+        defaultTitle={titleDraft || preview.title || activeSessionRecord.sessionName}
+        defaultSaveRoot={lastSaveRootPref}
+        defaultBitDepth={activeSessionRecord.bitDepth}
+        defaultSampleRate={activeSessionRecord.sampleRate}
+        onClose={() => setSaveModalMode(null)}
+        onConfirmSave={async ({ sessionName, saveRoot, bitDepth, sampleRate }) => {
+          const migrated = await migrateOrSaveAsCloudSession({
+            sourceRecord: activeSessionRecordRef.current,
+            targetName: sessionName,
+            targetSaveRoot: saveRoot,
+            bitDepth,
+            sampleRate,
+            asCopy: saveModalMode === 'save_as',
+            payload: buildCurrentSessionPayload(),
+          });
+          setLastSaveRootPref(migrated.saveRoot);
+          setActiveSessionRecord(migrated);
+          activeSessionRecordRef.current = migrated;
+          sessionIdRef.current = migrated.sessionId;
+          setTitleDraft(migrated.manifest.songSetup.title || migrated.sessionName);
+          setPreview((prev) => ({
+            ...prev,
+            title: migrated.manifest.songSetup.title || migrated.sessionName,
+          }));
+          setRecentSessionsList(listRecentCloudSessions());
+          setSaveModalMode(null);
+          showGlobalSaveToastMsg(`Saved "${migrated.sessionName}" -> ${migrated.folderPath}`);
+        }}
+      />
+
+      <VirtualFolderInspectorModal
+        open={folderInspectorOpen}
+        record={activeSessionRecord}
+        onClose={() => setFolderInspectorOpen(false)}
+        onDeleteAiDataTest={async () => {
+          if (activeSessionRecord.mode !== 'saved') return;
+          const updated = await deleteAiDataInCloudSession(activeSessionRecord.sessionId);
+          setActiveSessionRecord(updated);
+          showGlobalSaveToastMsg('Deleted AI Data/ in virtual folder. Song Setup, Lyrics, and DAW preserved.');
+        }}
+        onDownloadAisong={() => {
+          const json = JSON.stringify(activeSessionRecord.manifest, null, 2);
+          void saveBlobToDevice(
+            new Blob([json], { type: 'application/json' }),
+            activeSessionRecord.manifest.manifestFilename,
+            'application/json'
+          );
+        }}
+      />
+
+      <SessionPrefsModal
+        open={prefsModalOpen}
+        defaultSaveRoot={lastSaveRootPref}
+        autoSaveEnabled={autoSaveEnabled}
+        onClose={() => setPrefsModalOpen(false)}
+        onSavePrefs={({ lastSaveRoot, autoSaveEnabled: nextAuto }) => {
+          const saved = updateSessionPreferences({ lastSaveRoot, autoSaveEnabled: nextAuto });
+          setLastSaveRootPref(saved.lastSaveRoot);
+          setAutoSaveEnabled(saved.autoSaveEnabled);
+          showGlobalSaveToastMsg(`Preferences saved (Root: ${saved.lastSaveRoot})`);
+        }}
+      />
+
+      <ShortcutsHelpModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} />
+
+      <GlobalSaveToastBanner message={globalSaveToast} />
     </div>
   );
 }

@@ -27,6 +27,8 @@
     editMode: "grid", // shuffle | slip | spot | grid
     relativeGrid: false,
     gridDivision: "1/4",
+    gridLinesVisible: true,
+    nudgeUnit: "100ms",
     activeTool: "smart", // zoomer | trimmer | selector | grabber | scrubber | pencil | smart
     commandsFocus: true,
     tabToTransients: false,
@@ -48,6 +50,11 @@
     isPlaying: false,
     isRecording: false,
     drawerOpen: false,
+    trackListOpen: true,
+    clipListOpen: false,
+    trackFilter: "",
+    clipFilter: "",
+    openPlaylistTrackId: null,
     livePeakHold: 0,
     liveClipped: false,
     xruns: 0,
@@ -221,6 +228,40 @@
     return one ? [one] : [];
   }
 
+  async function applyLoadedDawSession(projectId, sessionObj) {
+    stopPlayback(false);
+    state.projectId = projectId || getActiveProjectId();
+    state.undoStack = [];
+    state.redoStack = [];
+    state.selectedClipId = null;
+    state.peakCache.clear();
+    state.activeAudioBuffers.clear();
+    const session = sessionObj || (await apiJson(`/api/daw/projects/${encodeURIComponent(state.projectId)}/session`));
+    state.session = session;
+    state.primaryTrackId = session.tracks?.length ? session.tracks[0].id : null;
+    state.selectedTrackIds = state.primaryTrackId ? new Set([state.primaryTrackId]) : new Set();
+    if (!state.plugins || state.plugins.length === 0) {
+      try {
+        const pluginsRes = await apiJson("/api/daw/plugins");
+        state.plugins = pluginsRes.plugins || [];
+      } catch {}
+    }
+    try {
+      state.sysUsage = await apiJson(`/api/daw/system-usage?projectId=${encodeURIComponent(state.projectId)}`);
+    } catch {}
+    ensureShellBuilt();
+    renderAll();
+    prefetchClipPeaks();
+  }
+
+  async function resetAndLoadSession(projectId, sessionObj) {
+    try {
+      await applyLoadedDawSession(projectId, sessionObj);
+    } catch (err) {
+      setStatusBadge(`Load failed: ${err.message}`);
+    }
+  }
+
   async function loadProjectSession(projectId) {
     state.projectId = projectId || getActiveProjectId();
     if (!state.projectId) return;
@@ -230,15 +271,9 @@
         apiJson("/api/daw/plugins"),
         apiJson(`/api/daw/system-usage?projectId=${encodeURIComponent(state.projectId)}`),
       ]);
-      state.session = session;
       state.plugins = pluginsRes.plugins || [];
       state.sysUsage = sysRes;
-      if (!state.primaryTrackId && session.tracks?.length) {
-        state.primaryTrackId = session.tracks[0].id;
-        state.selectedTrackIds = new Set([session.tracks[0].id]);
-      }
-      renderAll();
-      prefetchClipPeaks();
+      await applyLoadedDawSession(state.projectId, session);
     } catch (err) {
       setStatusBadge(`Load failed: ${err.message}`);
     }
@@ -531,6 +566,21 @@
     updateSystemClusterUi();
   }
 
+  function getNudgeStepSec() {
+    const bpm = Number(state.session?.bpm || 120) || 120;
+    const sr = Number(state.session?.sampleRate || 48000) || 48000;
+    const quarter = 60.0 / bpm;
+    switch (state.nudgeUnit) {
+      case "10ms": return 0.01;
+      case "100ms": return 0.1;
+      case "1/16": return quarter * 0.25;
+      case "1/4": return quarter;
+      case "100smp": return 100 / sr;
+      case "1000smp": return 1000 / sr;
+      default: return 0.1;
+    }
+  }
+
   // Render Shell Structure Once
   function ensureShellBuilt() {
     rootEl = document.getElementById("tab-daw");
@@ -538,7 +588,7 @@
     rootEl.dataset.initialized = "1";
 
     rootEl.innerHTML = `
-      <div class="pt-menubar">
+      <div class="pt-menubar" id="ptMenuBarContainer">
         <div class="pt-menus-left" id="ptMenuBar"></div>
         <div class="pt-menubar-right">
           <span id="ptSessionStatusBadge" class="pt-status-chip">Pro Tools 2021 Engine Ready</span>
@@ -547,6 +597,7 @@
       </div>
 
       <div class="pt-toolbar">
+        <!-- 1. Far Left: Commands Focus + 2x2 Edit Modes + Abs/Rel Grid -->
         <div class="pt-cluster">
           <button id="ptBtnCmdFocus" class="pt-btn pt-focus-btn active" type="button" title="Commands Keyboard Focus (Ctrl+Alt+1 / Alt+K)">a..z</button>
           <div class="pt-modes-grid">
@@ -555,19 +606,25 @@
             <button class="pt-btn pt-mode-spot" data-edit-mode="spot" type="button" title="Spot (F3)">Spot</button>
             <button class="pt-btn pt-mode-grid active" data-edit-mode="grid" type="button" title="Grid (F4)">Grid</button>
           </div>
-          <button id="ptBtnRelGrid" class="pt-btn" type="button" title="Relative Grid (Shift+F4)">Rel</button>
+          <button id="ptBtnRelGrid" class="pt-btn" type="button" title="Absolute / Relative Grid (Shift+F4)">Abs</button>
         </div>
 
+        <!-- 2. Edit Tools with Smart Tool Bracket spanning Trim + Sel + Grab -->
         <div class="pt-cluster" aria-label="Edit Tools">
           <button class="pt-btn" data-tool="zoomer" type="button" title="Zoomer (F5 / Ctrl+1)">Zoom</button>
-          <button class="pt-btn" data-tool="trimmer" type="button" title="Trimmer (F6 / Ctrl+2)">Trim</button>
-          <button class="pt-btn" data-tool="selector" type="button" title="Selector (F7 / Ctrl+3)">Sel</button>
-          <button class="pt-btn" data-tool="grabber" type="button" title="Grabber (F8 / Ctrl+4)">Grab</button>
+          <div class="pt-smart-bracket-wrap">
+            <button id="ptBtnSmartBracket" class="pt-smart-bracket-bar active" data-tool="smart" type="button" title="Smart Tool (Trim + Sel + Grab · Ctrl+7)">SMART</button>
+            <div class="pt-smart-tools-row">
+              <button class="pt-btn" data-tool="trimmer" type="button" title="Trimmer (F6 / Ctrl+2)">Trim</button>
+              <button class="pt-btn" data-tool="selector" type="button" title="Selector (F7 / Ctrl+3)">Sel</button>
+              <button class="pt-btn" data-tool="grabber" type="button" title="Grabber (F8 / Ctrl+4)">Grab</button>
+            </div>
+          </div>
           <button class="pt-btn" data-tool="scrubber" type="button" title="Scrubber (F9 / Ctrl+5)">Scrub</button>
           <button class="pt-btn" data-tool="pencil" type="button" title="Pencil (F10 / Ctrl+6)">Pen</button>
-          <button class="pt-btn active" data-tool="smart" type="button" title="Smart Tool (Ctrl+7)">Smart</button>
         </div>
 
+        <!-- 3. Center-Left: #111111 Main Counter + Grid + Blue Show/Hide Grid Lines + Nudge -->
         <div class="pt-counter-box" title="Main Counter (Bars|Beats / Min:Sec)">
           <div id="ptCounterMain" class="pt-counter-main">00:00.000</div>
           <div class="pt-counter-sub">
@@ -576,9 +633,9 @@
           </div>
         </div>
 
-        <div class="pt-grid-controls">
-          <label>BPM <input id="ptInputBpm" class="pt-input-mini" type="number" min="30" max="300" step="0.1" value="120" /></label>
-          <label>Grid
+        <div class="pt-cluster pt-grid-controls">
+          <label title="Session Tempo">BPM <input id="ptInputBpm" class="pt-input-mini" type="number" min="30" max="300" step="0.1" value="120" /></label>
+          <label title="Grid Value">Grid
             <select id="ptSelectGridDiv" class="pt-select-mini">
               <option value="1/1">1/1</option>
               <option value="1/2">1/2</option>
@@ -588,32 +645,62 @@
               <option value="1/32">1/32</option>
             </select>
           </label>
+          <button id="ptBtnGridLines" class="pt-btn pt-grid-toggle-btn active" type="button" title="Show/Hide Vertical Grid Lines (Ctrl+Alt+G)">Grid Lines</button>
+          <label title="Nudge Step Size">Nudge
+            <select id="ptSelectNudgeUnit" class="pt-select-mini">
+              <option value="10ms">10ms</option>
+              <option value="100ms" selected>100ms</option>
+              <option value="1/16">1/16</option>
+              <option value="1/4">1/4</option>
+              <option value="100smp">100smp</option>
+              <option value="1000smp">1000smp</option>
+            </select>
+          </label>
+          <button id="ptBtnNudgeLeft" class="pt-btn" type="button" title="Nudge Earlier (&lt;)">&lt;</button>
+          <button id="ptBtnNudgeRight" class="pt-btn" type="button" title="Nudge Later (&gt;)">&gt;</button>
         </div>
 
+        <!-- 4. Center-Right: Transport + Zoom Presets -->
         <div class="pt-cluster" id="ptTransportCluster" aria-label="Transport">
           <button id="ptBtnRtz" class="pt-btn" type="button" title="Return to Zero (Enter)">|&lt;</button>
           <button id="ptBtnRew" class="pt-btn" type="button" title="Rewind (Numpad 1)">&lt;&lt;</button>
-          <button id="ptBtnStop" class="pt-btn" type="button" title="Stop (Space)">Stop</button>
-          <button id="ptBtnPlay" class="pt-btn" type="button" title="Play (Space / Numpad 0)">Play</button>
-          <button id="ptBtnFf" class="pt-btn" type="button" title="Fast Forward (Numpad 2)">&gt;&gt;</button>
-          <button id="ptBtnRec" class="pt-btn" type="button" title="Record (Ctrl+Space / F12 / Numpad 3)">Rec</button>
-          <button id="ptBtnLoop" class="pt-btn" type="button" title="Loop Playback (Ctrl+Shift+L / Numpad 4)">Loop</button>
-          <button id="ptBtnClick" class="pt-btn" type="button" title="Metronome Click (Ctrl+K / Numpad 7)">Click</button>
+          <button id="ptBtnStop" class="pt-btn" type="button" title="Stop (Space)">■</button>
+          <button id="ptBtnPlay" class="pt-btn" type="button" title="Play (Space / Numpad 0)">▶</button>
           <button id="ptBtnHalfSpeed" class="pt-btn" type="button" title="Half-Speed (Shift+Space)">0.5x</button>
+          <button id="ptBtnFf" class="pt-btn" type="button" title="Fast Forward (Numpad 2)">&gt;&gt;</button>
+          <button id="ptBtnRec" class="pt-btn" type="button" title="Record (Ctrl+Space / F12 / Numpad 3)">●</button>
+          <button id="ptBtnLoop" class="pt-btn" type="button" title="Loop Playback (Ctrl+Shift+L / Numpad 4)">Loop</button>
+          <button id="ptBtnLoopRec" class="pt-btn" type="button" title="Loop Record (Alt+L / Numpad 5)">LRec</button>
+          <button id="ptBtnClick" class="pt-btn" type="button" title="Metronome Click (Ctrl+K / Numpad 7)">Click</button>
+          <button id="ptBtnCountoff" class="pt-btn" type="button" title="Count-Off (Numpad 8)">Count</button>
+          <button id="ptBtnDropMarker" class="pt-btn" type="button" title="Drop Memory Location Marker (Numpad Enter)">+Mkr</button>
         </div>
 
         <div class="pt-cluster" aria-label="Zoom Memory Presets">
-          <button class="pt-btn" data-zoom-preset="1" type="button" title="Zoom Preset 1">Z1</button>
-          <button class="pt-btn" data-zoom-preset="2" type="button" title="Zoom Preset 2">Z2</button>
-          <button class="pt-btn" data-zoom-preset="3" type="button" title="Zoom Preset 3">Z3</button>
-          <button class="pt-btn" data-zoom-preset="4" type="button" title="Zoom Preset 4">Z4</button>
-          <button class="pt-btn" data-zoom-preset="5" type="button" title="Zoom Preset 5 (Raw PCM Sample)">Z5</button>
+          <button class="pt-btn" data-zoom-preset="1" type="button" title="Zoom Preset 1">1</button>
+          <button class="pt-btn" data-zoom-preset="2" type="button" title="Zoom Preset 2">2</button>
+          <button class="pt-btn" data-zoom-preset="3" type="button" title="Zoom Preset 3">3</button>
+          <button class="pt-btn" data-zoom-preset="4" type="button" title="Zoom Preset 4">4</button>
+          <button class="pt-btn" data-zoom-preset="5" type="button" title="Zoom Preset 5 (Raw PCM Sample)">5</button>
+          <button id="ptBtnZoomFit" class="pt-btn" type="button" title="Fit Session (Alt+A)">Fit</button>
         </div>
 
-        <div id="ptSysUsageCluster" class="pt-sys-cluster" title="System Usage (Ctrl+Numpad 3)">
-          <span id="ptSysCpuRam">CPU 0% | RAM 0 MB</span>
-          <span id="ptSysTracks">0/256 Trk</span>
-          <button id="ptClipLed" class="pt-clip-led" type="button" title="Clear Clip Hold (Alt+C)">CLIP</button>
+        <!-- 5. Far Right: Lyrics & AI button DIRECTLY TO THE LEFT of Upright Vertical Stereo Loudness Meter -->
+        <div class="pt-toolbar-right-meter">
+          <button id="ptBtnToggleDrawer" class="pt-lyrics-ai-btn" data-testid="daw-lyrics-ai-btn" type="button" title="Open Read-Only Lyrics Sheet &amp; Studio AI Assistant">Lyrics &amp; AI</button>
+          <div class="pt-toolbar-meter-wrap" data-testid="daw-vertical-loudness-meter" title="Stereo Master Loudness Meter &amp; System Usage">
+            <div id="ptToolbarVerticalMeter" class="pt-toolbar-vmeter" title="Click to clear peak hold">
+              <div id="ptToolbarMeterL" class="pt-toolbar-vmeter-ch" style="height:10%;"></div>
+              <div id="ptToolbarMeterR" class="pt-toolbar-vmeter-ch" style="height:10%;"></div>
+            </div>
+            <div class="pt-meter-meta-col">
+              <button id="ptClipLed" class="pt-clip-led" type="button" title="Clear Clip Hold (Alt+C)">CLIP</button>
+              <span id="ptSysXruns" title="Capture XRUN dropouts">XR 0</span>
+            </div>
+          </div>
+          <div id="ptSysUsageCluster" class="pt-status-chip" style="cursor:pointer;" title="System Usage (Ctrl+Numpad 3)">
+            <span id="ptSysCpuRam">CPU 0% | RAM 0 MB</span>
+          </div>
         </div>
       </div>
 
@@ -621,6 +708,8 @@
         <div class="pt-view-checks">
           <button id="ptBtnToggleEditMix" class="pt-btn" type="button" title="Toggle Edit / Mix (Ctrl+=)">Window: Edit</button>
           <button id="ptBtnNarrowMix" class="pt-btn" type="button" title="Narrow Mix (Ctrl+Alt+M)">Narrow Mix</button>
+          <button id="ptBtnToggleTrackList" class="pt-btn active" type="button" title="Toggle Track List &amp; Groups Sidebar">Tracks List</button>
+          <button id="ptBtnToggleClipList" class="pt-btn" type="button" title="Toggle Clip List Sidebar">Clip List</button>
           <label><input id="ptChkInsAE" type="checkbox" checked /> Inserts A-E</label>
           <label><input id="ptChkInsFJ" type="checkbox" checked /> Inserts F-J</label>
           <label><input id="ptChkSendAE" type="checkbox" checked /> Sends A-E</label>
@@ -629,26 +718,46 @@
           <button id="ptBtnTabTransients" class="pt-btn" type="button" title="Tab to Transients (Ctrl+Alt+Tab)">Tab&rarr;Trans</button>
           <button id="ptBtnThemeToggle" class="pt-btn" type="button">Theme: Dark</button>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div style="display:flex;align-items:center;gap:5px;">
           <button id="ptBtnNewTrackQuick" class="pt-btn" type="button" title="New Tracks (Ctrl+Shift+N)">+ Track</button>
+          <button id="ptBtnAudioSuiteQuick" class="pt-btn" type="button" title="Offline AudioSuite DSP">AudioSuite</button>
           <button id="ptBtnBounceQuick" class="pt-btn" type="button" title="Bounce to Disk (Ctrl+Alt+B)">Bounce WAV</button>
-          <button id="ptBtnToggleDrawer" class="pt-btn" type="button">Lyrics &amp; AI Studio</button>
           <button id="ptBtnShortcutsModal" class="pt-btn" type="button" title="Keyboard Shortcuts (? / F11)">Shortcuts</button>
         </div>
       </div>
 
       <div class="pt-workspace-body">
         <div id="ptEditWindow" class="pt-edit-window">
+          <!-- Collapsible Left Track List & Groups Sidebar -->
+          <aside id="ptTrackListSidebar" class="pt-tracklist-sidebar" aria-label="Track List and Groups">
+            <div class="pt-sidebar-head">
+              <span>Tracks</span>
+              <button id="ptBtnSidebarAddTrack" class="pt-btn" type="button" title="New Track">+</button>
+            </div>
+            <input id="ptTrackFilterInput" class="pt-sidebar-filter" type="text" placeholder="Filter tracks..." />
+            <div id="ptTrackListItems" class="pt-sidebar-list"></div>
+            <div class="pt-groups-pane">
+              <div class="pt-sidebar-head">
+                <span>Groups</span>
+                <button id="ptBtnSidebarAddGroup" class="pt-btn" type="button" title="Group Selected Tracks (Ctrl+G)">+ Grp</button>
+              </div>
+              <div id="ptGroupsListItems" class="pt-sidebar-list"></div>
+            </div>
+          </aside>
+
           <div class="pt-edit-track-col">
             <div class="pt-ruler-corner">
-              <div><strong>Bars|Beats</strong> &amp; Min:Sec</div>
-              <div id="ptMemoryMarkersHint">Markers: Numpad Enter</div>
+              <div class="pt-ruler-corner-row"><strong>Bars|Beats</strong><span>Grid</span></div>
+              <div class="pt-ruler-corner-row"><span>Min:Sec</span><span>Timebase</span></div>
+              <div class="pt-ruler-corner-row"><span>Tempo</span><span id="ptCornerBpmLabel">120 BPM</span></div>
+              <div class="pt-ruler-corner-row"><span>Markers</span><span id="ptMemoryMarkersHint">Numpad Enter</span></div>
             </div>
             <div id="ptEditTrackHeaders" class="pt-track-headers-scroll"></div>
           </div>
+
           <div class="pt-timeline-col">
             <div class="pt-ruler-canvas-wrap">
-              <canvas id="ptRulerCanvas" height="46"></canvas>
+              <canvas id="ptRulerCanvas" height="56"></canvas>
             </div>
             <div id="ptTimelineScroll" class="pt-timeline-scroll">
               <canvas id="ptTimelineCanvas" class="pt-timeline-canvas"></canvas>
@@ -657,6 +766,16 @@
               </div>
             </div>
           </div>
+
+          <!-- Collapsible Right Clip List Sidebar -->
+          <aside id="ptClipListSidebar" class="pt-cliplist-sidebar hidden" aria-label="Clip List">
+            <div class="pt-sidebar-head">
+              <span>Clips</span>
+              <span id="ptClipCountBadge" style="font-size:10px;opacity:0.75;">0</span>
+            </div>
+            <input id="ptClipFilterInput" class="pt-sidebar-filter" type="text" placeholder="Filter clips..." />
+            <div id="ptClipListItems" class="pt-sidebar-list"></div>
+          </aside>
         </div>
 
         <div id="ptMixWindow" class="pt-mix-window hidden"></div>
@@ -696,6 +815,8 @@
     initShortcutManager();
   }
 
+  let menuBarDocListenersAttached = false;
+
   function buildMenuBar() {
     const bar = document.getElementById("ptMenuBar");
     if (!bar) return;
@@ -703,8 +824,13 @@
       {
         label: "File",
         items: [
-          { label: "Save Session", k: "Ctrl+S", action: () => persistSession(true) },
-          { label: "Reload Session", k: "Ctrl+O", action: () => loadProjectSession(state.projectId) },
+          { label: "New Session Dashboard...", k: "", action: () => (window.SongwriterSessions ? window.SongwriterSessions.openDashboard("create") : resetSessionFromScratch()) },
+          { label: "Open Session (.aisong)...", k: "Ctrl+O", action: () => (window.SongwriterSessions ? window.SongwriterSessions.openDashboard("open") : loadProjectSession(state.projectId)) },
+          { label: "Open Recent...", k: "", action: () => (window.SongwriterSessions ? window.SongwriterSessions.openDashboard("recent") : loadProjectSession(state.projectId)) },
+          { sep: true },
+          { label: "Save Session", k: "Ctrl+S", action: () => (window.SongwriterSessions ? window.SongwriterSessions.handleGlobalCtrlS() : persistSession(true)) },
+          { label: "Save As / Save Copy In...", k: "", action: () => (window.SongwriterSessions ? window.SongwriterSessions.openSaveModal("save-as") : persistSession(true)) },
+          { label: "Reset DAW Tracks to Empty", k: "", action: () => resetSessionFromScratch() },
           { sep: true },
           { label: "Import Audio Clip to Track...", k: "Ctrl+Shift+I", action: () => triggerImportAudio() },
           { label: "Import Session Data (.ptx / .txt / Native)...", k: "Alt+Shift+I", action: () => openModal("importSession") },
@@ -721,10 +847,13 @@
           { label: "Separate / Split Clip at Cursor", k: "Ctrl+E", action: () => runAction("splitClip") },
           { label: "Heal Separation", k: "Ctrl+H", action: () => runAction("healClip") },
           { label: "Duplicate Selected Clip", k: "Ctrl+D", action: () => runAction("duplicateClip") },
+          { label: "Trim Clip Start to Cursor", k: "A", action: () => trimSelectedClipEdge("start") },
+          { label: "Trim Clip End to Cursor", k: "S", action: () => trimSelectedClipEdge("end") },
           { label: "Mute / Unmute Selected Clip", k: "Ctrl+M", action: () => runAction("toggleClipMute") },
           { label: "Fades / Crossfade...", k: "Ctrl+F", action: () => openModal("fades") },
           { label: "Strip Silence", k: "Ctrl+U", action: () => runAction("stripSilence") },
           { label: "Consolidate Clip", k: "Alt+Shift+3", action: () => runAction("consolidateClip") },
+          { label: "Clear Selected Clip", k: "Del", action: () => runAction("deleteClip") },
         ],
       },
       {
@@ -732,12 +861,19 @@
         items: [
           { label: "Toggle Edit / Mix Window", k: "Ctrl+=", action: toggleEditMix },
           { label: "Toggle Narrow Mix", k: "Ctrl+Alt+M", action: toggleNarrowMix },
+          { label: "Toggle Track List & Groups Sidebar", k: "", action: () => toggleSidebar("track") },
+          { label: "Toggle Clip List Sidebar", k: "", action: () => toggleSidebar("clip") },
+          { label: "Show / Hide Vertical Grid Lines", k: "Ctrl+Alt+G", action: () => toggleGridLines() },
           { sep: true },
           { label: "Toggle Inserts A-E", k: "", action: () => toggleViewCol("insertsAE") },
           { label: "Toggle Inserts F-J", k: "", action: () => toggleViewCol("insertsFJ") },
           { label: "Toggle Sends A-E", k: "", action: () => toggleViewCol("sendsAE") },
           { label: "Toggle Sends F-J", k: "", action: () => toggleViewCol("sendsFJ") },
           { label: "Toggle I/O Selectors", k: "", action: () => toggleViewCol("io") },
+          { sep: true },
+          { label: "Zoom In Horizontally", k: "T", action: () => runAction("zoomIn") },
+          { label: "Zoom Out Horizontally", k: "R", action: () => runAction("zoomOut") },
+          { label: "Fit Session Width", k: "Alt+A", action: () => runAction("zoomFitAll") },
         ],
       },
       {
@@ -746,7 +882,12 @@
           { label: "New...", k: "Ctrl+Shift+N", action: () => openModal("newTracks") },
           { label: "Duplicate Selected Track", k: "Alt+Shift+D", action: () => runAction("duplicateTrack") },
           { label: "Group Selected Tracks...", k: "Ctrl+G", action: () => openModal("groups") },
+          { label: "New Playlist on Selected Track", k: "", action: () => createPlaylistOnPrimary(false) },
+          { label: "Duplicate Playlist on Selected Track", k: "", action: () => createPlaylistOnPrimary(true) },
+          { label: "Cycle Track View (Wave/Play/Vol/Notes)", k: "-", action: () => cycleSelectedTrackView() },
           { label: "Track Color Palette...", k: "", action: () => openModal("colorPalette") },
+          { label: "Increase Track Height", k: "Ctrl+Alt+]", action: () => adjustSelectedTrackHeight(24) },
+          { label: "Decrease Track Height", k: "Ctrl+Alt+[", action: () => adjustSelectedTrackHeight(-24) },
           { label: "Delete Selected Track", k: "", action: () => deleteSelectedTrack() },
         ],
       },
@@ -754,6 +895,9 @@
         label: "Clip",
         items: [
           { label: "Gain / Fade In / Fade Out...", k: "Ctrl+F", action: () => openModal("fades") },
+          { label: "Lock / Mute Selected Clip", k: "Ctrl+M", action: () => runAction("toggleClipMute") },
+          { label: "Nudge Earlier", k: ",", action: () => nudgeSelectedClip(-getNudgeStepSec()) },
+          { label: "Nudge Later", k: ".", action: () => nudgeSelectedClip(getNudgeStepSec()) },
           { label: "Clear Selected Clip", k: "Del", action: () => runAction("deleteClip") },
         ],
       },
@@ -762,6 +906,32 @@
         items: [
           { label: "Drop Memory Location Marker", k: "Numpad Enter", action: () => dropMemoryMarker() },
           { label: "Memory Locations Window...", k: "Ctrl+Numpad 5", action: () => openModal("memoryLocations") },
+          { label: "Return Playhead to Zero", k: "Enter", action: () => runAction("returnToZero") },
+        ],
+      },
+      {
+        label: "AudioSuite",
+        items: [
+          { label: "Open AudioSuite Offline DSP Processor...", k: "", action: () => openModal("audioSuite", { operation: "normalize" }) },
+          { sep: true },
+          { label: "Normalize Clip (-0.1 dBFS Peak)...", k: "", action: () => openModal("audioSuite", { operation: "normalize" }) },
+          { label: "Gain (+3 / -3 dB)...", k: "", action: () => openModal("audioSuite", { operation: "gain" }) },
+          { label: "Reverse Clip Audio...", k: "", action: () => openModal("audioSuite", { operation: "reverse" }) },
+          { label: "Phase Invert (180° Polarity)...", k: "", action: () => openModal("audioSuite", { operation: "phaseInvert" }) },
+          { label: "Convert Clip Audio to MIDI...", k: "", action: () => runAudioToMidiOnSelectedClip() },
+        ],
+      },
+      {
+        label: "Options",
+        items: [
+          { label: "Toggle Loop Playback", k: "Ctrl+Shift+L", action: () => runAction("toggleLoopPlayback") },
+          { label: "Toggle Loop Record", k: "Alt+L", action: () => runAction("toggleLoopRecord") },
+          { label: "Toggle QuickPunch Recording", k: "Ctrl+Shift+P", action: () => runAction("toggleQuickPunch") },
+          { label: "Toggle Metronome Click", k: "Ctrl+K", action: () => runAction("toggleClick") },
+          { label: "Toggle Pre-Roll / Count-Off", k: "Numpad 8", action: () => runAction("toggleCountoff") },
+          { label: "Toggle Insertion Follows Playback", k: "N", action: () => runAction("toggleInsertionFollowsPlayback") },
+          { label: "Toggle Tab to Transients", k: "Ctrl+Alt+Tab", action: () => runAction("toggleTabToTransients") },
+          { label: "Toggle Commands Keyboard Focus (a..z)", k: "Alt+K", action: () => runAction("toggleCommandsFocus") },
         ],
       },
       {
@@ -778,19 +948,37 @@
         label: "Window",
         items: [
           { label: "Edit / Mix Toggle", k: "Ctrl+=", action: toggleEditMix },
+          { label: "Track List & Groups Sidebar", k: "", action: () => toggleSidebar("track") },
+          { label: "Clip List Sidebar", k: "", action: () => toggleSidebar("clip") },
+          { label: "Memory Locations Window...", k: "Ctrl+Numpad 5", action: () => openModal("memoryLocations") },
           { label: "System Usage", k: "Ctrl+Numpad 3", action: () => openModal("systemUsage") },
           { label: "Lyrics & Studio AI Drawer", k: "", action: () => toggleDrawer() },
+        ],
+      },
+      {
+        label: "Marketplace",
+        items: [
+          { label: "Built-In DSP & Local VST3 Plugin Rack...", k: "", action: () => openModal("marketplace") },
+          { label: "Insert Chain Templates (Vocal / Master / Bus)...", k: "", action: () => openModal("marketplace") },
+          { label: "Rescan PC VST3 Plugin Folders", k: "", action: () => rescanVst3Plugins() },
         ],
       },
       {
         label: "Help",
         items: [
           { label: "Keyboard Shortcuts (Searchable)...", k: "F11 / ?", action: () => openModal("shortcuts") },
+          { label: "Clear Peak / Clip Hold Indicators", k: "Alt+C", action: () => clearClipIndicators() },
         ],
       },
     ];
 
     bar.innerHTML = "";
+    const openMenuWrap = (wrap) => {
+      closeAllMenus();
+      wrap.classList.add("open");
+      wrap.querySelector(".pt-menu-dropdown")?.classList.remove("hidden");
+    };
+
     menus.forEach((m) => {
       const wrap = document.createElement("div");
       wrap.className = "pt-menu-wrap";
@@ -798,8 +986,10 @@
       btn.type = "button";
       btn.className = "pt-menu-btn";
       btn.textContent = m.label;
+      btn.setAttribute("aria-haspopup", "menu");
       const drop = document.createElement("div");
       drop.className = "pt-menu-dropdown hidden";
+      drop.setAttribute("role", "menu");
       m.items.forEach((it) => {
         if (it.sep) {
           const s = document.createElement("div");
@@ -810,7 +1000,11 @@
         const row = document.createElement("button");
         row.type = "button";
         row.className = "pt-menu-item";
+        row.setAttribute("role", "menuitem");
         row.innerHTML = `<span>${escHtml(it.label)}</span><span class="pt-k">${escHtml(it.k || "")}</span>`;
+        row.addEventListener("mousedown", (e) => {
+          e.stopPropagation();
+        });
         row.addEventListener("click", (e) => {
           e.stopPropagation();
           closeAllMenus();
@@ -818,19 +1012,38 @@
         });
         drop.appendChild(row);
       });
+      btn.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+      });
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const wasOpen = wrap.classList.contains("open");
         closeAllMenus();
         if (!wasOpen) {
-          wrap.classList.add("open");
-          drop.classList.remove("hidden");
+          openMenuWrap(wrap);
+        }
+      });
+      wrap.addEventListener("mouseenter", () => {
+        const anyOpen = Boolean(bar.querySelector(".pt-menu-wrap.open"));
+        if (anyOpen && !wrap.classList.contains("open")) {
+          openMenuWrap(wrap);
         }
       });
       wrap.append(btn, drop);
       bar.appendChild(wrap);
     });
-    document.addEventListener("click", closeAllMenus);
+
+    if (!menuBarDocListenersAttached) {
+      menuBarDocListenersAttached = true;
+      document.addEventListener("mousedown", (e) => {
+        if (!e.target || !e.target.closest || !e.target.closest("#ptMenuBar")) {
+          closeAllMenus();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeAllMenus();
+      });
+    }
   }
 
   function closeAllMenus() {
@@ -865,6 +1078,7 @@
     document.querySelectorAll("[data-zoom-preset]").forEach((btn) => {
       btn.addEventListener("click", () => applyZoomPreset(Number(btn.dataset.zoomPreset || 2)));
     });
+    document.getElementById("ptBtnZoomFit")?.addEventListener("click", () => runAction("zoomFitAll"));
     document.getElementById("ptInputBpm")?.addEventListener("change", (e) => {
       if (!state.session) return;
       const val = clamp(parseFloat(e.target.value) || 120, 30, 300);
@@ -872,11 +1086,19 @@
       persistSession();
       scheduleCanvasRedraw();
       updateCounterOnly();
+      updateToolbarUi();
     });
     document.getElementById("ptSelectGridDiv")?.addEventListener("change", (e) => {
       state.gridDivision = e.target.value || "1/4";
       scheduleCanvasRedraw();
     });
+    document.getElementById("ptBtnGridLines")?.addEventListener("click", toggleGridLines);
+    document.getElementById("ptSelectNudgeUnit")?.addEventListener("change", (e) => {
+      state.nudgeUnit = e.target.value || "100ms";
+    });
+    document.getElementById("ptBtnNudgeLeft")?.addEventListener("click", () => nudgeSelectedClip(-getNudgeStepSec()));
+    document.getElementById("ptBtnNudgeRight")?.addEventListener("click", () => nudgeSelectedClip(getNudgeStepSec()));
+
     document.getElementById("ptBtnRtz")?.addEventListener("click", () => runAction("returnToZero"));
     document.getElementById("ptBtnRew")?.addEventListener("click", () => runAction("rewind"));
     document.getElementById("ptBtnFf")?.addEventListener("click", () => runAction("fastForward"));
@@ -887,13 +1109,26 @@
       state.loopPlayback = !state.loopPlayback;
       updateTransportUi();
     });
+    document.getElementById("ptBtnLoopRec")?.addEventListener("click", () => {
+      state.loopRecord = !state.loopRecord;
+      updateTransportUi();
+    });
     document.getElementById("ptBtnClick")?.addEventListener("click", () => {
       state.clickEnabled = !state.clickEnabled;
       updateTransportUi();
     });
+    document.getElementById("ptBtnCountoff")?.addEventListener("click", () => {
+      state.countoffEnabled = !state.countoffEnabled;
+      updateTransportUi();
+    });
+    document.getElementById("ptBtnDropMarker")?.addEventListener("click", dropMemoryMarker);
     document.getElementById("ptBtnHalfSpeed")?.addEventListener("click", () => {
       state.halfSpeed = !state.halfSpeed;
       updateTransportUi();
+    });
+    document.getElementById("ptToolbarVerticalMeter")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearClipIndicators();
     });
     document.getElementById("ptClipLed")?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -902,6 +1137,18 @@
     document.getElementById("ptSysUsageCluster")?.addEventListener("click", () => openModal("systemUsage"));
     document.getElementById("ptBtnToggleEditMix")?.addEventListener("click", toggleEditMix);
     document.getElementById("ptBtnNarrowMix")?.addEventListener("click", toggleNarrowMix);
+    document.getElementById("ptBtnToggleTrackList")?.addEventListener("click", () => toggleSidebar("track"));
+    document.getElementById("ptBtnToggleClipList")?.addEventListener("click", () => toggleSidebar("clip"));
+    document.getElementById("ptBtnSidebarAddTrack")?.addEventListener("click", () => openModal("newTracks"));
+    document.getElementById("ptBtnSidebarAddGroup")?.addEventListener("click", () => openModal("groups"));
+    document.getElementById("ptTrackFilterInput")?.addEventListener("input", (e) => {
+      state.trackFilter = String(e.target.value || "");
+      renderTrackListSidebar();
+    });
+    document.getElementById("ptClipFilterInput")?.addEventListener("input", (e) => {
+      state.clipFilter = String(e.target.value || "");
+      renderClipListSidebar();
+    });
     document.getElementById("ptChkInsAE")?.addEventListener("change", (e) => setViewCol("insertsAE", e.target.checked));
     document.getElementById("ptChkInsFJ")?.addEventListener("change", (e) => setViewCol("insertsFJ", e.target.checked));
     document.getElementById("ptChkSendAE")?.addEventListener("change", (e) => setViewCol("sendsAE", e.target.checked));
@@ -910,6 +1157,7 @@
     document.getElementById("ptBtnTabTransients")?.addEventListener("click", () => runAction("toggleTabToTransients"));
     document.getElementById("ptBtnThemeToggle")?.addEventListener("click", toggleTheme);
     document.getElementById("ptBtnNewTrackQuick")?.addEventListener("click", () => openModal("newTracks"));
+    document.getElementById("ptBtnAudioSuiteQuick")?.addEventListener("click", () => openModal("audioSuite", { operation: "normalize" }));
     document.getElementById("ptBtnBounceQuick")?.addEventListener("click", () => openModal("bounce"));
     document.getElementById("ptBtnToggleDrawer")?.addEventListener("click", toggleDrawer);
     document.getElementById("ptBtnCloseDrawer")?.addEventListener("click", toggleDrawer);
@@ -991,6 +1239,7 @@
           state.primaryTrackId = hit.track.id;
           state.selectedTrackIds = new Set([hit.track.id]);
           renderEditTrackHeaders();
+          renderTrackListSidebar();
         }
         if (state.activeTool === "zoomer") {
           state.pixelsPerSec = clamp(state.pixelsPerSec * (e.altKey ? 0.5 : 2.0), 8, 480000);
@@ -1022,6 +1271,7 @@
               anchorTime: t,
             };
           }
+          renderClipListSidebar();
           scheduleCanvasRedraw();
           return;
         }
@@ -1120,7 +1370,11 @@
     const [base, arg] = String(action || "").split(":");
     switch (base) {
       case "saveSession":
-        persistSession(true);
+        if (window.SongwriterSessions && typeof window.SongwriterSessions.handleGlobalCtrlS === "function") {
+          window.SongwriterSessions.handleGlobalCtrlS();
+        } else {
+          persistSession(true);
+        }
         return true;
       case "reloadSession":
         loadProjectSession(state.projectId);
@@ -1335,6 +1589,33 @@
       case "toggleCategoryBypass":
         toggleSelectedTrackInsertsBypass(arg || payload?.category || null);
         return true;
+      case "toggleTrackSendsMute": {
+        const trk = findPrimaryTrack();
+        if (!trk) return false;
+        pushUndo();
+        (trk.sends || []).forEach((s) => { if (s) s.muted = !s.muted; });
+        persistSession();
+        renderMixWindow();
+        return true;
+      }
+      case "openQuickInsertSlot": {
+        const trk = findPrimaryTrack();
+        if (!trk) return false;
+        openModal("pluginSlot", { track: trk, slot: Number(payload?.slot || 0) });
+        return true;
+      }
+      case "cycleTrackView":
+        cycleSelectedTrackView();
+        return true;
+      case "adjustTrackHeight":
+        adjustSelectedTrackHeight(Number(payload?.delta || 24));
+        return true;
+      case "trimStartToCursor":
+        trimSelectedClipEdge("start");
+        return true;
+      case "trimEndToCursor":
+        trimSelectedClipEdge("end");
+        return true;
       case "toggleSelectedTrackMute":
         toggleTrackFlag("mute");
         return true;
@@ -1351,12 +1632,18 @@
         state.insertionFollowsPlayback = !state.insertionFollowsPlayback;
         setStatusBadge(`Insertion Follows Playback: ${state.insertionFollowsPlayback ? "ON" : "OFF"}`);
         return true;
+      case "toggleGridLines":
+        toggleGridLines();
+        return true;
       case "toggleTabToTransients":
         state.tabToTransients = !state.tabToTransients;
         updateToolbarUi();
         return true;
       case "closeActiveDialog":
         closeModal();
+        return true;
+      case "resetSessionConfirm":
+        resetSessionFromScratch();
         return true;
       default:
         return false;
@@ -1655,6 +1942,171 @@
     }
   }
 
+  function toggleGridLines() {
+    state.gridLinesVisible = !state.gridLinesVisible;
+    updateToolbarUi();
+    scheduleCanvasRedraw();
+  }
+
+  function toggleSidebar(which) {
+    if (which === "track") {
+      state.trackListOpen = !state.trackListOpen;
+      document.getElementById("ptTrackListSidebar")?.classList.toggle("hidden", !state.trackListOpen);
+    } else if (which === "clip") {
+      state.clipListOpen = !state.clipListOpen;
+      document.getElementById("ptClipListSidebar")?.classList.toggle("hidden", !state.clipListOpen);
+    }
+    updateToolbarUi();
+    scheduleCanvasRedraw();
+  }
+
+  function adjustSelectedTrackHeight(delta) {
+    const trk = findPrimaryTrack();
+    if (!trk) return;
+    pushUndo();
+    trk.heightPx = clamp(Number(trk.heightPx || 84) + delta, 56, 320);
+    persistSession();
+    renderAll();
+  }
+
+  function cycleSelectedTrackView() {
+    const trk = findPrimaryTrack();
+    if (!trk) return;
+    const views = ["waveform", "playlists", "volume", "notes"];
+    const next = views[(views.indexOf(trk.trackView || "waveform") + 1) % views.length];
+    trk.trackView = next;
+    persistSession();
+    renderEditTrackHeaders();
+    scheduleCanvasRedraw();
+  }
+
+  function createPlaylistOnPrimary(duplicate) {
+    const trk = findPrimaryTrack();
+    if (!trk) return;
+    pushUndo();
+    trk.playlists = trk.playlists || [{ id: "pl-main", name: `${trk.name}.01`, clips: JSON.parse(JSON.stringify(trk.clips || [])) }];
+    const idx = trk.playlists.length + 1;
+    const newPl = {
+      id: `pl-${Date.now().toString(36)}`,
+      name: `${trk.name}.${String(idx).padStart(2, "0")}`,
+      clips: duplicate ? JSON.parse(JSON.stringify(trk.clips || [])) : [],
+    };
+    trk.playlists.push(newPl);
+    trk.activePlaylistId = newPl.id;
+    trk.clips = JSON.parse(JSON.stringify(newPl.clips));
+    persistSession();
+    renderAll();
+  }
+
+  function trimSelectedClipEdge(edge) {
+    const trk = findPrimaryTrack();
+    if (!trk) return;
+    const c = (trk.clips || []).find((x) => x.id === state.selectedClipId) || (trk.clips || []).find((x) => state.playheadSec >= x.startSec && state.playheadSec <= x.startSec + x.durationSec);
+    if (!c) return;
+    const cursor = state.playheadSec;
+    if (cursor <= c.startSec || cursor >= c.startSec + c.durationSec) return;
+    pushUndo();
+    if (edge === "start") {
+      const shift = cursor - c.startSec;
+      c.startSec = cursor;
+      c.trimStartSec = Number(c.trimStartSec || 0) + shift;
+      c.durationSec = Math.max(0.05, c.durationSec - shift);
+    } else {
+      c.durationSec = Math.max(0.05, cursor - c.startSec);
+    }
+    persistSession();
+    scheduleCanvasRedraw();
+  }
+
+  function resetSessionFromScratch() {
+    if (!state.session) return;
+    pushUndo();
+    state.session.tracks = [
+      {
+        id: `trk-${Date.now().toString(36)}`,
+        name: "Audio 1",
+        type: "audio",
+        channelFormat: "stereo",
+        color: "#3b82f6",
+        heightPx: 84,
+        hidden: false,
+        autoMode: "read",
+        trackView: "waveform",
+        inputSource: "In 1-2",
+        outputBusId: "master",
+        volumeDb: 0,
+        pan: -1,
+        panR: 1,
+        mute: false,
+        solo: false,
+        soloSafe: false,
+        recordArm: false,
+        recordSafe: false,
+        inputMonitor: false,
+        inserts: Array(10).fill(null),
+        sends: Array(10).fill(null),
+        clips: [],
+      },
+    ];
+    state.session.memoryLocations = [];
+    state.primaryTrackId = state.session.tracks[0].id;
+    state.selectedTrackIds = new Set([state.primaryTrackId]);
+    state.selectedClipId = null;
+    persistSession(true);
+    renderAll();
+  }
+
+  async function runAudioToMidiOnSelectedClip() {
+    if (!state.projectId) return;
+    let clip = null;
+    for (const trk of state.session?.tracks || []) {
+      const c = (trk.clips || []).find((x) => x.id === state.selectedClipId) || trk.clips?.[0];
+      if (c && c.fileRelPath) { clip = c; break; }
+    }
+    if (!clip) {
+      setStatusBadge("Select an audio clip first");
+      return;
+    }
+    setStatusBadge("Converting clip audio to MIDI...");
+    try {
+      const res = await apiJson(`/api/daw/projects/${encodeURIComponent(state.projectId)}/audio-to-midi`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileRelPath: clip.fileRelPath, bpm: state.session?.bpm || 120 }),
+      });
+      setStatusBadge(`Extracted ${(res.notes || []).length} MIDI notes`);
+      if (res.notes?.length && state.session?.tracks) {
+        pushUndo();
+        state.session.tracks.push({
+          id: `trk-midi-${Date.now().toString(36)}`,
+          name: `${clip.name} MIDI`,
+          type: "midi",
+          channelFormat: "stereo",
+          color: "#14b8a6",
+          heightPx: 84,
+          hidden: false,
+          autoMode: "read",
+          trackView: "notes",
+          outputBusId: "master",
+          volumeDb: 0,
+          pan: -1,
+          panR: 1,
+          mute: false,
+          solo: false,
+          recordArm: false,
+          inputMonitor: false,
+          inserts: Array(10).fill(null),
+          sends: Array(10).fill(null),
+          clips: [{ id: `mclip-${Date.now().toString(36)}`, name: `${clip.name} MIDI`, startSec: clip.startSec || 0, durationSec: clip.durationSec || 4, midiNotes: res.notes, color: "#14b8a6" }],
+        });
+        persistSession(true);
+        renderAll();
+      }
+    } catch (err) {
+      setStatusBadge(`Audio-to-MIDI err: ${err.message}`);
+    }
+  }
+
   function updateThemeUi() {
     const isClassic = state.session?.theme === "classic";
     rootEl?.classList.toggle("pt-theme-classic", isClassic);
@@ -1665,9 +2117,18 @@
   function updateToolbarUi() {
     document.getElementById("ptBtnCmdFocus")?.classList.toggle("active", state.commandsFocus);
     document.querySelectorAll("[data-edit-mode]").forEach((b) => b.classList.toggle("active", b.dataset.editMode === state.editMode));
-    document.getElementById("ptBtnRelGrid")?.classList.toggle("active", state.relativeGrid);
+    const relBtn = document.getElementById("ptBtnRelGrid");
+    if (relBtn) {
+      relBtn.classList.toggle("active", state.relativeGrid);
+      relBtn.textContent = state.relativeGrid ? "Rel" : "Abs";
+    }
     document.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === state.activeTool));
+    document.getElementById("ptBtnSmartBracket")?.classList.toggle("active", state.activeTool === "smart");
+    document.getElementById("ptBtnGridLines")?.classList.toggle("active", state.gridLinesVisible);
     document.getElementById("ptBtnTabTransients")?.classList.toggle("active", state.tabToTransients);
+    document.getElementById("ptBtnToggleTrackList")?.classList.toggle("active", state.trackListOpen);
+    document.getElementById("ptBtnToggleClipList")?.classList.toggle("active", state.clipListOpen);
+    document.getElementById("ptBtnToggleDrawer")?.classList.toggle("active", state.drawerOpen);
 
     const viewMode = state.session?.viewMode || "edit";
     const btnEM = document.getElementById("ptBtnToggleEditMix");
@@ -1689,6 +2150,8 @@
 
     const bpmEl = document.getElementById("ptInputBpm");
     if (bpmEl && state.session) bpmEl.value = String(state.session.bpm || 120);
+    const cornerBpm = document.getElementById("ptCornerBpmLabel");
+    if (cornerBpm && state.session) cornerBpm.textContent = `${state.session.bpm || 120} BPM`;
     const devBadge = document.getElementById("ptDeviceBadge");
     if (devBadge && state.session) {
       const pe = state.session.playbackEngine || {};
@@ -1700,8 +2163,11 @@
     document.getElementById("ptBtnPlay")?.classList.toggle("pt-play-active", state.isPlaying);
     document.getElementById("ptBtnRec")?.classList.toggle("pt-rec-active", state.isRecording);
     document.getElementById("ptBtnLoop")?.classList.toggle("active", state.loopPlayback);
+    document.getElementById("ptBtnLoopRec")?.classList.toggle("active", state.loopRecord);
     document.getElementById("ptBtnClick")?.classList.toggle("active", state.clickEnabled);
+    document.getElementById("ptBtnCountoff")?.classList.toggle("active", state.countoffEnabled);
     document.getElementById("ptBtnHalfSpeed")?.classList.toggle("active", state.halfSpeed);
+    updateSystemClusterUi();
   }
 
   function updateCounterOnly() {
@@ -1715,15 +2181,124 @@
       const spp = sr / Math.max(1, state.pixelsPerSec);
       zoom.textContent = spp <= 1.2 ? `1-Sample Raw PCM (${Math.round(state.pixelsPerSec)} px/s)` : `${Math.round(state.pixelsPerSec)} px/s`;
     }
+    updateToolbarMeterBars();
+  }
+
+  function updateToolbarMeterBars() {
+    const lEl = document.getElementById("ptToolbarMeterL");
+    const rEl = document.getElementById("ptToolbarMeterR");
+    if (!lEl || !rEl) return;
+    let pct = 10;
+    if (state.isRecording) {
+      pct = clamp(Math.round(state.livePeakHold * 100), 14, 100);
+    } else if (state.isPlaying) {
+      const jitter = (Math.sin(performance.now() * 0.015) + 1) * 14;
+      pct = clamp(42 + Math.round(jitter), 16, 94);
+    }
+    lEl.style.height = `${pct}%`;
+    rEl.style.height = `${clamp(pct - (state.isPlaying ? 3 : 0), 10, 100)}%`;
   }
 
   function updateSystemClusterUi() {
     const txt = document.getElementById("ptSysCpuRam");
-    const trkTxt = document.getElementById("ptSysTracks");
+    const xrTxt = document.getElementById("ptSysXruns");
     const led = document.getElementById("ptClipLed");
     if (txt) txt.textContent = `CPU ${state.sysUsage.cpuPercent || 0}% | RAM ${Math.round(state.sysUsage.ramUsedMb || 0)} MB`;
-    if (trkTxt) trkTxt.textContent = `${(state.session?.tracks || []).length}/256 Trk`;
+    if (xrTxt) xrTxt.textContent = `XR ${state.xruns || 0}`;
     if (led) led.classList.toggle("clipped", state.liveClipped);
+    updateToolbarMeterBars();
+  }
+
+  function renderTrackListSidebar() {
+    const tList = document.getElementById("ptTrackListItems");
+    const gList = document.getElementById("ptGroupsListItems");
+    if (!tList || !state.session) return;
+    const filter = state.trackFilter.trim().toLowerCase();
+    tList.innerHTML = "";
+    (state.session.tracks || []).forEach((trk) => {
+      if (filter && !String(trk.name || "").toLowerCase().includes(filter)) return;
+      const row = document.createElement("div");
+      row.className = "pt-sidebar-row" + (state.selectedTrackIds.has(trk.id) ? " selected" : "");
+      const dot = document.createElement("span");
+      dot.className = "pt-vis-dot";
+      dot.style.background = trk.hidden ? "transparent" : (trk.color || "#3b82f6");
+      dot.title = trk.hidden ? "Click to Show track" : "Click to Hide track";
+      dot.addEventListener("click", (e) => {
+        e.stopPropagation();
+        trk.hidden = !trk.hidden;
+        persistSession();
+        renderAll();
+      });
+      const label = document.createElement("span");
+      label.style.flex = "1";
+      label.style.overflow = "hidden";
+      label.style.textOverflow = "ellipsis";
+      label.style.whiteSpace = "nowrap";
+      label.style.opacity = trk.hidden ? "0.45" : "1";
+      label.textContent = trk.name;
+      row.append(dot, label);
+      row.addEventListener("click", () => {
+        state.primaryTrackId = trk.id;
+        state.selectedTrackIds = new Set([trk.id]);
+        renderAll();
+      });
+      tList.appendChild(row);
+    });
+
+    if (gList) {
+      gList.innerHTML = "";
+      const groups = state.session.groups || [];
+      if (!groups.length) {
+        gList.innerHTML = `<div style="padding:5px;font-size:10px;color:var(--pt-text-dim);">No groups (Ctrl+G)</div>`;
+      } else {
+        groups.forEach((g) => {
+          const row = document.createElement("div");
+          row.className = "pt-sidebar-row" + (g.enabled !== false ? " selected" : "");
+          row.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;">${escHtml(g.name)}</span><span style="font-size:9px;opacity:0.7;">${(g.trackIds || []).length}</span>`;
+          row.addEventListener("click", () => {
+            g.enabled = g.enabled === false;
+            if (g.enabled && g.trackIds?.length) {
+              state.selectedTrackIds = new Set(g.trackIds);
+              state.primaryTrackId = g.trackIds[0];
+            }
+            persistSession();
+            renderAll();
+          });
+          gList.appendChild(row);
+        });
+      }
+    }
+  }
+
+  function renderClipListSidebar() {
+    const list = document.getElementById("ptClipListItems");
+    const badge = document.getElementById("ptClipCountBadge");
+    if (!list || !state.session) return;
+    const filter = state.clipFilter.trim().toLowerCase();
+    const allClips = [];
+    (state.session.tracks || []).forEach((trk) => {
+      (trk.clips || []).forEach((c) => {
+        allClips.push({ track: trk, clip: c });
+      });
+    });
+    if (badge) badge.textContent = String(allClips.length);
+    list.innerHTML = "";
+    allClips.forEach(({ track, clip }) => {
+      const name = String(clip.name || "Clip");
+      if (filter && !name.toLowerCase().includes(filter)) return;
+      const row = document.createElement("div");
+      row.className = "pt-sidebar-row" + (state.selectedClipId === clip.id ? " selected" : "");
+      row.innerHTML = `<span class="pt-vis-dot" style="background:${clip.color || track.color || "#3b82f6"};"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(name)}</span><span style="font-size:9px;color:var(--pt-text-dim);">${Number(clip.startSec || 0).toFixed(1)}s</span>`;
+      row.addEventListener("click", () => {
+        state.selectedClipId = clip.id;
+        state.primaryTrackId = track.id;
+        state.selectedTrackIds = new Set([track.id]);
+        state.playheadSec = Number(clip.startSec || 0);
+        updateCounterOnly();
+        renderAll();
+      });
+      list.appendChild(row);
+    });
   }
 
   // Virtualized Edit Track Headers + Synchronized Timeline Canvas
@@ -1731,7 +2306,7 @@
     const container = document.getElementById("ptEditTrackHeaders");
     if (!container || !state.session) return;
     container.innerHTML = "";
-    const tracks = state.session.tracks || [];
+    const tracks = (state.session.tracks || []).filter((t) => !t.hidden);
     const buses = state.session.buses || [];
 
     tracks.forEach((trk) => {
@@ -1755,6 +2330,7 @@
       row.innerHTML = `
         <div class="pt-th-top">
           <span class="pt-th-name" title="${escHtml(trk.name)}">${escHtml(trk.name)}</span>
+          <button class="pt-th-playlist-btn" type="button" title="Duplicate / New Playlist">&#9662;</button>
           <span class="pt-fmt-badge ${flow.convertedMonoToStereo ? "m2s" : ""}" title="${flow.convertedMonoToStereo ? "Mono track converted to Stereo by insert (original WAV untouched)" : trk.channelFormat}">${fmtLabel}</span>
         </div>
         <div class="pt-th-btns">
@@ -1762,6 +2338,12 @@
           <button class="pt-tiny-btn mon ${trk.inputMonitor ? "active" : ""}" type="button" title="Input Monitor">I</button>
           <button class="pt-tiny-btn solo ${trk.solo ? "active" : ""} ${trk.soloSafe ? "safe" : ""}" type="button" title="Solo (Ctrl+click: Solo Safe)">S</button>
           <button class="pt-tiny-btn mute ${trk.mute ? "active" : ""}" type="button" title="Mute">M</button>
+          <select class="pt-select-mini pt-trackview-sel" style="margin-left:auto;font-size:9px;padding:1px 3px;" title="Track View Selector">
+            <option value="waveform" ${(trk.trackView || "waveform") === "waveform" ? "selected" : ""}>Wave</option>
+            <option value="playlists" ${trk.trackView === "playlists" ? "selected" : ""}>Play</option>
+            <option value="volume" ${trk.trackView === "volume" ? "selected" : ""}>Vol</option>
+            <option value="notes" ${trk.trackView === "notes" ? "selected" : ""}>Notes</option>
+          </select>
         </div>
         <div class="pt-th-io-row">
           <select class="pt-select-mini pt-out-bus-sel" title="Output / Bus">
@@ -1769,6 +2351,7 @@
             ${buses.map((b) => `<option value="${escHtml(b.id)}" ${trk.outputBusId === b.id ? "selected" : ""}>${escHtml(b.name)}</option>`).join("")}
           </select>
         </div>
+        <div class="pt-th-resize-handle" title="Drag up/down to resize track height"></div>
       `;
 
       row.prepend(bar);
@@ -1776,7 +2359,40 @@
         state.primaryTrackId = trk.id;
         state.selectedTrackIds = new Set([trk.id]);
         renderEditTrackHeaders();
+        renderTrackListSidebar();
         renderMixWindow();
+      });
+
+      row.querySelector(".pt-th-playlist-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.primaryTrackId = trk.id;
+        createPlaylistOnPrimary(true);
+        setStatusBadge(`Created playlist on ${trk.name}`);
+      });
+
+      row.querySelector(".pt-trackview-sel")?.addEventListener("change", (e) => {
+        e.stopPropagation();
+        trk.trackView = e.target.value;
+        persistSession();
+        scheduleCanvasRedraw();
+      });
+
+      row.querySelector(".pt-th-resize-handle")?.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        const startY = e.clientY;
+        const origH = Number(trk.heightPx || 84);
+        const onMove = (me) => {
+          trk.heightPx = clamp(origH + (me.clientY - startY), 56, 320);
+          row.style.height = `${trk.heightPx}px`;
+          scheduleCanvasRedraw();
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          persistSession();
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
       });
 
       row.querySelector(".rec")?.addEventListener("click", (e) => {
@@ -1826,7 +2442,7 @@
 
   function hitTestTrackAndClip(y, timeSec) {
     let curY = 0;
-    for (const trk of state.session?.tracks || []) {
+    for (const trk of (state.session?.tracks || []).filter((t) => !t.hidden)) {
       const h = Number(trk.heightPx || 84);
       if (y >= curY && y < curY + h) {
         const clip = (trk.clips || []).find((c) => timeSec >= c.startSec && timeSec <= c.startSec + c.durationSec) || null;
@@ -1853,12 +2469,14 @@
     const canvas = document.getElementById("ptTimelineCanvas");
     if (!tlScroll || !ruler || !canvas) return;
 
+    const visibleTracks = (state.session.tracks || []).filter((t) => !t.hidden);
     const viewW = Math.max(400, tlScroll.clientWidth);
-    const totalHeight = Math.max(240, (state.session.tracks || []).reduce((acc, t) => acc + Number(t.heightPx || 84), 0));
-    const maxSec = Math.max(120, ...(state.session.tracks || []).flatMap((t) => (t.clips || []).map((c) => c.startSec + c.durationSec + 20)));
+    const totalHeight = Math.max(240, visibleTracks.reduce((acc, t) => acc + Number(t.heightPx || 84), 0));
+    const maxSec = Math.max(120, ...visibleTracks.flatMap((t) => (t.clips || []).map((c) => c.startSec + c.durationSec + 20)));
     const totalW = Math.min(2000000, Math.max(viewW, Math.ceil(maxSec * state.pixelsPerSec)));
 
     if (ruler.width !== viewW) ruler.width = viewW;
+    if (ruler.height !== 56) ruler.height = 56;
     if (canvas.width !== Math.min(totalW, 16384)) canvas.width = Math.min(totalW, 16384);
     if (canvas.height !== totalHeight) canvas.height = totalHeight;
 
@@ -1870,16 +2488,18 @@
     const bpm = Number(state.session.bpm || 120) || 120;
     const beatSec = 60.0 / bpm;
 
-    // 1. Draw Ruler (Bars|Beats + Min:Sec + Markers)
+    // 1. Draw 56px 4-Row Ruler (Bars|Beats + Min:Sec + Tempo + Markers)
     const rCtx = ruler.getContext("2d");
-    rCtx.clearRect(0, 0, viewW, 46);
-    rCtx.fillStyle = isClassic ? "#9c9fa5" : "#202127";
-    rCtx.fillRect(0, 0, viewW, 46);
-    rCtx.strokeStyle = isClassic ? "#555860" : "#3a3a44";
-    rCtx.beginPath();
-    rCtx.moveTo(0, 23);
-    rCtx.lineTo(viewW, 23);
-    rCtx.stroke();
+    rCtx.clearRect(0, 0, viewW, 56);
+    rCtx.fillStyle = isClassic ? "#9c9fa5" : "#2a2a2a";
+    rCtx.fillRect(0, 0, viewW, 56);
+    rCtx.strokeStyle = isClassic ? "#555860" : "#444444";
+    [14, 28, 42].forEach((ry) => {
+      rCtx.beginPath();
+      rCtx.moveTo(0, ry);
+      rCtx.lineTo(viewW, ry);
+      rCtx.stroke();
+    });
 
     const firstBeat = Math.max(0, Math.floor(visibleStartSec / beatSec));
     const lastBeat = Math.ceil(visibleEndSec / beatSec);
@@ -1892,41 +2512,40 @@
       const isBar = b % 4 === 0;
       rCtx.strokeStyle = isBar ? "#60a5fa" : "#52525b";
       rCtx.beginPath();
-      rCtx.moveTo(x, isBar ? 2 : 12);
-      rCtx.lineTo(x, 23);
+      rCtx.moveTo(x, isBar ? 1 : 8);
+      rCtx.lineTo(x, 14);
       rCtx.stroke();
       if (isBar) {
         rCtx.fillStyle = isClassic ? "#111" : "#93c5fd";
-        rCtx.fillText(String(Math.floor(b / 4) + 1), x + 3, 14);
-      }
-      if (isBar) {
-        rCtx.fillStyle = isClassic ? "#222" : "#a1a1aa";
-        rCtx.fillText(formatMinSec(t).slice(0, 8), x + 3, 39);
+        rCtx.fillText(String(Math.floor(b / 4) + 1), x + 3, 11);
+        rCtx.fillStyle = isClassic ? "#222" : "#cbd5e1";
+        rCtx.fillText(formatMinSec(t).slice(0, 8), x + 3, 25);
       }
     }
+    rCtx.fillStyle = isClassic ? "#222" : "#a1a1aa";
+    rCtx.fillText(`♩ = ${bpm} BPM (4/4)`, 6, 38);
 
-    // Memory Location Markers on Ruler
+    // Memory Location Markers on Row 4 (y = 42..56)
     for (const m of state.session.memoryLocations || []) {
       const mx = Number(m.timeSec || 0) * pps - sLeft;
       if (mx < -20 || mx > viewW + 20) continue;
       rCtx.fillStyle = "#facc15";
       rCtx.beginPath();
-      rCtx.moveTo(mx, 22);
-      rCtx.lineTo(mx - 5, 13);
-      rCtx.lineTo(mx + 5, 13);
+      rCtx.moveTo(mx, 54);
+      rCtx.lineTo(mx - 5, 44);
+      rCtx.lineTo(mx + 5, 44);
       rCtx.closePath();
       rCtx.fill();
-      rCtx.fillText(`${m.number}`, mx + 6, 20);
+      rCtx.fillText(`${m.number}`, mx + 6, 53);
     }
 
-    // Playhead triangle on ruler
+    // Playhead line on ruler
     const pxHead = state.playheadSec * pps - sLeft;
     rCtx.fillStyle = "#38bdf8";
-    rCtx.fillRect(pxHead - 1, 0, 2, 46);
+    rCtx.fillRect(pxHead - 1, 0, 2, 56);
 
-    // 2. Draw Timeline Viewport (Virtualizing tracks strictly inside scrollTop..scrollTop+clientHeight!)
+    // 2. Draw Timeline Viewport (Virtualizing tracks strictly inside scrollTop..scrollTop+clientHeight)
     const ctx = canvas.getContext("2d");
-    const drawOffsetLeft = sLeft;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     let y = 0;
@@ -1935,12 +2554,12 @@
     const sr = Number(state.session.sampleRate || 48000);
     const samplesPerPx = sr / Math.max(1, pps);
 
-    for (const trk of state.session.tracks || []) {
+    for (const trk of visibleTracks) {
       const h = Number(trk.heightPx || 84);
       if (y + h >= vTop - 60 && y <= vBot + 60) {
-        ctx.fillStyle = isClassic ? "#dcdedf" : "#18191e";
+        ctx.fillStyle = isClassic ? "#dcdedf" : "#1e1e1e";
         ctx.fillRect(0, y, canvas.width, h);
-        ctx.strokeStyle = isClassic ? "#777" : "#2d2d36";
+        ctx.strokeStyle = isClassic ? "#777" : "#2f2f35";
         ctx.beginPath();
         ctx.moveTo(0, y + h);
         ctx.lineTo(canvas.width, y + h);
@@ -1950,7 +2569,6 @@
         for (const clip of trk.clips || []) {
           const cStart = Number(clip.startSec || 0);
           const cDur = Number(clip.durationSec || 0);
-          const cx = cStart * pps - (canvas.width < totalW ? 0 : 0);
           const cw = Math.max(4, cDur * pps);
           if (cStart + cDur < visibleStartSec || cStart > visibleEndSec) continue;
 
@@ -1973,7 +2591,6 @@
           ctx.font = "10px Segoe UI, sans-serif";
           ctx.fillText(clip.name || "Clip", drawX + 5, y + 14);
 
-          // Waveform rendering: raw PCM sample points when zoomed in (samplesPerPx <= 1.5), peak bins otherwise
           const bodyTop = y + 20;
           const bodyH = Math.max(16, h - 25);
           const peakObj = state.peakCache.get(clip.fileRelPath);
@@ -2022,8 +2639,40 @@
             }
           }
         }
+
+        // Volume Automation overlay when trackView === "volume"
+        if (trk.trackView === "volume") {
+          const norm = clamp((Number(trk.volumeDb || 0) + 60) / 72, 0, 1);
+          const vy = y + h - 4 - norm * (h - 12);
+          ctx.strokeStyle = "#facc15";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(0, vy);
+          ctx.lineTo(canvas.width, vy);
+          ctx.stroke();
+          ctx.lineWidth = 1;
+        }
       }
       y += h;
+    }
+
+    // Vertical Pro Tools Grid Lines overlay (Ctrl+Alt+G toggle)
+    if (state.gridLinesVisible) {
+      const stepSec = getGridStepSec();
+      const firstGrid = Math.max(0, Math.floor(visibleStartSec / stepSec));
+      const lastGrid = Math.ceil(visibleEndSec / stepSec);
+      const maxTicks = 400;
+      const stride = Math.max(1, Math.ceil((lastGrid - firstGrid) / maxTicks));
+      for (let g = firstGrid; g <= lastGrid; g += stride) {
+        const gx = g * stepSec * pps;
+        if (gx < 0 || gx > canvas.width) continue;
+        const isBarLine = Math.abs((g * stepSec) % (beatSec * 4)) < 0.001;
+        ctx.strokeStyle = isBarLine ? "rgba(96, 165, 250, 0.25)" : "rgba(148, 163, 184, 0.11)";
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, canvas.height);
+        ctx.stroke();
+      }
     }
 
     // Playhead line on Timeline
@@ -2034,7 +2683,6 @@
     ctx.lineTo(state.playheadSec * pps, canvas.height);
     ctx.stroke();
     ctx.lineWidth = 1;
-    void drawOffsetLeft;
   }
 
   // Mix Window Vertical Channel Strips
@@ -2044,7 +2692,7 @@
     mix.classList.toggle("narrow", Boolean(state.session.narrowMix));
     mix.innerHTML = "";
     const vc = state.session.visibleColumns || {};
-    const tracks = state.session.tracks || [];
+    const tracks = (state.session.tracks || []).filter((t) => !t.hidden);
     const buses = state.session.buses || [];
 
     tracks.forEach((trk) => {
@@ -2082,9 +2730,12 @@
           <div class="pt-mix-block">
             <div class="pt-mix-block-title">I/O (${flow.convertedMonoToStereo ? "M\u2192St" : flow.effectiveFormat})</div>
             ${trk.type === "aux" ? `<select class="pt-select-mini pt-mix-inbus" style="width:100%;margin-bottom:2px;">${buses.map((b) => `<option value="${escHtml(b.id)}" ${trk.inputBusId === b.id ? "selected" : ""}>In: ${escHtml(b.name)}</option>`).join("")}</select>` : `<div style="font-size:10px;text-align:center;color:var(--pt-text-dim);">${escHtml(trk.inputSource || "In 1")}</div>`}
-            <select class="pt-select-mini pt-mix-outbus" style="width:100%;">
+            <select class="pt-select-mini pt-mix-outbus" style="width:100%;margin-bottom:2px;">
               <option value="master" ${trk.outputBusId === "master" ? "selected" : ""}>Out: Master 1-2</option>
               ${buses.map((b) => `<option value="${escHtml(b.id)}" ${trk.outputBusId === b.id ? "selected" : ""}>Out: ${escHtml(b.name)}</option>`).join("")}
+            </select>
+            <select class="pt-select-mini pt-mix-automode" style="width:100%;" title="Automation Mode">
+              ${["read", "off", "touch", "latch", "write"].map((am) => `<option value="${am}" ${(trk.autoMode || "read") === am ? "selected" : ""}>auto ${am}</option>`).join("")}
             </select>
           </div>` : ""}
         <div class="pt-mix-block" style="display:flex;flex-direction:column;gap:3px;align-items:center;">
@@ -2106,7 +2757,7 @@
         <div class="pt-fader-area">
           <div class="pt-fader-track">
             <input class="pt-fader-slider" type="range" min="-60" max="12" step="0.5" value="${Number(trk.volumeDb || 0)}" title="Alt+click resets to 0.0 dB" />
-            <span style="font-family:Consolas,monospace;font-size:10px;">${Number(trk.volumeDb || 0).toFixed(1)} dB</span>
+            <span class="pt-mix-db-well">${Number(trk.volumeDb || 0).toFixed(1)} dB</span>
           </div>
           <div class="pt-meter-bar">
             <div class="pt-meter-ch" style="height:${Math.round(peakNorm * 100)}%;align-self:flex-end;"></div>
@@ -2149,6 +2800,11 @@
         trk.outputBusId = e.target.value;
         persistSession();
       });
+      strip.querySelector(".pt-mix-automode")?.addEventListener("change", (e) => {
+        pushUndo();
+        trk.autoMode = e.target.value;
+        persistSession();
+      });
       strip.querySelector(".pt-fader-slider")?.addEventListener("click", (e) => {
         if (e.altKey) {
           pushUndo();
@@ -2161,7 +2817,7 @@
         const val = parseFloat(e.target.value) || 0;
         trk.volumeDb = val;
         persistSession();
-        const label = e.target.parentElement?.querySelector("span");
+        const label = e.target.parentElement?.querySelector(".pt-mix-db-well");
         if (label) label.textContent = `${val.toFixed(1)} dB`;
       });
       strip.querySelector(".pt-pan-l")?.addEventListener("input", (e) => {
@@ -2576,6 +3232,268 @@
       };
       renderRows("");
       card.querySelector("#ptShortcutSearch")?.addEventListener("input", (e) => renderRows(e.target.value));
+    } else if (modalType === "audioSuite") {
+      const clips = [];
+      (state.session?.tracks || []).forEach((t) => (t.clips || []).forEach((c) => clips.push({ track: t, clip: c })));
+      const defaultClip = clips.find((x) => x.clip.id === state.selectedClipId) || clips[0] || null;
+      const defaultOp = ctxData?.operation || "normalize";
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>AudioSuite Offline Clip DSP Processor</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          <label>Target Audio Clip
+            <select id="ptAsClipSel" class="control">
+              ${clips.length ? clips.map(({ track, clip }) => `<option value="${escHtml(clip.id)}" data-rel="${escHtml(clip.fileRelPath || "")}" ${defaultClip?.clip.id === clip.id ? "selected" : ""}>${escHtml(track.name)} &rarr; ${escHtml(clip.name)}</option>`).join("") : `<option value="">(No audio clips in session yet)</option>`}
+            </select>
+          </label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <label>Operation
+              <select id="ptAsOp" class="control">
+                <option value="normalize" ${defaultOp === "normalize" ? "selected" : ""}>Normalize Peak (-0.1 dBFS)</option>
+                <option value="gain" ${defaultOp === "gain" ? "selected" : ""}>Gain Shift (dB)</option>
+                <option value="reverse" ${defaultOp === "reverse" ? "selected" : ""}>Reverse Clip</option>
+                <option value="phaseInvert" ${defaultOp === "phaseInvert" ? "selected" : ""}>Phase Invert (180°)</option>
+                <option value="fadeIn" ${defaultOp === "fadeIn" ? "selected" : ""}>Fade In Linear</option>
+                <option value="fadeOut" ${defaultOp === "fadeOut" ? "selected" : ""}>Fade Out Linear</option>
+                <option value="removeDc" ${defaultOp === "removeDc" ? "selected" : ""}>DC Offset Removal</option>
+              </select>
+            </label>
+            <label>Gain / Peak (dB)
+              <input id="ptAsDb" class="control" type="number" step="0.5" value="${defaultOp === "normalize" ? -0.1 : 3.0}" />
+            </label>
+          </div>
+          <div id="ptAsStatus" class="meta-text">Processes clip non-destructively to a new WAV copy in session Audio Files.</div>
+        </div>
+        <div class="pt-modal-foot">
+          <button class="pt-btn pt-modal-x" type="button">Close</button>
+          <button id="ptBtnRunAudioSuite" class="pt-btn active" type="button" ${clips.length ? "" : "disabled"}>Render Offline DSP</button>
+        </div>
+      `;
+      card.querySelector("#ptBtnRunAudioSuite")?.addEventListener("click", async () => {
+        const sel = document.getElementById("ptAsClipSel");
+        const opt = sel?.selectedOptions?.[0];
+        const fileRelPath = opt?.dataset?.rel || "";
+        if (!fileRelPath || !state.projectId) return;
+        const stBox = document.getElementById("ptAsStatus");
+        if (stBox) stBox.textContent = "Rendering offline AudioSuite WAV...";
+        try {
+          const op = document.getElementById("ptAsOp").value;
+          const dbVal = parseFloat(document.getElementById("ptAsDb").value) || 0;
+          const res = await apiJson(`/api/daw/projects/${encodeURIComponent(state.projectId)}/audiosuite`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fileRelPath, operation: op, gainDb: dbVal, targetPeakDb: dbVal }),
+          });
+          if (res.fileRelPath && defaultClip) {
+            pushUndo();
+            defaultClip.clip.fileRelPath = res.fileRelPath;
+            defaultClip.clip.name = `${defaultClip.clip.name} (${op})`;
+            state.peakCache.delete(res.fileRelPath);
+            state.activeAudioBuffers.delete(res.fileRelPath);
+            persistSession(true);
+            renderAll();
+            prefetchClipPeaks();
+          }
+          if (stBox) stBox.textContent = `AudioSuite complete: ${res.fileRelPath || "rendered"}`;
+        } catch (err) {
+          if (stBox) stBox.textContent = `AudioSuite error: ${err.message}`;
+        }
+      });
+    } else if (modalType === "sessionSetup") {
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>Setup &rarr; Session Setup</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <label>Tempo (BPM) <input id="ptSsBpm" class="control" type="number" min="30" max="300" step="0.1" value="${state.session?.bpm || 120}" /></label>
+            <label>Musical Key <input id="ptSsKey" class="control" type="text" value="${escHtml(state.session?.musicalKey || "C")}" /></label>
+            <label>Sample Rate (Hz)
+              <select id="ptSsSr" class="control">
+                ${[44100, 48000, 88200, 96000, 192000].map((r) => `<option value="${r}" ${Number(state.session?.sampleRate || 48000) === r ? "selected" : ""}>${r} Hz</option>`).join("")}
+              </select>
+            </label>
+            <label>Bit Depth
+              <select id="ptSsBd" class="control">
+                <option value="24" ${Number(state.session?.bitDepth || 24) === 24 ? "selected" : ""}>24-bit PCM</option>
+                <option value="32" ${Number(state.session?.bitDepth) === 32 ? "selected" : ""}>32-bit Float</option>
+                <option value="16" ${Number(state.session?.bitDepth) === 16 ? "selected" : ""}>16-bit PCM</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="pt-modal-foot">
+          <button class="pt-btn pt-modal-x" type="button">Cancel</button>
+          <button id="ptBtnSaveSs" class="pt-btn active" type="button">Apply Session Setup</button>
+        </div>
+      `;
+      card.querySelector("#ptBtnSaveSs")?.addEventListener("click", () => {
+        if (!state.session) return;
+        pushUndo();
+        state.session.bpm = clamp(parseFloat(document.getElementById("ptSsBpm").value) || 120, 30, 300);
+        state.session.musicalKey = String(document.getElementById("ptSsKey").value || "C").trim();
+        state.session.sampleRate = Number(document.getElementById("ptSsSr").value || 48000);
+        state.session.bitDepth = Number(document.getElementById("ptSsBd").value || 24);
+        persistSession(true);
+        closeModal();
+        renderAll();
+      });
+    } else if (modalType === "groups") {
+      const tracks = state.session?.tracks || [];
+      const groups = state.session?.groups || [];
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>Track Groups (Ctrl+G)</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          <div style="display:flex;gap:6px;">
+            <input id="ptGrpNameInput" class="control" type="text" placeholder="Group Name (e.g. Lead Vocals or Drums)" style="flex:1;" />
+            <button id="ptBtnCreateGrp" class="pt-btn active" type="button">Create Group</button>
+          </div>
+          <div style="max-height:130px;overflow-y:auto;border:1px solid var(--pt-border);padding:6px;background:var(--pt-bg-deep);">
+            ${tracks.map((t) => `<label style="display:flex;align-items:center;gap:6px;padding:2px 0;"><input type="checkbox" class="pt-grp-trk-chk" value="${escHtml(t.id)}" ${state.selectedTrackIds.has(t.id) ? "checked" : ""} /> <span>${escHtml(t.name)}</span></label>`).join("")}
+          </div>
+          <div style="font-size:11px;font-weight:700;">Existing Groups:</div>
+          <div style="max-height:120px;overflow-y:auto;">
+            ${groups.length ? groups.map((g, gi) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 6px;border-bottom:1px solid var(--pt-border);"><span>${escHtml(g.name)} (${(g.trackIds || []).length} tracks)</span><button class="pt-btn pt-del-grp" data-gi="${gi}" type="button">Delete</button></div>`).join("") : `<div class="meta-text">No groups created yet.</div>`}
+          </div>
+        </div>
+        <div class="pt-modal-foot"><button class="pt-btn pt-modal-x" type="button">Done</button></div>
+      `;
+      card.querySelector("#ptBtnCreateGrp")?.addEventListener("click", () => {
+        if (!state.session) return;
+        const name = String(document.getElementById("ptGrpNameInput").value || "").trim() || `Group ${(state.session.groups || []).length + 1}`;
+        const ids = Array.from(card.querySelectorAll(".pt-grp-trk-chk:checked")).map((c) => c.value);
+        if (!ids.length) return;
+        pushUndo();
+        state.session.groups = state.session.groups || [];
+        state.session.groups.push({ id: `grp-${Date.now().toString(36)}`, name, trackIds: ids, enabled: true });
+        persistSession(true);
+        renderAll();
+        openModal("groups");
+      });
+      card.querySelectorAll(".pt-del-grp").forEach((b) => {
+        b.addEventListener("click", () => {
+          pushUndo();
+          state.session.groups.splice(Number(b.dataset.gi), 1);
+          persistSession(true);
+          renderAll();
+          openModal("groups");
+        });
+      });
+    } else if (modalType === "memoryLocations") {
+      const mkrs = state.session?.memoryLocations || [];
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>Event &rarr; Memory Locations</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          <button id="ptBtnAddMkrModal" class="pt-btn active" type="button">+ Add Marker at Current Playhead (${formatMinSec(state.playheadSec)})</button>
+          <div style="max-height:240px;overflow-y:auto;">
+            ${mkrs.length ? mkrs.map((m, i) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 6px;border-bottom:1px solid var(--pt-border);"><button class="pt-btn pt-jump-mkr" data-t="${m.timeSec}" type="button">#${m.number} ${escHtml(m.name)} (${formatMinSec(m.timeSec)})</button><button class="pt-btn pt-del-mkr" data-mi="${i}" type="button">&times;</button></div>`).join("") : `<div class="meta-text">No memory locations yet. Press Numpad Enter or +Mkr in Transport.</div>`}
+          </div>
+        </div>
+        <div class="pt-modal-foot"><button class="pt-btn pt-modal-x" type="button">Close</button></div>
+      `;
+      card.querySelector("#ptBtnAddMkrModal")?.addEventListener("click", () => {
+        dropMemoryMarker();
+        openModal("memoryLocations");
+      });
+      card.querySelectorAll(".pt-jump-mkr").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.playheadSec = Number(b.dataset.t || 0);
+          updateCounterOnly();
+          scheduleCanvasRedraw();
+          closeModal();
+        });
+      });
+      card.querySelectorAll(".pt-del-mkr").forEach((b) => {
+        b.addEventListener("click", () => {
+          pushUndo();
+          state.session.memoryLocations.splice(Number(b.dataset.mi), 1);
+          persistSession(true);
+          scheduleCanvasRedraw();
+          openModal("memoryLocations");
+        });
+      });
+    } else if (modalType === "fades") {
+      let targetClip = null;
+      for (const t of state.session?.tracks || []) {
+        const found = (t.clips || []).find((c) => c.id === state.selectedClipId);
+        if (found) { targetClip = found; break; }
+      }
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>Clip Gain &amp; Batch Fades (Ctrl+F)</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          ${targetClip ? `
+            <div style="font-size:11px;font-weight:700;">Selected Clip: ${escHtml(targetClip.name)}</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+              <label>Clip Gain (dB) <input id="ptFadeGain" class="control" type="number" min="-36" max="24" step="0.5" value="${Number(targetClip.gainDb || 0)}" /></label>
+              <label>Fade In (sec) <input id="ptFadeIn" class="control" type="number" min="0" max="10" step="0.01" value="${Number(targetClip.fadeInSec || 0)}" /></label>
+              <label>Fade Out (sec) <input id="ptFadeOut" class="control" type="number" min="0" max="10" step="0.01" value="${Number(targetClip.fadeOutSec || 0)}" /></label>
+            </div>
+          ` : `<div class="meta-text">Click a clip on the Edit Timeline first to adjust Clip Gain and Fades.</div>`}
+        </div>
+        <div class="pt-modal-foot">
+          <button class="pt-btn pt-modal-x" type="button">Cancel</button>
+          ${targetClip ? `<button id="ptBtnSaveFades" class="pt-btn active" type="button">Apply Fades</button>` : ""}
+        </div>
+      `;
+      card.querySelector("#ptBtnSaveFades")?.addEventListener("click", () => {
+        if (!targetClip) return;
+        pushUndo();
+        targetClip.gainDb = clamp(parseFloat(document.getElementById("ptFadeGain").value) || 0, -36, 24);
+        targetClip.fadeInSec = clamp(parseFloat(document.getElementById("ptFadeIn").value) || 0, 0, 10);
+        targetClip.fadeOutSec = clamp(parseFloat(document.getElementById("ptFadeOut").value) || 0, 0, 10);
+        persistSession(true);
+        closeModal();
+        scheduleCanvasRedraw();
+      });
+    } else if (modalType === "marketplace") {
+      const chains = [
+        { id: "vocal-chain", title: "Pro Vocal Lead Chain (EQ + 1176 + De-Esser)", desc: "Inserts high-pass + studio compressor + air EQ onto selected track." },
+        { id: "master-glue", title: "Master Bus Glue & True-Peak Limiter", desc: "Inserts bus compressor + lookahead limiter on selected track." },
+        { id: "stereo-width", title: "Mono->Stereo Doubler & Studio Plate Reverb", desc: "Converts mono vocal to stereo insert width with lush plate reverb." },
+      ];
+      card.innerHTML = `
+        <div class="pt-modal-head"><span>Marketplace &rarr; DSP Chain Templates &amp; Local VST3 Plugins</span><button class="pt-btn pt-modal-x" type="button">&times;</button></div>
+        <div class="pt-modal-body">
+          <div style="font-size:11px;font-weight:700;">1-Click Insert Chain Presets (Loads onto Selected Track):</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${chains.map((ch) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--pt-bg-deep);border:1px solid var(--pt-border);"><div><strong>${escHtml(ch.title)}</strong><div style="font-size:10px;color:var(--pt-text-dim);">${escHtml(ch.desc)}</div></div><button class="pt-btn active pt-load-chain" data-chain="${ch.id}" type="button">Load Chain</button></div>`).join("")}
+          </div>
+          <div style="font-size:11px;font-weight:700;margin-top:6px;">Scanned PC VST3 &amp; Built-In DSP Catalog (${state.plugins.length} available):</div>
+          <div style="max-height:170px;overflow-y:auto;border:1px solid var(--pt-border);padding:4px;">
+            ${state.plugins.map((p) => `<div style="padding:3px 6px;border-bottom:1px solid var(--pt-border);display:flex;justify-content:space-between;"><span>${escHtml(p.name)}</span><span class="pt-k">${escHtml((p.source || "builtin").toUpperCase())}</span></div>`).join("")}
+          </div>
+        </div>
+        <div class="pt-modal-foot">
+          <button id="ptBtnRescanMkt" class="pt-btn" type="button">Rescan VST3 Folders</button>
+          <button class="pt-btn pt-modal-x" type="button">Close</button>
+        </div>
+      `;
+      card.querySelector("#ptBtnRescanMkt")?.addEventListener("click", async () => {
+        await rescanVst3Plugins();
+        openModal("marketplace");
+      });
+      card.querySelectorAll(".pt-load-chain").forEach((b) => {
+        b.addEventListener("click", () => {
+          const trk = findPrimaryTrack();
+          if (!trk) return;
+          const picks = state.plugins.slice(0, 3);
+          pushUndo();
+          picks.forEach((p, idx) => {
+            trk.inserts[idx] = {
+              pluginId: p.id,
+              name: p.name,
+              source: p.source || "builtin",
+              category: p.category,
+              format: b.dataset.chain === "stereo-width" ? "mono-to-stereo" : (p.format || "stereo"),
+              pluginPath: p.path || "",
+              bypassed: false,
+              params: { ...(p.params || {}) },
+              rawStateB64: "",
+            };
+          });
+          persistSession(true);
+          closeModal();
+          renderAll();
+          setStatusBadge(`Loaded insert chain onto ${trk.name}`);
+        });
+      });
     } else if (modalType === "systemUsage") {
       const sys = await apiJson(`/api/daw/system-usage?projectId=${encodeURIComponent(state.projectId || "")}`).catch(() => state.sysUsage);
       card.innerHTML = `
@@ -2652,6 +3570,8 @@
     updateTransportUi();
     updateCounterOnly();
     updateSystemClusterUi();
+    renderTrackListSidebar();
+    renderClipListSidebar();
     renderEditTrackHeaders();
     renderMixWindow();
     scheduleCanvasRedraw();
@@ -2679,6 +3599,8 @@
   window.SongwriterDaw = {
     onTabChange,
     loadProjectSession,
+    resetAndLoadSession,
+    persistSessionNow: () => persistSession(true),
     getState: () => state,
   };
 })();

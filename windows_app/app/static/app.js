@@ -991,12 +991,15 @@
 
   function scheduleAutosave() {
     setSaveStatus("Unsaved...");
+    if (window.SongwriterSessions && typeof window.SongwriterSessions.isRealTimeAutoSaveEnabled === "function") {
+      if (!window.SongwriterSessions.isRealTimeAutoSaveEnabled()) return;
+    }
     if (state.autosaveTimer) clearTimeout(state.autosaveTimer);
     state.autosaveTimer = setTimeout(() => saveCurrentProject(true), 1200);
   }
 
-  async function saveCurrentProject(isAuto = false) {
-    if (!state.project) return;
+  async function saveCurrentProject(isAuto = false, opts = {}) {
+    if (!state.project) return null;
     if (state.autosaveTimer) {
       clearTimeout(state.autosaveTimer);
       state.autosaveTimer = null;
@@ -1061,10 +1064,29 @@
         if (pEd) pEd.value = primary.lyricsText;
       }
       renderLockedLines();
-      setSaveStatus("Saved on D:");
+      const activeSessEntry = window.SongwriterSessions?.getActiveEntry?.();
+      const isBlank = Boolean(activeSessEntry && activeSessEntry.isUnsaved);
+      if (!opts.skipSessionFlush && window.SongwriterSessions) {
+        if (!isAuto && isBlank) {
+          window.SongwriterSessions.openSaveModal("save-blank");
+        } else if (!isBlank && saved?.id) {
+          fetch("/api/sessions/save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: saved.id,
+              project: saved,
+              dawSession: window.SongwriterDaw?.getState?.()?.session || null,
+            }),
+          }).catch(() => {});
+        }
+      }
+      setSaveStatus(isBlank ? "Unsaved (Blank)" : "Saved");
       await refreshProjectList(saved.id);
+      return saved;
     } catch (err) {
       setSaveStatus(`Save error: ${err.message}`);
+      return null;
     }
   }
 
@@ -1082,25 +1104,39 @@
     }
   }
 
+  async function applyLoadedProject(proj, opts = {}) {
+    if (!proj) return;
+    const prevId = state.project?.id;
+    if ((opts.isSessionSwitch || (prevId && prevId !== proj.id)) && isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey) {
+      await foobarApiPost("/api/playback/stop").catch(() => {});
+    }
+    if (state.gaplessMainLoop?.playing && typeof stopGaplessMainLoop === "function") {
+      try { stopGaplessMainLoop(); } catch {}
+    }
+    state.project = proj;
+    state.editingMainVibe = false;
+    state.editingRefVibeId = null;
+    state.refAudioMap = {};
+    state.refRecorderSessions = {};
+    initSheetsForLoadedProject(proj);
+    cancelPendingUndoTimers();
+    state.undoStack = [];
+    state.redoStack = [];
+    state.suggestions = [];
+    updateHistoryButtons();
+    renderProject();
+    renderSuggestions();
+    await refreshProjectList(proj.id);
+    const activeSessEntry = window.SongwriterSessions?.getActiveEntry?.();
+    setSaveStatus(activeSessEntry?.isUnsaved ? "Unsaved (Blank)" : "Session Loaded");
+    window.dispatchEvent(new CustomEvent("songwriter:state-sync", { detail: { projectId: proj.id } }));
+  }
+
   async function loadProject(projectId) {
     el("projectError").classList.add("hidden");
     try {
-      if (state.project && state.project.id !== projectId && isFoobarEngineActive() && state.foobarPlayback?.activeSourceKey) {
-        await foobarApiPost("/api/playback/stop").catch(() => {});
-      }
       const proj = await apiJson(`/api/projects/${projectId}`);
-      state.project = proj;
-      state.editingMainVibe = false;
-      state.editingRefVibeId = null;
-      initSheetsForLoadedProject(proj);
-      cancelPendingUndoTimers();
-      state.undoStack = [];
-      state.redoStack = [];
-      state.suggestions = [];
-      updateHistoryButtons();
-      renderProject();
-      renderSuggestions();
-      setSaveStatus("Loaded from D:");
+      await applyLoadedProject(proj);
     } catch (err) {
       el("projectError").textContent = err.message;
       el("projectError").classList.remove("hidden");
@@ -1278,6 +1314,10 @@
   async function initProjects() {
     await refreshLyricists();
     await refreshCustomButtons();
+    if (window.SongwriterSessions && typeof window.SongwriterSessions.initOnLaunch === "function") {
+      await window.SongwriterSessions.initOnLaunch();
+      return;
+    }
     await refreshProjectList();
     if (state.projects.length === 0) {
       const created = await apiJson("/api/projects", {
@@ -7526,6 +7566,10 @@
     // Projects & brief
     el("projectSelect").addEventListener("change", (e) => loadProject(e.target.value));
     el("btnNewProject").addEventListener("click", async () => {
+      if (window.SongwriterSessions && typeof window.SongwriterSessions.openDashboard === "function") {
+        await window.SongwriterSessions.openDashboard("create");
+        return;
+      }
       const created = await apiJson("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -10526,6 +10570,22 @@
       clearAiErrorBanner();
     });
   }
+
+  window.SongwriterApp = {
+    applyLoadedProject,
+    loadProject,
+    saveCurrentProject,
+    getActiveEditor,
+    getProjectId: () => state.project?.id || null,
+    getBriefTitle: () => String(state.project?.brief?.title || "").trim(),
+    performUndo,
+    performRedo,
+    openExportModal,
+    switchToTab: (tabName) => {
+      const btn = document.querySelector(`.nav-btn[data-tab="${tabName}"]`);
+      if (btn) btn.click();
+    },
+  };
 
   document.addEventListener("DOMContentLoaded", async () => {
     loadSavedSetupViewState();

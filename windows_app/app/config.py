@@ -50,6 +50,10 @@ class AppPaths:
     downloads_dir: Path
     manifests_dir: Path
 
+    @property
+    def assets_dir(self) -> Path:
+        return self.root / "assets"
+
     @classmethod
     def from_root(cls, root: Path | None = None) -> "AppPaths":
         if root is None:

@@ -3755,3 +3755,591 @@ body.is-lyrics-fullscreen .studio-layout {
   font-weight: 700;
   color: #ffffff;
 }
+
+/* Always-Visible Lyrics Top Menu Bar (Pro Tools 2021 Dark Style) */
+.lyrics-menubar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #2a2a2a;
+  border-bottom: 1px solid #444444;
+  padding: 0 10px;
+  height: 28px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 9999;
+  overflow: visible;
+  user-select: none;
+}
+
+.lyrics-menus-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+  overflow: visible;
+}
+
+.lyrics-menu-wrap {
+  position: relative;
+  overflow: visible;
+}
+
+.lyrics-menu-btn {
+  background: transparent;
+  color: #e6e7eb;
+  border: 1px solid transparent;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 2px;
+  line-height: 1.2;
+}
+
+.lyrics-menu-btn:hover {
+  background: #3a3a3a;
+  border-color: #525252;
+}
+
+.lyrics-menu-wrap.open .lyrics-menu-btn {
+  background: #3a6ea5;
+  border-color: #5b8ec4;
+  color: #ffffff;
+}
+
+.lyrics-menu-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 248px;
+  background: #2b2b2b;
+  border: 1px solid #444444;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.78);
+  z-index: 10000;
+  padding: 4px 0;
+  border-radius: 3px;
+}
+
+.lyrics-menu-dropdown.hidden {
+  display: none;
+}
+
+.lyrics-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 5px 12px;
+  background: transparent;
+  border: 0;
+  color: #e6e7eb;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lyrics-menu-item:hover:not(:disabled) {
+  background: #3a6ea5;
+  color: #ffffff;
+}
+
+.lyrics-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lyrics-menu-item .lm-k {
+  opacity: 0.72;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.lyrics-menu-sep {
+  height: 1px;
+  background: #444444;
+  margin: 4px 0;
+}
+
+.lyrics-menubar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lyrics-session-switch-btn {
+  background: #1f1f23;
+  color: #d4d4d8;
+  border: 1px solid #444444;
+  border-radius: 3px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lyrics-session-switch-btn:hover {
+  background: #3a6ea5;
+  border-color: #5b8ec4;
+  color: #ffffff;
+}
+
+.lyrics-session-status {
+  font-size: 11px;
+  color: #a1a1aa;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 420px;
+}
+
+.lyrics-session-status.is-unsaved {
+  color: #fbbf24;
+}
+
+/* Syllable Counter & Rhyme Helper Inline Strip */
+.syllable-rhyme-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  background: #19191d;
+  border-bottom: 1px solid #2e2e36;
+  flex-shrink: 0;
+  z-index: 20;
+}
+
+.syllable-strip-box,
+.rhyme-strip-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.strip-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #9ca3af;
+  flex-shrink: 0;
+}
+
+.syllable-counts-inline {
+  font-size: 11px;
+  color: #93c5fd;
+  white-space: nowrap;
+  overflow-x: auto;
+  max-width: 480px;
+}
+
+.rhyme-query-input {
+  background: #111114;
+  border: 1px solid #3f3f46;
+  border-radius: 3px;
+  color: #fafafa;
+  font-size: 11px;
+  padding: 3px 8px;
+  width: 150px;
+}
+
+.rhyme-results-inline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.rhyme-word-btn {
+  background: #27272a;
+  color: #e4e4e7;
+  border: 1px solid #3f3f46;
+  border-radius: 3px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.rhyme-word-btn:hover {
+  background: #3a6ea5;
+  border-color: #5b8ec4;
+  color: #ffffff;
+}
+
+/* Editor Font Size Options */
+body.lyrics-font-compact .lyrics-textarea {
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+}
+
+body.lyrics-font-standard .lyrics-textarea {
+  font-size: 15px !important;
+  line-height: 1.6 !important;
+}
+
+body.lyrics-font-large .lyrics-textarea {
+  font-size: 18px !important;
+  line-height: 1.65 !important;
+}
+
+/* Pro Tools 2021 Startup Dashboard & Session Modals */
+.pt-dash-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10040;
+  background: rgba(8, 9, 12, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.pt-dash-card {
+  width: min(680px, 100%);
+  max-height: 88vh;
+  background: #232326;
+  border: 1px solid #444444;
+  border-radius: 6px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #e6e7eb;
+}
+
+.pt-dash-card.pt-dash-card-compact {
+  width: min(500px, 100%);
+}
+
+.pt-dash-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 18px;
+  background: #2b2b2e;
+  border-bottom: 1px solid #444444;
+}
+
+.pt-dash-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pt-dash-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 4px;
+  background: #3a6ea5;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pt-dash-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.pt-dash-subtitle {
+  margin: 2px 0 0 0;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.pt-dash-close-btn {
+  background: transparent;
+  color: #a1a1aa;
+  border: 1px solid #444444;
+  border-radius: 3px;
+  width: 26px;
+  height: 26px;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pt-dash-close-btn:hover {
+  background: #3a3a3e;
+  color: #ffffff;
+}
+
+.pt-dash-tabs {
+  display: flex;
+  background: #1c1c1f;
+  border-bottom: 1px solid #444444;
+  padding: 0 18px;
+  gap: 4px;
+}
+
+.pt-dash-tab {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: #a1a1aa;
+  padding: 9px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pt-dash-tab:hover {
+  color: #ffffff;
+}
+
+.pt-dash-tab.active {
+  color: #ffffff;
+  border-bottom-color: #3a6ea5;
+}
+
+.pt-dash-panel {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.pt-dash-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.pt-dash-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pt-dash-field-full {
+  grid-column: 1 / -1;
+}
+
+.pt-dash-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #d4d4d8;
+}
+
+.pt-dash-input,
+.pt-dash-select {
+  width: 100%;
+  background: #151518;
+  border: 1px solid #444444;
+  border-radius: 3px;
+  color: #fafafa;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.pt-dash-input:focus,
+.pt-dash-select:focus {
+  outline: none;
+  border-color: #5b8ec4;
+}
+
+.pt-dash-row-inline {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.pt-dash-path-preview {
+  font-size: 11px;
+  color: #93c5fd;
+  word-break: break-all;
+}
+
+.pt-dash-recent-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pt-dash-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  min-height: 150px;
+  overflow-y: auto;
+  padding: 8px;
+  background: #161619;
+  border: 1px solid #3f3f46;
+  border-radius: 4px;
+}
+
+.pt-dash-recent-item {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  background: #222226;
+  border: 1px solid #38383f;
+  border-radius: 3px;
+  padding: 9px 11px;
+  color: #e6e7eb;
+  cursor: pointer;
+}
+
+.pt-dash-recent-item:hover:not(:disabled) {
+  background: #2d4259;
+  border-color: #5b8ec4;
+}
+
+.pt-dash-recent-item.is-offline {
+  opacity: 0.72;
+  border-color: #6b2d2d;
+  cursor: not-allowed;
+}
+
+.pt-dash-recent-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.pt-dash-recent-path {
+  font-size: 11px;
+  color: #a1a1aa;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pt-dash-recent-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.pt-dash-status-ready {
+  color: #4ade80;
+  font-weight: 600;
+}
+
+.pt-dash-status-offline {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.pt-dash-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #36363c;
+}
+
+.pt-dash-btn {
+  background: #333338;
+  color: #f4f4f5;
+  border: 1px solid #52525b;
+  border-radius: 3px;
+  padding: 6px 13px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pt-dash-btn:hover {
+  background: #404048;
+}
+
+.pt-dash-btn-compact {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.pt-dash-btn-secondary {
+  background: #232327;
+  color: #d4d4d8;
+}
+
+.pt-dash-btn-primary {
+  background: #3a6ea5;
+  border-color: #5b8ec4;
+  color: #ffffff;
+}
+
+.pt-dash-btn-primary:hover {
+  background: #487eb8;
+}
+
+.pt-dash-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #e4e4e7;
+  cursor: pointer;
+}
+
+.pt-shortcuts-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.pt-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  background: #18181b;
+  border: 1px solid #323238;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.pt-shortcut-row kbd {
+  background: #2b2b30;
+  border: 1px solid #52525b;
+  border-radius: 3px;
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #93c5fd;
+}
+
+/* Global Save Confirmation Toast */
+.global-save-toast {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 10050;
+  background: #1f2937;
+  border: 1px solid #3a6ea5;
+  color: #f9fafb;
+  padding: 9px 14px;
+  border-radius: 4px;
+  font-size: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.72);
+  max-width: 460px;
+  word-break: break-word;
+}
+

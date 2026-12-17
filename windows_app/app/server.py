@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import signal
+import subprocess
 import sys
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +33,11 @@ from .foobar_engine import FoobarError, FoobarPlaybackEngine
 from .llama_manager import LlamaError, LlamaServerManager, build_lyric_messages
 from .project_store import ProjectError, ProjectStore
 from .ptx_importer import parse_export_info_text, parse_ptx_binary
+from .session_manager import (
+    SessionFolderError,
+    SessionFolderManager,
+    build_lyrics_pdf_bytes,
+)
 from .spellcheck import (
     build_spellcheck_messages,
     fast_fallback_spellcheck,
@@ -49,6 +57,7 @@ def build_source_review_text(root: Path) -> str:
         "logs",
         "projects",
         "downloads",
+        "assets",
         "__pycache__",
         ".git",
     }
@@ -97,10 +106,29 @@ class SongwriterAppContext:
         self.paths = paths
         self.paths.ensure_managed_dirs()
         apply_process_cache_env(self.paths)
-        self.store = ProjectStore(self.paths)
+        self.sessions = SessionFolderManager(self.paths)
+        self.store = ProjectStore(self.paths, session_manager=self.sessions)
         self.llama = llama_mgr or LlamaServerManager(self.paths)
         self.foobar = foobar_engine or FoobarPlaybackEngine(self.paths)
-        self.daw = DawEngine(self.paths)
+        self.daw = DawEngine(self.paths, session_manager=self.sessions)
+
+    def flush_active_on_shutdown(self) -> None:
+        try:
+            dash = self.sessions.get_dashboard_state()
+            active = dash.get("activeSession")
+            if not isinstance(active, dict):
+                return
+            sid = str(active.get("id") or "").strip()
+            if not sid:
+                return
+            sdir = self.sessions.resolve_session_dir(sid)
+            if not sdir or not sdir.is_dir():
+                return
+            proj = self.store.load_project(sid)
+            daw_sess = self.daw.load_session(sid, project_store=self.store)
+            self.sessions.flush_session_to_disk(sid, proj, daw_sess)
+        except Exception:
+            pass
 
 
 def create_handler(ctx: SongwriterAppContext):
@@ -271,6 +299,29 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, {"projects": ctx.store.list_projects()})
                 return
 
+            if path == "/api/sessions/dashboard":
+                self._send_json(200, ctx.sessions.get_dashboard_state())
+                return
+
+            if path == "/api/sessions/pending-open":
+                pending = ctx.sessions.consume_pending_open()
+                if not pending:
+                    self._send_json(200, {"ok": True, "hasPending": False})
+                    return
+                try:
+                    opened = ctx.sessions.open_session_from_disk(pending)
+                    proj = ctx.store.load_project(opened["sessionId"])
+                    daw_sess = ctx.daw.load_session(opened["sessionId"], project_store=ctx.store)
+                    self._send_json(200, {"ok": True, "hasPending": True, **opened, "project": proj, "dawSession": daw_sess})
+                except (SessionFolderError, ProjectError, DawError) as exc:
+                    self._send_json(400, {"ok": False, "hasPending": True, "error": str(exc)})
+                return
+
+            m_sess_ai_get = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/ai-data", path)
+            if m_sess_ai_get:
+                self._send_json(200, ctx.sessions.load_ai_data(m_sess_ai_get.group(1)))
+                return
+
             if path == "/api/lyricists":
                 self._send_json(200, {"lyricists": ctx.store.list_lyricists()})
                 return
@@ -400,6 +451,10 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, ctx.daw.list_audio_devices())
                 return
 
+            if path == "/api/daw/midi-devices":
+                self._send_json(200, ctx.daw.list_midi_ports())
+                return
+
             if path == "/api/daw/plugins":
                 plugs = ctx.daw.scan_plugins()
                 plugs["plugins"] = list(plugs.get("builtinPlugins") or []) + list(plugs.get("vst3Plugins") or [])
@@ -462,7 +517,30 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, ctx.daw.get_recorder(m_daw_rec_st.group(1)).status())
                 return
 
-            if path == "/" or path in ("/index.html", "/styles.css", "/app.js", "/spellcheck.js", "/daw.css", "/daw.js", "/daw_shortcuts.js"):
+            if path in ("/favicon.ico", "/assets/app_icon.ico"):
+                ico_path = ctx.paths.assets_dir / "app_icon.ico"
+                if ico_path.is_file():
+                    data = ico_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/x-icon")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
+            if path == "/" or path in (
+                "/index.html",
+                "/styles.css",
+                "/app.js",
+                "/spellcheck.js",
+                "/session_dashboard.js",
+                "/daw.css",
+                "/daw.js",
+                "/daw_shortcuts.js",
+            ):
                 self._serve_static("index.html" if path == "/" else path.lstrip("/"))
                 return
 
@@ -471,6 +549,238 @@ def create_handler(ctx: SongwriterAppContext):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if path == "/api/sessions/create":
+                try:
+                    body = self._read_json_body()
+                    session_name = str(body.get("sessionName") or body.get("title") or "").strip()
+                    if not session_name:
+                        raise SessionFolderError("Please enter a Session Title.")
+                    save_root = str(body.get("saveRoot") or "").strip() or ctx.sessions.get_last_save_root()
+                    sample_rate = int(body.get("sampleRate") or 48000)
+                    bit_depth = int(body.get("bitDepth") or 24)
+                    session_id = f"sess_{uuid.uuid4().hex[:10]}"
+                    entry = ctx.sessions.create_folder_session(
+                        session_id,
+                        session_name,
+                        save_root,
+                        sample_rate=sample_rate,
+                        bit_depth=bit_depth,
+                    )
+                    proj = ctx.store.create_project(title=entry["sessionName"], project_id=session_id)
+                    daw_sess = ctx.daw.default_session(session_id, instrumental_meta=None)
+                    daw_sess["sessionName"] = entry["sessionName"]
+                    daw_sess["sampleRate"] = entry["sampleRate"]
+                    daw_sess["bitDepth"] = entry["bitDepth"]
+                    daw_sess["bpm"] = 120.0
+                    daw_sess = ctx.daw.save_session(session_id, daw_sess)
+                    res = ctx.sessions.flush_session_to_disk(session_id, proj, daw_sess, create_backup=True)
+                    self._send_json(201, {"ok": True, "entry": entry, "project": proj, "dawSession": daw_sess, **res})
+                except (SessionFolderError, ProjectError, DawError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/blank":
+                try:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    sample_rate = int(body.get("sampleRate") or 48000)
+                    bit_depth = int(body.get("bitDepth") or 24)
+                    session_id = f"blank_{uuid.uuid4().hex[:10]}"
+                    entry = ctx.sessions.register_blank_session(
+                        session_id,
+                        sample_rate=sample_rate,
+                        bit_depth=bit_depth,
+                    )
+                    proj = ctx.store.create_project(title="", project_id=session_id)
+                    daw_sess = ctx.daw.default_session(session_id, instrumental_meta=None)
+                    daw_sess["sessionName"] = "Untitled (Unsaved)"
+                    daw_sess["sampleRate"] = entry["sampleRate"]
+                    daw_sess["bitDepth"] = entry["bitDepth"]
+                    daw_sess["bpm"] = 120.0
+                    daw_sess = ctx.daw.save_session(session_id, daw_sess)
+                    self._send_json(201, {"ok": True, "entry": entry, "project": proj, "dawSession": daw_sess})
+                except (SessionFolderError, ProjectError, DawError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/save":
+                try:
+                    body = self._read_json_body(max_bytes=32 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip()
+                    if not sid:
+                        raise SessionFolderError("sessionId is required.")
+                    in_proj = body.get("project") if isinstance(body.get("project"), dict) else None
+                    in_daw = body.get("dawSession") if isinstance(body.get("dawSession"), dict) else None
+                    saved_proj = ctx.store.save_project(sid, in_proj) if in_proj is not None else ctx.store.load_project(sid)
+                    saved_daw = ctx.daw.save_session(sid, in_daw) if in_daw is not None else ctx.daw.load_session(sid, project_store=ctx.store)
+                    if ctx.sessions.is_unsaved_session(sid):
+                        self._send_json(200, {
+                            "ok": False,
+                            "needsLocation": True,
+                            "isUnsaved": True,
+                            "lastSaveRoot": ctx.sessions.get_last_save_root(),
+                            "project": saved_proj,
+                            "dawSession": saved_daw,
+                        })
+                        return
+                    res = ctx.sessions.flush_session_to_disk(sid, saved_proj, saved_daw, create_backup=True)
+                    self._send_json(200, {**res, "project": saved_proj, "dawSession": saved_daw})
+                except (SessionFolderError, ProjectError, DawError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/save-as":
+                try:
+                    body = self._read_json_body(max_bytes=32 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip()
+                    if not sid:
+                        raise SessionFolderError("sessionId is required.")
+                    session_name = str(body.get("sessionName") or "").strip()
+                    if not session_name:
+                        raise SessionFolderError("Please enter a Session Title.")
+                    save_root = str(body.get("saveRoot") or "").strip() or ctx.sessions.get_last_save_root()
+                    in_proj = body.get("project") if isinstance(body.get("project"), dict) else None
+                    in_daw = body.get("dawSession") if isinstance(body.get("dawSession"), dict) else None
+                    cur_proj = ctx.store.save_project(sid, in_proj) if in_proj is not None else ctx.store.load_project(sid)
+                    cur_daw = ctx.daw.save_session(sid, in_daw) if in_daw is not None else ctx.daw.load_session(sid, project_store=ctx.store)
+                    res = ctx.sessions.migrate_or_save_as(
+                        sid,
+                        session_name,
+                        save_root,
+                        cur_proj,
+                        cur_daw,
+                        sample_rate=int(body["sampleRate"]) if body.get("sampleRate") else None,
+                        bit_depth=int(body["bitDepth"]) if body.get("bitDepth") else None,
+                    )
+                    self._send_json(200, res)
+                except (SessionFolderError, ProjectError, DawError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/open":
+                try:
+                    body = self._read_json_body()
+                    target_path = str(body.get("path") or "").strip()
+                    sid = str(body.get("sessionId") or "").strip()
+                    if not target_path and sid:
+                        entry = ctx.sessions.get_session_entry(sid)
+                        if not entry:
+                            raise SessionFolderError(f"Session '{sid}' not found in recent list.")
+                        st = ctx.sessions.check_drive_status(entry.get("folderPath") or "", entry.get("aisongPath") or "")
+                        if not st["connected"]:
+                            raise SessionFolderError(st["status"])
+                        target_path = str(entry.get("aisongPath") or entry.get("folderPath") or "")
+                    opened = ctx.sessions.open_session_from_disk(target_path)
+                    if body.get("queuePending"):
+                        ctx.sessions.set_pending_open(opened["aisongPath"])
+                    proj = ctx.store.load_project(opened["sessionId"])
+                    daw_sess = ctx.daw.load_session(opened["sessionId"], project_store=ctx.store)
+                    self._send_json(200, {"ok": True, **opened, "project": proj, "dawSession": daw_sess})
+                except (SessionFolderError, ProjectError, DawError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/default-root":
+                try:
+                    body = self._read_json_body()
+                    updated_root = ctx.sessions.set_last_save_root(str(body.get("saveRoot") or ""))
+                    self._send_json(200, {"ok": True, "lastSaveRoot": updated_root})
+                except (SessionFolderError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/browse-dialog":
+                try:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    mode = str(body.get("mode") or "folder").strip().lower()
+                    initial_dir = str(body.get("initialDir") or ctx.sessions.get_last_save_root() or "").strip()
+                    if os.name != "nt":
+                        self._send_json(200, {"ok": False, "unsupportedPlatform": True, "lastSaveRoot": initial_dir})
+                        return
+                    init_esc = initial_dir.replace("'", "''")
+                    if mode == "aisong":
+                        ps_script = (
+                            "Add-Type -AssemblyName System.Windows.Forms; "
+                            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                            "$d.Filter = 'AI Songwriter Studio Session (*.aisong)|*.aisong|All Files (*.*)|*.*'; "
+                            "$d.Title = 'Open AI Songwriter Studio Session (.aisong)'; "
+                            + (f"if (Test-Path '{init_esc}') {{ $d.InitialDirectory = '{init_esc}' }}; " if init_esc else "")
+                            + "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+                        )
+                    else:
+                        ps_script = (
+                            "Add-Type -AssemblyName System.Windows.Forms; "
+                            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                            "$d.Description = 'Choose Save Location for AI Songwriter Studio Session'; "
+                            "$d.ShowNewFolderButton = $true; "
+                            + (f"if (Test-Path '{init_esc}') {{ $d.SelectedPath = '{init_esc}' }}; " if init_esc else "")
+                            + "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+                        )
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    chosen = (proc.stdout or "").strip()
+                    if chosen:
+                        self._send_json(200, {"ok": True, "path": chosen})
+                    else:
+                        self._send_json(200, {"ok": False, "cancelled": True})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/open-folder":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip()
+                    sdir = ctx.sessions.resolve_session_dir(sid) or (ctx.paths.projects_dir / sid)
+                    if not sdir.is_dir():
+                        raise SessionFolderError("Session folder does not exist yet on disk.")
+                    if os.name == "nt":
+                        os.startfile(str(sdir))  # type: ignore[attr-defined]
+                    self._send_json(200, {"ok": True, "folderPath": str(sdir)})
+                except (SessionFolderError, OSError, ProjectError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/sessions/snapshot":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip()
+                    if not sid:
+                        raise SessionFolderError("sessionId is required.")
+                    proj = ctx.store.load_project(sid)
+                    daw_sess = ctx.daw.load_session(sid, project_store=ctx.store)
+                    res = ctx.sessions.flush_session_to_disk(sid, proj, daw_sess, create_backup=True)
+                    self._send_json(200, res)
+                except (SessionFolderError, ProjectError, DawError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_sess_pdf = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/export-lyrics-pdf", path)
+            if m_sess_pdf:
+                try:
+                    sid = m_sess_pdf.group(1)
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    proj = ctx.store.load_project(sid)
+                    inst = proj.get("instrumental") or {}
+                    title = str(body.get("title") or (proj.get("brief") or {}).get("title") or "Untitled Song")
+                    sheets = body.get("sheets") if isinstance(body.get("sheets"), list) else (proj.get("sheets") or [])
+                    bpm = body.get("bpm") or inst.get("manualBpm") or inst.get("estimatedBpm")
+                    key = body.get("musicalKey") or inst.get("manualKey") or inst.get("estimatedKey")
+                    pdf_bytes = build_lyrics_pdf_bytes(title, bpm, key, sheets)
+                    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", title).strip() or sid
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/pdf")
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_name}_Lyrics.pdf"')
+                    self.send_header("Content-Length", str(len(pdf_bytes)))
+                    self.end_headers()
+                    self.wfile.write(pdf_bytes)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
 
             if path == "/api/projects":
                 try:
@@ -1067,6 +1377,44 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, ctx.daw.get_recorder(m_daw_rec_clear.group(1)).status())
                 return
 
+            m_daw_a2m = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/audio-to-midi", path)
+            if m_daw_a2m:
+                try:
+                    body = self._read_json_body()
+                    res = ctx.daw.convert_audio_to_midi(
+                        m_daw_a2m.group(1),
+                        str(body.get("fileRelPath") or ""),
+                        bpm=float(body.get("bpm") or 120.0),
+                        min_freq_hz=float(body.get("minFreqHz") or 65.0),
+                        max_freq_hz=float(body.get("maxFreqHz") or 1100.0),
+                        rms_gate_db=float(body.get("rmsGateDb") or -38.0),
+                        project_store=ctx.store,
+                    )
+                    self._send_json(200, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_daw_as = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/audiosuite", path)
+            if m_daw_as:
+                try:
+                    body = self._read_json_body()
+                    res = ctx.daw.apply_audiosuite(
+                        m_daw_as.group(1),
+                        str(body.get("fileRelPath") or ""),
+                        operation=str(body.get("operation") or "normalize"),
+                        gain_db=float(body.get("gainDb") or 0.0),
+                        target_peak_db=float(body.get("targetPeakDb") or -0.1),
+                        semitones=float(body.get("semitones") or 0.0),
+                        vst3_plugin_path=body.get("vst3PluginPath"),
+                        raw_state_b64=body.get("rawStateB64"),
+                        project_store=ctx.store,
+                    )
+                    self._send_json(200, res)
+                except (DawError, ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             m_daw_bounce = re.fullmatch(r"/api/daw/projects/([A-Za-z0-9_-]+)/bounce", path)
             if m_daw_bounce:
                 try:
@@ -1402,6 +1750,15 @@ def create_handler(ctx: SongwriterAppContext):
                 except ProjectError as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
+            m_sess_ai_put = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/ai-data", parsed.path)
+            if m_sess_ai_put:
+                try:
+                    body = self._read_json_body()
+                    saved = ctx.sessions.save_ai_data(m_sess_ai_put.group(1), body)
+                    self._send_json(200, saved)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_DELETE(self) -> None:
@@ -1489,6 +1846,7 @@ def main() -> int:
 
     def _shutdown(signum: int, _frame: Any) -> None:
         print("\nShutting down SongwriterAI cleanly...")
+        ctx.flush_active_on_shutdown()
         ctx.foobar.shutdown()
         ctx.llama.stop()
         sys.exit(0)
@@ -1501,6 +1859,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        ctx.flush_active_on_shutdown()
         ctx.foobar.shutdown()
         ctx.llama.stop()
         httpd.server_close()

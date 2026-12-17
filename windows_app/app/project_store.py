@@ -1193,20 +1193,65 @@ def analyze_lyricist_samples(
 
 
 class ProjectStore:
-    def __init__(self, paths: AppPaths) -> None:
+    def __init__(self, paths: AppPaths, session_manager: Any | None = None) -> None:
         self.paths = paths
+        self.session_manager = session_manager
         self._io_lock = threading.RLock()
 
+    def _is_managed_session(self, project_id: str) -> bool:
+        if self.session_manager is None:
+            return False
+        return self.session_manager.resolve_session_dir(project_id) is not None
+
+    def _subdir_name(self, project_id: str, kind: str) -> str:
+        managed = self._is_managed_session(project_id)
+        if kind == "instrumental":
+            return "Main Instrumental" if managed else "media"
+        if kind == "references":
+            return "Audio References" if managed else "references"
+        if kind == "artwork":
+            return "Image References" if managed else "artwork"
+        if kind == "images":
+            return "Images" if managed else "artwork"
+        return kind
+
+    def _load_daw_session_if_present(self, pdir: Path) -> dict[str, Any] | None:
+        dfile = pdir / "daw_session.json"
+        if not dfile.is_file():
+            return None
+        try:
+            raw = json.loads(dfile.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else None
+        except Exception:
+            return None
+
     def _write_project_json(self, pdir: Path, payload: dict[str, Any]) -> None:
+        pdir.mkdir(parents=True, exist_ok=True)
         pfile = pdir / "project.json"
         tmp_file = pdir / f"project.json.{uuid.uuid4().hex[:8]}.tmp"
-        tmp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        raw_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        with open(tmp_file, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         tmp_file.replace(pfile)
+        if self.session_manager is not None:
+            pid = str(payload.get("id") or pdir.name)
+            if self.session_manager.resolve_session_dir(pid) is not None:
+                daw_sess = self._load_daw_session_if_present(pdir)
+                self.session_manager.flush_session_to_disk(pid, payload, daw_session=daw_sess)
 
     def _project_dir(self, project_id: str) -> Path:
         safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", project_id)
         if not safe_id or safe_id != project_id:
             raise ProjectError("Invalid project identifier.")
+        if self.session_manager is not None:
+            custom_dir = self.session_manager.resolve_session_dir(safe_id)
+            if custom_dir is not None:
+                return custom_dir
         return self.paths.projects_dir / safe_id
 
     def _inspect_instrumental(self, project_dir: Path, project: dict[str, Any]) -> dict[str, Any]:
@@ -1323,16 +1368,82 @@ class ProjectStore:
                         "instrumentalStatus": "corrupted",
                     }
                 )
+        seen_ids: set[str] = {str(x.get("id") or "") for x in items}
+        if self.session_manager is not None:
+            dash = self.session_manager.get_dashboard_state()
+            active_id = dash.get("activeSessionId")
+            for sess_entry in dash.get("recentSessions") or []:
+                sid = str(sess_entry.get("id") or "")
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                fp = Path(str(sess_entry.get("folderPath") or ""))
+                title_lbl = str(sess_entry.get("sessionName") or fp.name or sid)
+                if not sess_entry.get("connected"):
+                    items.append(
+                        {
+                            "id": sid,
+                            "title": f"{title_lbl} ({sess_entry.get('driveStatus') or 'Disconnected'})",
+                            "updatedAt": sess_entry.get("lastSavedAt") or "",
+                            "hasInstrumental": False,
+                            "instrumentalStatus": "disconnected",
+                            "folderPath": str(fp),
+                            "driveStatus": sess_entry.get("driveStatus"),
+                        }
+                    )
+                    continue
+                pfile = fp / "project.json"
+                if pfile.is_file():
+                    try:
+                        data = json.loads(pfile.read_text(encoding="utf-8"))
+                        inst = self._inspect_instrumental(fp, data)
+                        items.append(
+                            {
+                                "id": sid,
+                                "title": (data.get("brief") or {}).get("title") or title_lbl,
+                                "updatedAt": data.get("updatedAt", ""),
+                                "hasInstrumental": inst.get("status") == "ready",
+                                "instrumentalStatus": inst.get("status", "none"),
+                                "folderPath": str(fp),
+                                "driveStatus": "Ready",
+                            }
+                        )
+                    except Exception:
+                        pass
+            if active_id and active_id not in seen_ids:
+                act = dash.get("activeSession")
+                if isinstance(act, dict) and act.get("isUnsaved"):
+                    sp = self.session_manager.resolve_session_dir(active_id)
+                    if sp and (sp / "project.json").is_file():
+                        try:
+                            data = json.loads((sp / "project.json").read_text(encoding="utf-8"))
+                            inst = self._inspect_instrumental(sp, data)
+                            items.append(
+                                {
+                                    "id": active_id,
+                                    "title": "Untitled (Unsaved)",
+                                    "updatedAt": data.get("updatedAt", ""),
+                                    "hasInstrumental": inst.get("status") == "ready",
+                                    "instrumentalStatus": inst.get("status", "none"),
+                                    "isUnsaved": True,
+                                }
+                            )
+                        except Exception:
+                            pass
+
         items.sort(key=lambda x: x.get("updatedAt") or "", reverse=True)
         return items
 
-    def create_project(self, title: str = "") -> dict[str, Any]:
+    def create_project(self, title: str = "", project_id: str | None = None) -> dict[str, Any]:
         self.paths.ensure_managed_dirs()
         payload = default_project_payload(title=title.strip())
+        if project_id:
+            payload["id"] = str(project_id)
         pdir = self._project_dir(payload["id"])
         pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "media").mkdir(exist_ok=True)
-        (pdir / "project.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        media_sub = self._subdir_name(payload["id"], "instrumental")
+        (pdir / media_sub).mkdir(parents=True, exist_ok=True)
+        self._write_project_json(pdir, payload)
         return self.load_project(payload["id"])
 
     def load_project(self, project_id: str) -> dict[str, Any]:
@@ -1596,6 +1707,11 @@ class ProjectStore:
                 merged["activeLyricistId"] = single_lid
                 merged["activeLyricistIds"] = [single_lid]
 
+        if isinstance(payload.get("ignoredSpellingWords"), list):
+            merged["ignoredSpellingWords"] = [
+                str(w).strip() for w in payload["ignoredSpellingWords"] if str(w).strip()
+            ][:500]
+
         merged["id"] = project_id
         merged["updatedAt"] = _utc_now()
 
@@ -1606,7 +1722,15 @@ class ProjectStore:
         self,
         pdir: Path,
         rel_or_path: str | Path,
-        allowed_subdirs: tuple[str, ...] = ("media", "references", "artwork"),
+        allowed_subdirs: tuple[str, ...] = (
+            "media",
+            "Main Instrumental",
+            "references",
+            "Audio References",
+            "artwork",
+            "Image References",
+            "Images",
+        ),
     ) -> str | None:
         if not rel_or_path:
             return None
@@ -1693,15 +1817,16 @@ class ProjectStore:
                 want_ready = in_inst.get("status") == "ready" and bool(in_inst.get("relativePath"))
                 target_rel = str(in_inst.get("relativePath") or "") if want_ready else ""
                 target_sha = str(in_inst.get("sha256") or "") if want_ready else ""
+                inst_sub = self._subdir_name(project_id, "instrumental")
                 if prev_rel and (not want_ready or prev_rel != target_rel):
-                    self._stash_file_by_sha(pdir, prev_rel, ("media",))
+                    self._stash_file_by_sha(pdir, prev_rel, ("media", "Main Instrumental"))
 
                 manual_bpm = in_inst.get("manualBpm")
                 manual_key = in_inst.get("manualKey") if in_inst.get("manualKey") is not None else ""
                 loop_start = in_inst.get("loopStart")
                 loop_end = in_inst.get("loopEnd")
 
-                if want_ready and target_sha and self._restore_file_from_stash(pdir, target_rel, target_sha, "media"):
+                if want_ready and target_sha and self._restore_file_from_stash(pdir, target_rel, target_sha, inst_sub):
                     restored_inst: dict[str, Any] = {
                         "relativePath": target_rel,
                         "displayName": in_inst.get("displayName") or Path(target_rel).name,
@@ -1757,14 +1882,15 @@ class ProjectStore:
                         continue
                     prev_rel = str(prev_ref.get("relativePath") or "")
                     if prev_rel and prev_rel not in target_by_rel:
-                        self._stash_file_by_sha(pdir, prev_rel, ("references",))
+                        self._stash_file_by_sha(pdir, prev_rel, ("references", "Audio References"))
 
+                ref_sub = self._subdir_name(project_id, "references")
                 restored_refs: list[dict[str, Any]] = []
                 for ref_item in target_refs_clean:
                     rel = str(ref_item.get("relativePath") or "")
                     sha = str(ref_item.get("sha256") or "").lower()
                     if ref_item.get("status") == "ready" and rel and sha:
-                        ok = self._restore_file_from_stash(pdir, rel, sha, "references")
+                        ok = self._restore_file_from_stash(pdir, rel, sha, ref_sub)
                         if not ok:
                             continue
                         copied = dict(ref_item)
@@ -1779,7 +1905,8 @@ class ProjectStore:
             # Restore Image Reference + artwork file
             if "imageReference" in payload:
                 in_img = payload.get("imageReference")
-                artwork_dir = pdir / "artwork"
+                img_sub = self._subdir_name(project_id, "artwork")
+                artwork_dir = pdir / img_sub
                 want_img = (
                     isinstance(in_img, dict)
                     and in_img.get("status") == "ready"
@@ -1790,15 +1917,15 @@ class ProjectStore:
                 if artwork_dir.is_dir():
                     for cur_file in artwork_dir.iterdir():
                         if cur_file.is_file() and not cur_file.name.startswith("."):
-                            cur_rel = f"artwork/{cur_file.name}"
+                            cur_rel = f"{img_sub}/{cur_file.name}"
                             if not want_img or cur_rel != target_img_rel:
-                                self._stash_file_by_sha(pdir, cur_file, ("artwork",))
+                                self._stash_file_by_sha(pdir, cur_file, ("artwork", "Image References"))
 
                 if want_img and self._restore_file_from_stash(
                     pdir,
                     target_img_rel,
                     str(in_img.get("sha256") or ""),
-                    "artwork",
+                    img_sub,
                 ):
                     restored_img = dict(in_img)
                     restored_img["status"] = "ready"
@@ -1873,15 +2000,16 @@ class ProjectStore:
 
         ext = validate_audio_bytes(filename, data, content_type=content_type)
         safe_name = sanitize_filename(filename)
-        media_dir = pdir / "media"
+        media_sub = self._subdir_name(project_id, "instrumental")
+        media_dir = pdir / media_sub
         media_dir.mkdir(parents=True, exist_ok=True)
         existing_project = self.load_project(project_id)
         prev_rel = str((existing_project.get("instrumental") or {}).get("relativePath") or "")
         if prev_rel:
-            self._stash_file_by_sha(pdir, prev_rel, ("media",))
+            self._stash_file_by_sha(pdir, prev_rel, ("media", "Main Instrumental"))
         dest = media_dir / safe_name
         if dest.is_file():
-            self._stash_file_by_sha(pdir, dest, ("media",))
+            self._stash_file_by_sha(pdir, dest, ("media", "Main Instrumental"))
 
         tmp_dest = media_dir / f".{safe_name}.tmp"
         tmp_dest.write_bytes(data)
@@ -1944,7 +2072,7 @@ class ProjectStore:
         inst = dict(project.get("instrumental") or {})
         inst.update(
             {
-                "relativePath": f"media/{safe_name}",
+                "relativePath": f"{media_sub}/{safe_name}",
                 "displayName": Path(filename).name,
                 "sizeBytes": len(data),
                 "sha256": digest,
@@ -1959,7 +2087,7 @@ class ProjectStore:
         )
         project["instrumental"] = inst
         project["updatedAt"] = _utc_now()
-        (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
+        self._write_project_json(pdir, project)
         return self.load_project(project_id)
 
     def update_instrumental_metadata(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2010,7 +2138,7 @@ class ProjectStore:
         inst = dict(project.get("instrumental") or {})
         rel = inst.get("relativePath")
         if rel:
-            self._stash_file_by_sha(pdir, rel, ("media",))
+            self._stash_file_by_sha(pdir, rel, ("media", "Main Instrumental"))
         inst.update(
             {
                 "relativePath": None,
@@ -2032,7 +2160,7 @@ class ProjectStore:
         )
         project["instrumental"] = inst
         project["updatedAt"] = _utc_now()
-        (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
+        self._write_project_json(pdir, project)
         return self.load_project(project_id)
 
     def resolve_instrumental_path(self, project_id: str) -> Path:
@@ -2063,7 +2191,8 @@ class ProjectStore:
         ext = validate_audio_bytes(filename, data, content_type=content_type)
         ref_id = f"ref_{uuid.uuid4().hex[:8]}"
         safe_name = sanitize_filename(filename)
-        refs_dir = pdir / "references"
+        refs_sub = self._subdir_name(project_id, "references")
+        refs_dir = pdir / refs_sub
         refs_dir.mkdir(parents=True, exist_ok=True)
         stored_name = f"{ref_id}_{safe_name}"
         dest = refs_dir / stored_name
@@ -2105,7 +2234,7 @@ class ProjectStore:
             refs.append(
                 {
                     "id": ref_id,
-                    "relativePath": f"references/{stored_name}",
+                    "relativePath": f"{refs_sub}/{stored_name}",
                     "displayName": Path(filename).name,
                     "sizeBytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(),
@@ -2258,12 +2387,12 @@ class ProjectStore:
             if item.get("id") == ref_id:
                 rel = item.get("relativePath")
                 if rel:
-                    self._stash_file_by_sha(pdir, rel, ("references",))
+                    self._stash_file_by_sha(pdir, rel, ("references", "Audio References"))
             else:
                 kept.append(item)
         project["audioReferences"] = kept
         project["updatedAt"] = _utc_now()
-        (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
+        self._write_project_json(pdir, project)
         return self.load_project(project_id)
 
     def resolve_reference_path(self, project_id: str, ref_id: str) -> Path:
@@ -2292,14 +2421,15 @@ class ProjectStore:
             raise ProjectError("Image file is empty (0 bytes).")
 
         safe_name = sanitize_filename(filename or "artwork.png")
-        artwork_dir = pdir / "artwork"
+        artwork_sub = self._subdir_name(project_id, "artwork")
+        artwork_dir = pdir / artwork_sub
         artwork_dir.mkdir(parents=True, exist_ok=True)
 
         # Stash any previous artwork files so Undo/Redo can restore them byte-for-byte
         for old in artwork_dir.iterdir():
             if old.is_file() and not old.name.startswith("."):
                 try:
-                    self._stash_file_by_sha(pdir, old, ("artwork",))
+                    self._stash_file_by_sha(pdir, old, ("artwork", "Image References"))
                 except OSError:
                     pass
 
@@ -2376,7 +2506,7 @@ class ProjectStore:
         meta_order = _meta_order_from_layout(meta_layout)
         project["imageReference"] = {
             "id": img_id,
-            "relativePath": f"artwork/{stored_name}",
+            "relativePath": f"{artwork_sub}/{stored_name}",
             "displayName": Path(filename).name or safe_name,
             "sizeBytes": written,
             "sha256": hasher.hexdigest(),
@@ -2389,7 +2519,7 @@ class ProjectStore:
             "metaLayout": meta_layout,
         }
         project["updatedAt"] = _utc_now()
-        (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
+        self._write_project_json(pdir, project)
         return self.load_project(project_id)
 
     def update_image_reference_metadata(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2460,10 +2590,10 @@ class ProjectStore:
         project = self.load_project(project_id)
         img = project.get("imageReference")
         if isinstance(img, dict) and img.get("relativePath"):
-            self._stash_file_by_sha(pdir, img["relativePath"], ("artwork",))
+            self._stash_file_by_sha(pdir, img["relativePath"], ("artwork", "Image References"))
         project["imageReference"] = None
         project["updatedAt"] = _utc_now()
-        (pdir / "project.json").write_text(json.dumps(project, indent=2), encoding="utf-8")
+        self._write_project_json(pdir, project)
         return self.load_project(project_id)
 
     def resolve_image_reference_path(self, project_id: str) -> tuple[Path, str]:

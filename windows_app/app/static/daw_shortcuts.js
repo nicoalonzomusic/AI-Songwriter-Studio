@@ -274,6 +274,7 @@
       }
       if (ctrl && alt && !shift && low === "b") { e.preventDefault(); return dispatch("openBounceDialog"); }
       if (ctrl && alt && !shift && low === "m") { e.preventDefault(); return dispatch("toggleNarrowMix"); }
+      if (ctrl && alt && !shift && low === "g") { e.preventDefault(); return dispatch("toggleGridLines"); }
       if (ctrl && alt && !shift && code === "Tab") { e.preventDefault(); return dispatch("toggleTabToTransients"); }
       if (ctrl && alt && !shift && key === "[") { e.preventDefault(); return dispatch("adjustTrackHeight", { delta: -24 }); }
       if (ctrl && alt && !shift && key === "]") { e.preventDefault(); return dispatch("adjustTrackHeight", { delta: 24 }); }

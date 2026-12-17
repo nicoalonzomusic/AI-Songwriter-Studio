@@ -31,12 +31,23 @@ if not exist "%PYTHON_EXE%" (
     exit /b 1
 )
 
+set "OPEN_AISONG=%~1"
+set "OPEN_URL=http://127.0.0.1:8765"
+if defined OPEN_AISONG (
+    set "SONGWRITER_OPEN_AISONG=%OPEN_AISONG%"
+    for /f "usebackq delims=" %%U in (`powershell -NoProfile -Command "[System.Uri]::EscapeDataString($env:OPEN_AISONG)"`) do set "OPEN_URL=http://127.0.0.1:8765/?open_aisong=%%U"
+)
+
 REM Prevent duplicate backend processes on 127.0.0.1:8765
 powershell -NoProfile -Command "try { $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 8765); $c.Close(); exit 0 } catch { exit 1 }"
 if %errorlevel%==0 (
     echo SongwriterAI backend is already running on http://127.0.0.1:8765.
+    if defined OPEN_AISONG (
+        echo Queuing session: "%OPEN_AISONG%" ...
+        powershell -NoProfile -Command "try { $body = @{ path=$env:OPEN_AISONG; queuePending=$true } | ConvertTo-Json; Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/sessions/open' -Method POST -Body $body -ContentType 'application/json' | Out-Null } catch {}"
+    )
     echo Opening browser without starting a duplicate process...
-    start "" "http://127.0.0.1:8765"
+    start "" "%OPEN_URL%"
     exit /b 0
 )
 
@@ -45,7 +56,7 @@ echo Keep this window open while writing. Press Ctrl+C to stop cleanly.
 echo.
 
 REM Open browser after a short delay in the background, then run server in foreground
-start "" cmd /c "timeout /t 2 /nobreak >nul && start "" "http://127.0.0.1:8765""
+start "" cmd /c "timeout /t 2 /nobreak >nul && start "" "%OPEN_URL%""
 pushd "%ROOT%"
 "%PYTHON_EXE%" -m app.server
 set "EXIT_CODE=%errorlevel%"

@@ -90,7 +90,7 @@ if /I not "%CONFIRM%"=="Y" (
 REM 3. Create D:\SongwriterAI folder structure
 echo.
 echo [1/5] Creating SongwriterAI folders on D:...
-for %%D in (app runtime runtime\python runtime\llama runtime\foobar2000 models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+for %%D in (app assets runtime runtime\python runtime\llama runtime\foobar2000 models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
     if not exist "%ROOT%\%%D" (
         mkdir "%ROOT%\%%D"
         if errorlevel 1 (
@@ -329,29 +329,56 @@ if exist "%FB_EXE%" (
     echo       Place foobar2000-x64_v2*.exe ^(from https://www.foobar2000.org/windows^) and optional foo_beefweb*.fb2k-component in "%ROOT%\downloads\" and re-run SETUP.bat.
 )
 
-REM 9. Install Studio DAW audio & VST3 packages (pedalboard, sounddevice, soundfile, numpy) strictly onto D:
+REM 9. Install Studio DAW audio, MIDI & AI-pitch packages strictly onto D:
 if exist "%PY_EXE%" (
     if exist "%ROOT%\requirements.txt" (
         echo.
-        echo [Studio DAW] Checking pedalboard, sounddevice, soundfile, and numpy on D:...
-        "%PY_EXE%" -c "import pedalboard, sounddevice, soundfile, numpy" >nul 2>&1
+        echo [Studio DAW] Checking pedalboard, sounddevice, soundfile, numpy, onnxruntime, mido, python-rtmidi on D:...
+        "%PY_EXE%" -c "import pedalboard, sounddevice, soundfile, numpy, onnxruntime, mido, rtmidi" >nul 2>&1
         if errorlevel 1 (
             if exist "%ROOT%\downloads\wheels" (
-                echo Installing Studio DAW audio packages from offline "%ROOT%\downloads\wheels"...
+                echo Installing Studio DAW packages from offline "%ROOT%\downloads\wheels"...
                 "%PY_EXE%" -m pip install --no-index --find-links "%ROOT%\downloads\wheels" --cache-dir "%PIP_CACHE_DIR%" -r "%ROOT%\requirements.txt"
             ) else (
-                echo Installing Studio DAW audio packages ^(pedalboard, sounddevice, soundfile, numpy^) using cache on D:...
-                "%PY_EXE%" -m pip install --cache-dir "%PIP_CACHE_DIR%" pedalboard sounddevice soundfile numpy
+                echo Installing Studio DAW packages from requirements.txt using cache on D:...
+                "%PY_EXE%" -m pip install --cache-dir "%PIP_CACHE_DIR%" -r "%ROOT%\requirements.txt"
             )
             if errorlevel 1 (
-                echo [WARN] Optional Studio DAW pip packages not installed yet ^(built-in DSP & WAV capture fallback remain available; stage offline wheels in downloads\wheels\ or run with internet once^).
+                echo [WARN] Optional Studio DAW pip packages not installed yet ^(built-in DSP, WAV capture, and YIN fallback remain available; stage offline wheels in downloads\wheels\ or run with internet once^).
             ) else (
-                echo [OK] Studio DAW packages ^(pedalboard, sounddevice, soundfile, numpy^) installed on D:.
+                echo [OK] Studio DAW packages installed on D:.
             )
         ) else (
-            echo [OK] Studio DAW packages ^(pedalboard, sounddevice, soundfile, numpy^) already ready.
+            echo [OK] Studio DAW packages already ready.
         )
     )
+)
+
+REM 10. Generate app_icon.ico, create Desktop Shortcut, and register .aisong File Association (HKCU)
+echo.
+echo [6/6] Configuring Desktop Icon and .aisong File Association...
+set "ICON_PATH=%ROOT%\assets\app_icon.ico"
+if exist "%PY_EXE%" (
+    pushd "%ROOT%"
+    "%PY_EXE%" -m app.icon_generator >nul 2>&1
+    popd
+)
+if exist "%ICON_PATH%" (
+    set "SW_ICON_PATH=%ICON_PATH%"
+    set "SW_START_BAT=%ROOT%\START_APP.bat"
+    set "SW_ROOT_DIR=%ROOT%"
+    powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $lnk = $ws.CreateShortcut((Join-Path $desk 'AI Songwriter Studio.lnk')); $lnk.TargetPath = $env:SW_START_BAT; $lnk.WorkingDirectory = $env:SW_ROOT_DIR; $lnk.IconLocation = ($env:SW_ICON_PATH + ',0'); $lnk.Description = 'Launch AI Songwriter Studio'; $lnk.Save(); Write-Host '[OK] Created Desktop shortcut: AI Songwriter Studio.lnk'"
+    reg add "HKCU\Software\Classes\.aisong" /ve /d "SongwriterAI.Session" /f >nul 2>&1
+    reg add "HKCU\Software\Classes\SongwriterAI.Session" /ve /d "AI Songwriter Studio Session" /f >nul 2>&1
+    reg add "HKCU\Software\Classes\SongwriterAI.Session\DefaultIcon" /ve /d "\"%ICON_PATH%\",0" /f >nul 2>&1
+    reg add "HKCU\Software\Classes\SongwriterAI.Session\shell\open\command" /ve /d "\"%ROOT%\START_APP.bat\" \"%%1\"" /f >nul 2>&1
+    if errorlevel 1 (
+        echo [WARN] Could not register .aisong association in HKCU.
+    ) else (
+        echo [OK] Registered .aisong file association -> Double-clicking .aisong files opens them in AI Songwriter Studio.
+    )
+) else (
+    echo [WARN] app_icon.ico not found at "%ICON_PATH%". Run "%PY_EXE% -m app.icon_generator" once Python is ready.
 )
 
 echo.

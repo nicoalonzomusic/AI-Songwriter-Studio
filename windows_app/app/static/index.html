@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <meta name="darkreader-lock" />
-  <title>SongwriterAI Studio</title>
+  <title>AI Songwriter Studio</title>
+  <link rel="icon" href="/assets/app_icon.ico" type="image/x-icon" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/daw.css" />
 </head>
@@ -27,6 +28,24 @@
   </header>
 
   <main id="tab-studio" class="studio-shell">
+    <div id="lyricsMenuBar" class="lyrics-menubar" role="menubar" aria-label="Lyrics Studio menu bar">
+      <div id="lyricsMenuItems" class="lyrics-menus-left"></div>
+      <div class="lyrics-menubar-right">
+        <button id="btnOpenSessionDashboard" class="lyrics-session-switch-btn" type="button" title="Open Startup Dashboard (Sessions)">Sessions</button>
+        <span id="lyricsSessionStatus" class="lyrics-session-status tabular-nums">Untitled (Unsaved)</span>
+      </div>
+    </div>
+    <div id="syllableRhymeStrip" class="syllable-rhyme-strip hidden" aria-label="Syllable Counter and Rhyme Helper">
+      <div id="syllableStripBox" class="syllable-strip-box hidden">
+        <span class="strip-label">Syllables/Line</span>
+        <span id="syllableCountsInline" class="syllable-counts-inline tabular-nums"></span>
+      </div>
+      <div id="rhymeStripBox" class="rhyme-strip-box hidden">
+        <span class="strip-label">Rhyme Helper</span>
+        <input id="rhymeQueryInput" class="rhyme-query-input" type="text" placeholder="Type word or click lyric..." aria-label="Word to find rhymes for" />
+        <div id="rhymeResultsInline" class="rhyme-results-inline"></div>
+      </div>
+    </div>
     <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
 
     <div id="studioLayout" class="studio-layout">
@@ -777,8 +796,263 @@
     </div>
   </div>
 
+  <!-- PRO TOOLS 2021 STARTUP DASHBOARD MODAL -->
+  <div id="sessionDashboardModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Session Dashboard">
+    <div class="pt-dash-card">
+      <div class="pt-dash-header">
+        <div class="pt-dash-title-wrap">
+          <span class="pt-dash-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
+          </span>
+          <div>
+            <h2 class="pt-dash-title">AI Songwriter Studio — Dashboard</h2>
+            <p class="pt-dash-subtitle">Create an isolated self-contained session folder, reopen recent work across any drive, or start blank.</p>
+          </div>
+        </div>
+        <button id="btnDashClose" class="pt-dash-close-btn" type="button" title="Dismiss into Blank Session (Unsaved)" aria-label="Close Dashboard">&times;</button>
+      </div>
+
+      <div class="pt-dash-tabs" role="tablist" aria-label="Dashboard mode">
+        <button id="dashTabCreate" class="pt-dash-tab active" data-dash-tab="create" type="button" role="tab" aria-selected="true">Create</button>
+        <button id="dashTabRecent" class="pt-dash-tab" data-dash-tab="recent" type="button" role="tab" aria-selected="false">Recent</button>
+        <button id="dashTabOpen" class="pt-dash-tab" data-dash-tab="open" type="button" role="tab" aria-selected="false">Open from Disk</button>
+      </div>
+
+      <!-- TAB 1: CREATE -->
+      <div id="dashPanelCreate" class="pt-dash-panel">
+        <div class="pt-dash-form-grid">
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="dashCreateTitle" class="pt-dash-label">Session Title</label>
+            <input id="dashCreateTitle" class="pt-dash-input" type="text" placeholder="e.g., Dark Knight" autocomplete="off" />
+          </div>
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="dashCreateRoot" class="pt-dash-label">Save Location (Parent Drive / Folder)</label>
+            <div class="pt-dash-row-inline">
+              <input id="dashCreateRoot" class="pt-dash-input mono" type="text" placeholder="E:\" />
+              <button id="btnDashBrowseCreateRoot" class="pt-dash-btn" type="button">Browse...</button>
+            </div>
+            <div id="dashCreatePreviewPath" class="pt-dash-path-preview mono">Creates isolated folder + .aisong manifest</div>
+          </div>
+          <div class="pt-dash-field">
+            <label for="dashCreateBitDepth" class="pt-dash-label">Bit Depth</label>
+            <select id="dashCreateBitDepth" class="pt-dash-select">
+              <option value="16">16-bit PCM</option>
+              <option value="24" selected>24-bit PCM (Default)</option>
+              <option value="32">32-bit Float</option>
+            </select>
+          </div>
+          <div class="pt-dash-field">
+            <label for="dashCreateSampleRate" class="pt-dash-label">Sample Rate</label>
+            <select id="dashCreateSampleRate" class="pt-dash-select">
+              <option value="44100">44.1 kHz</option>
+              <option value="48000" selected>48 kHz (Default)</option>
+              <option value="88200">88.2 kHz</option>
+              <option value="96000">96 kHz</option>
+              <option value="192000">192 kHz</option>
+            </select>
+          </div>
+        </div>
+        <div id="dashCreateError" class="alert-box hidden"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnDashBlankCreate" class="pt-dash-btn pt-dash-btn-secondary" type="button">Open Blank Session (Unsaved)</button>
+          <button id="btnDashDoCreate" class="pt-dash-btn pt-dash-btn-primary" type="button">Create Session</button>
+        </div>
+      </div>
+
+      <!-- TAB 2: RECENT -->
+      <div id="dashPanelRecent" class="pt-dash-panel hidden">
+        <div class="pt-dash-recent-toolbar">
+          <span class="pt-dash-label">Previously Created Sessions</span>
+          <button id="btnDashRefreshRecent" class="pt-dash-btn pt-dash-btn-compact" type="button">Refresh Drives</button>
+        </div>
+        <div id="dashRecentList" class="pt-dash-recent-list" tabindex="0" aria-label="Recent sessions list"></div>
+        <div id="dashRecentError" class="alert-box hidden"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnDashBlankRecent" class="pt-dash-btn pt-dash-btn-secondary" type="button">Open Blank Session (Unsaved)</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: OPEN FROM DISK -->
+      <div id="dashPanelOpen" class="pt-dash-panel hidden">
+        <div class="pt-dash-form-grid">
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="dashOpenPath" class="pt-dash-label">Session File (.aisong) or Session Folder Path</label>
+            <div class="pt-dash-row-inline">
+              <input id="dashOpenPath" class="pt-dash-input mono" type="text" placeholder="E:\Dark Knight\Dark Knight.aisong" autocomplete="off" />
+              <button id="btnDashBrowseOpen" class="pt-dash-btn" type="button">Browse .aisong...</button>
+            </div>
+            <p class="meta-text">All audio stems, references, images, text sheets, BPM/Key, and AI data resolve relatively inside the session folder.</p>
+          </div>
+        </div>
+        <div id="dashOpenError" class="alert-box hidden"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnDashBlankOpen" class="pt-dash-btn pt-dash-btn-secondary" type="button">Open Blank Session (Unsaved)</button>
+          <button id="btnDashDoOpen" class="pt-dash-btn pt-dash-btn-primary" type="button">Open Session</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SAVE SESSION / SAVE AS DIALOG -->
+  <div id="saveSessionModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Save Session">
+    <div class="pt-dash-card pt-dash-card-compact">
+      <div class="pt-dash-header">
+        <div>
+          <h2 id="saveModalHeading" class="pt-dash-title">Save Session</h2>
+          <p id="saveModalSubheading" class="pt-dash-subtitle">Create a self-contained session folder and migrate all current work.</p>
+        </div>
+        <button id="btnSaveModalClose" class="pt-dash-close-btn" type="button" aria-label="Close Save Session dialog">&times;</button>
+      </div>
+      <div class="pt-dash-panel">
+        <div class="pt-dash-form-grid">
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="saveModalTitle" class="pt-dash-label">Session Title</label>
+            <input id="saveModalTitle" class="pt-dash-input" type="text" placeholder="e.g., Dark Knight" />
+          </div>
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="saveModalRoot" class="pt-dash-label">Save Location</label>
+            <div class="pt-dash-row-inline">
+              <input id="saveModalRoot" class="pt-dash-input mono" type="text" placeholder="E:\" />
+              <button id="btnSaveModalBrowse" class="pt-dash-btn" type="button">Browse...</button>
+            </div>
+            <div id="saveModalPreviewPath" class="pt-dash-path-preview mono"></div>
+          </div>
+          <div class="pt-dash-field">
+            <label for="saveModalBitDepth" class="pt-dash-label">Bit Depth</label>
+            <select id="saveModalBitDepth" class="pt-dash-select">
+              <option value="16">16-bit PCM</option>
+              <option value="24" selected>24-bit PCM</option>
+              <option value="32">32-bit Float</option>
+            </select>
+          </div>
+          <div class="pt-dash-field">
+            <label for="saveModalSampleRate" class="pt-dash-label">Sample Rate</label>
+            <select id="saveModalSampleRate" class="pt-dash-select">
+              <option value="44100">44.1 kHz</option>
+              <option value="48000" selected>48 kHz</option>
+              <option value="88200">88.2 kHz</option>
+              <option value="96000">96 kHz</option>
+              <option value="192000">192 kHz</option>
+            </select>
+          </div>
+        </div>
+        <div id="saveModalError" class="alert-box hidden"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnSaveModalCancel" class="pt-dash-btn pt-dash-btn-secondary" type="button">Cancel</button>
+          <button id="btnSaveModalConfirm" class="pt-dash-btn pt-dash-btn-primary" type="button">Save Session</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FIND & REPLACE MODAL (LYRICS EDIT MENU) -->
+  <div id="findReplaceModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Find and Replace Lyrics">
+    <div class="pt-dash-card pt-dash-card-compact">
+      <div class="pt-dash-header">
+        <h2 class="pt-dash-title">Find &amp; Replace</h2>
+        <button id="btnCloseFindReplace" class="pt-dash-close-btn" type="button" aria-label="Close Find and Replace">&times;</button>
+      </div>
+      <div class="pt-dash-panel">
+        <div class="pt-dash-form-grid">
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="inputFindQuery" class="pt-dash-label">Find</label>
+            <input id="inputFindQuery" class="pt-dash-input" type="text" placeholder="Text to find..." />
+          </div>
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="inputReplaceText" class="pt-dash-label">Replace with</label>
+            <input id="inputReplaceText" class="pt-dash-input" type="text" placeholder="Replacement text..." />
+          </div>
+          <div class="pt-dash-field pt-dash-field-full">
+            <label class="pt-dash-checkbox-label">
+              <input id="chkFindMatchCase" type="checkbox" />
+              <span>Match case</span>
+            </label>
+          </div>
+        </div>
+        <div id="findReplaceStatus" class="meta-text"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnFindNext" class="pt-dash-btn" type="button">Find Next</button>
+          <button id="btnReplaceOne" class="pt-dash-btn" type="button">Replace</button>
+          <button id="btnReplaceAll" class="pt-dash-btn pt-dash-btn-primary" type="button">Replace All</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PREFERENCES / SETUP MODAL -->
+  <div id="sessionPrefsModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Lyrics & Session Preferences">
+    <div class="pt-dash-card pt-dash-card-compact">
+      <div class="pt-dash-header">
+        <h2 class="pt-dash-title">Preferences &amp; Default Save Location</h2>
+        <button id="btnClosePrefsModal" class="pt-dash-close-btn" type="button" aria-label="Close Preferences">&times;</button>
+      </div>
+      <div class="pt-dash-panel">
+        <div class="pt-dash-form-grid">
+          <div class="pt-dash-field pt-dash-field-full">
+            <label for="prefsDefaultRoot" class="pt-dash-label">Default Save Location</label>
+            <div class="pt-dash-row-inline">
+              <input id="prefsDefaultRoot" class="pt-dash-input mono" type="text" placeholder="E:\" />
+              <button id="btnPrefsBrowseRoot" class="pt-dash-btn" type="button">Browse...</button>
+            </div>
+          </div>
+          <div class="pt-dash-field">
+            <label for="prefsFontSize" class="pt-dash-label">Lyrics Font Size</label>
+            <select id="prefsFontSize" class="pt-dash-select">
+              <option value="compact">Compact (13px)</option>
+              <option value="standard" selected>Standard (15px)</option>
+              <option value="large">Large (18px)</option>
+            </select>
+          </div>
+          <div class="pt-dash-field">
+            <label class="pt-dash-label">Real-Time Auto-Save</label>
+            <label class="pt-dash-checkbox-label">
+              <input id="chkPrefsAutoSave" type="checkbox" checked />
+              <span>Flush atomic saves automatically</span>
+            </label>
+          </div>
+        </div>
+        <div id="prefsError" class="alert-box hidden"></div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnPrefsCancel" class="pt-dash-btn pt-dash-btn-secondary" type="button">Cancel</button>
+          <button id="btnPrefsSave" class="pt-dash-btn pt-dash-btn-primary" type="button">Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- KEYBOARD SHORTCUTS HELP MODAL -->
+  <div id="shortcutsHelpModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts Guide">
+    <div class="pt-dash-card pt-dash-card-compact">
+      <div class="pt-dash-header">
+        <h2 class="pt-dash-title">Keyboard Shortcuts Guide</h2>
+        <button id="btnCloseShortcutsHelp" class="pt-dash-close-btn" type="button" aria-label="Close Shortcuts Guide">&times;</button>
+      </div>
+      <div class="pt-dash-panel">
+        <div class="pt-shortcuts-table">
+          <div class="pt-shortcut-row"><span>Save Session / Open Save Dialog if Blank</span><kbd>Ctrl+S</kbd></div>
+          <div class="pt-shortcut-row"><span>Undo Lyric Edit</span><kbd>Ctrl+Z</kbd></div>
+          <div class="pt-shortcut-row"><span>Redo Lyric Edit</span><kbd>Ctrl+Shift+Z / Ctrl+Y</kbd></div>
+          <div class="pt-shortcut-row"><span>Find &amp; Replace in Active Sheet</span><kbd>Ctrl+F</kbd></div>
+          <div class="pt-shortcut-row"><span>New Session Dashboard</span><kbd>File &gt; New Session</kbd></div>
+          <div class="pt-shortcut-row"><span>Open Session (.aisong)</span><kbd>File &gt; Open Session</kbd></div>
+          <div class="pt-shortcut-row"><span>Studio DAW: Toggle Edit / Mix</span><kbd>Ctrl+=</kbd></div>
+          <div class="pt-shortcut-row"><span>Studio DAW: Play / Stop</span><kbd>Space</kbd></div>
+          <div class="pt-shortcut-row"><span>Studio DAW: Record Arm / Capture</span><kbd>Ctrl+Space / F12</kbd></div>
+          <div class="pt-shortcut-row"><span>Studio DAW: Commands Focus (a..z)</span><kbd>Alt+K</kbd></div>
+        </div>
+        <div class="pt-dash-panel-actions">
+          <button id="btnShortcutsOk" class="pt-dash-btn pt-dash-btn-primary" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GLOBAL CTRL+S SAVE TOAST -->
+  <div id="globalSaveToast" class="global-save-toast hidden" role="status" aria-live="polite"></div>
+
   <script src="/daw_shortcuts.js"></script>
   <script src="/daw.js"></script>
+  <script src="/session_dashboard.js"></script>
   <script src="/app.js"></script>
   <script src="/spellcheck.js"></script>
 </body>
