@@ -1,12 +1,65 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, Search, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FolderOpen, RefreshCw, Search, X } from 'lucide-react';
 import {
   CloudSessionRecord,
   analyzeLyricsSyllables,
-  suggestRhymesForWord,
 } from './sessionFolderSimulator';
 
-export type LyricsFontSizeMode = 'compact' | 'standard' | 'large';
+export type LyricsFontSizeMode = 'compact' | 'standard' | 'large' | 'xlarge';
+
+export interface RhymeHelperSuggestion {
+  text: string;
+  syllables: number;
+  rhymeType: string;
+  whyItFits: string;
+}
+
+export interface RhymeSessionContext {
+  brief?: {
+    title?: string;
+    subject?: string;
+    perspective?: string;
+    emotionalDirection?: string;
+    emotionalIntensity?: string;
+    syllableTarget?: number | null;
+  };
+  sheets?: Array<{
+    sheetNumber: number;
+    title?: string;
+    lyricsText: string;
+    isActive?: boolean;
+  }>;
+  instrumental?: {
+    displayName?: string;
+    bpm?: string;
+    musicalKey?: string;
+    vibeSummary?: string;
+    notes?: string;
+    detectedLyrics?: string;
+    markers?: Array<{ title?: string; promptText?: string }>;
+  };
+  audioReferences?: Array<{
+    name: string;
+    vibeSummary?: string;
+    bpm?: number | string | null;
+    musicalKey?: string;
+    detectedLyrics?: string;
+    notes?: string;
+  }>;
+  imageReferences?: Array<{
+    name: string;
+    description?: string;
+    vibeSummary?: string;
+    regionNotes?: string;
+    isCurrentlyDisplayed?: boolean;
+  }>;
+  activeLyricists?: Array<{
+    name: string;
+    personality?: string;
+    voiceProfile?: string;
+    sampleLyrics?: string;
+  }>;
+}
 
 export interface LyricsMenuBarProps {
   activeRecord: CloudSessionRecord;
@@ -16,6 +69,7 @@ export interface LyricsMenuBarProps {
   spellCheckEnabled: boolean;
   fontSizeMode: LyricsFontSizeMode;
   activeLyricsText: string;
+  rhymeSessionContext?: RhymeSessionContext;
   findReplaceOpen: boolean;
   onSetFindReplaceOpen: (open: boolean) => void;
   onOpenDashboard: (tab?: 'create' | 'recent' | 'open') => void;
@@ -57,6 +111,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
   spellCheckEnabled,
   fontSizeMode,
   activeLyricsText,
+  rhymeSessionContext,
   findReplaceOpen,
   onSetFindReplaceOpen,
   onOpenDashboard,
@@ -90,6 +145,64 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
   const [findStatus, setFindStatus] = useState<string>('');
 
   const [rhymeInput, setRhymeInput] = useState<string>('');
+  const [rhymeSuggestions, setRhymeSuggestions] = useState<RhymeHelperSuggestion[]>([]);
+  const [rhymeTargetSyllables, setRhymeTargetSyllables] = useState<number | null>(null);
+  const [rhymeLoading, setRhymeLoading] = useState<boolean>(false);
+  const [rhymeError, setRhymeError] = useState<string | null>(null);
+  const rhymeAbortRef = useRef<AbortController | null>(null);
+  const rhymeSeenByTargetRef = useRef<Map<string, string[]>>(new Map());
+  const rhymeRefreshCountByTargetRef = useRef<Map<string, number>>(new Map());
+  const rhymeSessionContextRef = useRef<RhymeSessionContext | undefined>(rhymeSessionContext);
+  rhymeSessionContextRef.current = rhymeSessionContext;
+  const rhymeCurrentTargetRef = useRef<string>('');
+  const [showEnteredSyllables, setShowEnteredSyllables] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem('songwriter_rhyme_show_entered_syl');
+      if (v === '0' || v === 'false') return false;
+      if (v === '1' || v === 'true') return true;
+    } catch {}
+    return true;
+  });
+  const [showGeneratedSyllables, setShowGeneratedSyllables] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem('songwriter_rhyme_show_generated_syl');
+      if (v === '1' || v === 'true') return true;
+      if (v === '0' || v === 'false') return false;
+    } catch {}
+    return false;
+  });
+  const [rhymeCtxMenu, setRhymeCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const rhymeCtxMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_rhyme_show_entered_syl', showEnteredSyllables ? '1' : '0');
+    } catch {}
+  }, [showEnteredSyllables]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_rhyme_show_generated_syl', showGeneratedSyllables ? '1' : '0');
+    } catch {}
+  }, [showGeneratedSyllables]);
+
+  useEffect(() => {
+    if (!rhymeCtxMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (rhymeCtxMenuRef.current && !rhymeCtxMenuRef.current.contains(e.target as Node)) {
+        setRhymeCtxMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRhymeCtxMenu(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [rhymeCtxMenu]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -111,21 +224,105 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
     };
   }, [openMenu]);
 
-  // Extract last typed word in active sheet for auto rhyme lookup
-  const lastWordFromLyrics = useMemo(() => {
-    const words = String(activeLyricsText || '')
-      .trim()
-      .split(/\s+/)
-      .filter((w) => /[a-zA-Z]/.test(w));
-    const tail = words[words.length - 1] || '';
-    return tail.replace(/[^a-zA-Z'-]/g, '');
-  }, [activeLyricsText]);
+  // Rhyme Helper must only work on text explicitly entered into its input rectangle and submitted via Enter
+  const enteredRhymeText = rhymeInput.trim();
+  const estimatedTargetSyllables = useMemo(() => {
+    if (!enteredRhymeText) return null;
+    const rows = analyzeLyricsSyllables(enteredRhymeText);
+    const total = rows.reduce((acc, r) => acc + (r.isTag ? 0 : r.syllables), 0);
+    return total > 0 ? total : null;
+  }, [enteredRhymeText]);
 
-  const effectiveRhymeWord = (rhymeInput.trim() || lastWordFromLyrics).trim();
-  const rhymeSuggestions = useMemo(
-    () => (rhymeHelperEnabled && effectiveRhymeWord ? suggestRhymesForWord(effectiveRhymeWord) : []),
-    [rhymeHelperEnabled, effectiveRhymeWord]
+  const fetchAiRhymes = useCallback(
+    async (rawTarget: string, opts?: { isRefresh?: boolean }) => {
+      const target = rawTarget.trim();
+      if (!target) {
+        rhymeAbortRef.current?.abort();
+        setRhymeSuggestions([]);
+        setRhymeTargetSyllables(null);
+        setRhymeError(null);
+        setRhymeLoading(false);
+        return;
+      }
+      const key = target.toLowerCase();
+      const prevSeen = rhymeSeenByTargetRef.current.get(key) || [];
+      const prevCount = rhymeRefreshCountByTargetRef.current.get(key) || 0;
+      const nextCount = opts?.isRefresh ? prevCount + 1 : prevCount;
+      const excludeList = opts?.isRefresh ? prevSeen : [];
+
+      rhymeAbortRef.current?.abort();
+      const ac = new AbortController();
+      rhymeAbortRef.current = ac;
+      rhymeCurrentTargetRef.current = key;
+      setRhymeLoading(true);
+      setRhymeError(null);
+
+      const sylRows = analyzeLyricsSyllables(target);
+      const localSylCount = sylRows.reduce((acc, r) => acc + (r.isTag ? 0 : r.syllables), 0) || null;
+
+      try {
+        const resp = await fetch('/api/preview/rhyme-helper', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ac.signal,
+          body: JSON.stringify({
+            targetText: target,
+            targetSyllables: localSylCount,
+            excludeList,
+            refreshCount: nextCount,
+            sessionContext: rhymeSessionContextRef.current || {
+              sheets: [{ sheetNumber: 1, lyricsText: activeLyricsText, isActive: true }],
+            },
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (ac.signal.aborted || rhymeCurrentTargetRef.current !== key) return;
+        if (!resp.ok) {
+          throw new Error(data?.error || `Rhyme Helper request failed (${resp.status})`);
+        }
+        const incoming: RhymeHelperSuggestion[] = Array.isArray(data?.suggestions)
+          ? data.suggestions
+              .map((s: any) => ({
+                text: String(s?.text || '').trim(),
+                syllables: Math.max(1, Math.round(Number(s?.syllables) || 1)),
+                rhymeType: String(s?.rhymeType || 'perfect').trim(),
+                whyItFits: String(s?.whyItFits || '').trim(),
+              }))
+              .filter((s: RhymeHelperSuggestion) => Boolean(s.text))
+          : [];
+        const updatedSeen = Array.from(
+          new Set([...(opts?.isRefresh ? prevSeen : []), ...incoming.map((s) => s.text)])
+        );
+        rhymeSeenByTargetRef.current.set(key, updatedSeen);
+        rhymeRefreshCountByTargetRef.current.set(key, nextCount);
+        setRhymeSuggestions(incoming);
+        setRhymeTargetSyllables(
+          Number.isFinite(Number(data?.targetSyllables)) && Number(data.targetSyllables) > 0
+            ? Math.round(Number(data.targetSyllables))
+            : localSylCount
+        );
+      } catch (err) {
+        if (ac.signal.aborted) return;
+        setRhymeError(err instanceof Error ? err.message : 'Unable to fetch contextual rhymes.');
+      } finally {
+        if (!ac.signal.aborted && rhymeCurrentTargetRef.current === key) {
+          setRhymeLoading(false);
+        }
+      }
+    },
+    [activeLyricsText]
   );
+
+  useEffect(() => {
+    if (!rhymeHelperEnabled || !enteredRhymeText) {
+      rhymeAbortRef.current?.abort();
+      rhymeCurrentTargetRef.current = '';
+      setRhymeSuggestions([]);
+      setRhymeTargetSyllables(null);
+      setRhymeError(null);
+      setRhymeLoading(false);
+    }
+  }, [rhymeHelperEnabled, enteredRhymeText]);
 
   const syllableSummary = useMemo(() => {
     if (!syllableCounterEnabled) return null;
@@ -192,6 +389,10 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
         {
           label: `Editor Text: Large ${fontSizeMode === 'large' ? '(Active)' : ''}`,
           onClick: () => onSetFontSizeMode('large'),
+        },
+        {
+          label: `Editor Text: Extra Large ${fontSizeMode === 'xlarge' ? '(Active)' : ''}`,
+          onClick: () => onSetFontSizeMode('xlarge'),
         },
       ],
     },
@@ -400,28 +601,153 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           )}
 
           {rhymeHelperEnabled && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-semibold text-zinc-300">Rhyme Helper:</span>
-              <input
-                type="text"
-                placeholder={lastWordFromLyrics || 'word...'}
-                value={rhymeInput}
-                onChange={(e) => setRhymeInput(e.target.value)}
-                className="w-24 px-1.5 py-0.5 text-[11px] rounded-sm border border-[#444444] bg-[#101013] text-zinc-100"
-              />
-              {rhymeSuggestions.slice(0, 8).map((rw) => (
-                <button
-                  key={rw}
-                  type="button"
-                  onClick={() => onInsertRhymeWord(rw)}
-                  title={`Click to insert "${rw}" into active lyrics sheet`}
-                  className="px-1.5 py-0.5 rounded-sm border border-[#3e4652] bg-[#242830] hover:bg-[#3a6ea5] hover:text-white text-zinc-200 cursor-pointer"
+            <div
+              className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setRhymeCtxMenu({
+                  x: Math.min(e.clientX, window.innerWidth - 260),
+                  y: Math.min(e.clientY, window.innerHeight - 100),
+                });
+              }}
+              title="Right-click to toggle syllable counts"
+            >
+              <span className="font-semibold text-zinc-300 shrink-0">Rhyme Helper:</span>
+              <div
+                className="relative inline-flex items-center rounded-sm border border-[#444444] focus-within:border-[#3a6ea5] bg-[#101013] max-w-full"
+                style={{ minWidth: '124px' }}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`invisible whitespace-pre pointer-events-none px-1.5 py-0.5 text-[11px] font-sans ${
+                    enteredRhymeText.length > 0 ? 'pr-6' : ''
+                  }`}
                 >
-                  {rw}
-                </button>
-              ))}
+                  {rhymeInput || 'word or phrase...'}
+                </span>
+                <input
+                  type="text"
+                  placeholder="word or phrase..."
+                  value={rhymeInput}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setRhymeInput(nextVal);
+                    if (nextVal.trim().toLowerCase() !== rhymeCurrentTargetRef.current) {
+                      setRhymeSuggestions([]);
+                      setRhymeTargetSyllables(null);
+                      setRhymeError(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && enteredRhymeText) {
+                      e.preventDefault();
+                      const sameTarget =
+                        rhymeCurrentTargetRef.current === enteredRhymeText.toLowerCase() &&
+                        rhymeSuggestions.length > 0;
+                      void fetchAiRhymes(enteredRhymeText, { isRefresh: sameTarget });
+                    }
+                  }}
+                  aria-label="Word or phrase to find contextual rhymes for"
+                  className={`absolute inset-0 w-full h-full px-1.5 py-0.5 text-[11px] bg-transparent text-zinc-100 placeholder-zinc-500 focus:outline-none ${
+                    enteredRhymeText.length > 0 ? 'pr-6' : ''
+                  }`}
+                />
+                {enteredRhymeText.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={rhymeLoading}
+                    onClick={() => void fetchAiRhymes(enteredRhymeText, { isRefresh: rhymeSuggestions.length > 0 && rhymeCurrentTargetRef.current === enteredRhymeText.toLowerCase() })}
+                    title="Refresh for a brand-new set of contextual rhyme suggestions"
+                    aria-label="Refresh rhyme suggestions"
+                    className="absolute right-0.5 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-sm text-zinc-400 hover:text-white hover:bg-[#2a2e38] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${rhymeLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+              </div>
+              {showEnteredSyllables && estimatedTargetSyllables && enteredRhymeText && (
+                <span
+                  className="px-1 py-0.5 rounded-sm border border-[#2f343f] bg-[#1a1d24] font-mono tabular-nums text-[10px] text-zinc-400 shrink-0"
+                  title={`Estimated syllables for "${enteredRhymeText}"`}
+                >
+                  {rhymeTargetSyllables ?? estimatedTargetSyllables} syl
+                </span>
+              )}
+              {rhymeLoading && rhymeSuggestions.length === 0 && (
+                <span className="text-[11px] text-zinc-400 italic">Finding contextual rhymes...</span>
+              )}
+              {rhymeError && (
+                <span className="text-[11px] text-red-400" title={rhymeError}>
+                  {rhymeError}
+                </span>
+              )}
+              {!rhymeError &&
+                rhymeSuggestions.map((item) => (
+                  <button
+                    key={`${item.text}-${item.syllables}`}
+                    type="button"
+                    onClick={() => onInsertRhymeWord(item.text)}
+                    title={`Insert "${item.text}"${
+                      showGeneratedSyllables ? ` · ${item.syllables} syl` : ''
+                    } · ${item.rhymeType}${item.whyItFits ? ` — ${item.whyItFits}` : ''}`}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-zinc-200 cursor-pointer hover:bg-[#3a6ea5] hover:border-[#5b8ec4] hover:text-white ${
+                      item.rhymeType === 'exact-syllable'
+                        ? 'border-[#4a6a8a] bg-[#1d2b3a]'
+                        : 'border-[#3e4652] bg-[#242830]'
+                    }`}
+                  >
+                    <span>{item.text}</span>
+                    {showGeneratedSyllables && (
+                      <span className="text-[9px] font-mono tabular-nums text-zinc-400">{item.syllables}s</span>
+                    )}
+                  </button>
+                ))}
             </div>
           )}
+        </div>
+      )}
+
+      {rhymeCtxMenu && (
+        <div
+          ref={rhymeCtxMenuRef}
+          role="menu"
+          aria-label="Rhyme Helper syllable options"
+          className="fixed min-w-[248px] py-1 rounded-sm shadow-2xl border"
+          style={{
+            left: `${rhymeCtxMenu.x}px`,
+            top: `${rhymeCtxMenu.y}px`,
+            background: '#2b2b2b',
+            borderColor: '#444444',
+            zIndex: 10050,
+          }}
+        >
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={showEnteredSyllables}
+            onClick={() => {
+              setShowEnteredSyllables((v) => !v);
+              setRhymeCtxMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left text-[11px] text-[#e6e7eb] hover:bg-[#3a6ea5] hover:text-white flex items-center justify-between gap-3 cursor-pointer"
+          >
+            <span>Show syllables for entered text</span>
+            <span className="font-mono text-[10px]">{showEnteredSyllables ? 'ON' : 'OFF'}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={showGeneratedSyllables}
+            onClick={() => {
+              setShowGeneratedSyllables((v) => !v);
+              setRhymeCtxMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left text-[11px] text-[#e6e7eb] hover:bg-[#3a6ea5] hover:text-white flex items-center justify-between gap-3 cursor-pointer"
+          >
+            <span>Show syllables for generated rhymes</span>
+            <span className="font-mono text-[10px]">{showGeneratedSyllables ? 'ON' : 'OFF'}</span>
+          </button>
         </div>
       )}
     </div>

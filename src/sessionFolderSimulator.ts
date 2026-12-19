@@ -119,6 +119,12 @@ export interface CloudAiDataPayload {
   activeLyricistIds: string[];
   savedLibraryRefs?: Array<Record<string, unknown>>;
   aiNotes?: string[];
+  aiThreads?: Array<Record<string, unknown>>;
+  activeAiThreadId?: string | null;
+  aiLibraryItems?: Array<Record<string, unknown>>;
+  aiBots?: Array<Record<string, unknown>>;
+  aiProjects?: Array<Record<string, unknown>>;
+  aiModelSettings?: Record<string, unknown> | null;
 }
 
 export interface CloudAisongManifest {
@@ -519,6 +525,10 @@ export async function readCloudSessionBlob(sessionId: string, relPath: string): 
   });
 }
 
+export async function persistCloudSessionBlob(sessionId: string, relPath: string, blob: Blob): Promise<string> {
+  return persistBlob(sessionId, relPath, blob);
+}
+
 function structuredCloneSafe<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
@@ -642,6 +652,12 @@ function emptyAiData(): CloudAiDataPayload {
     activeLyricistIds: [],
     savedLibraryRefs: [],
     aiNotes: [],
+    aiThreads: [],
+    activeAiThreadId: null,
+    aiLibraryItems: [],
+    aiBots: [],
+    aiProjects: [],
+    aiModelSettings: null,
   };
 }
 
@@ -1016,7 +1032,7 @@ async function buildUpdatedRecord(
     });
   }
 
-  // 6. AI Data/ — completely isolated!
+  // 6. AI Data/ & Images/ — completely isolated per session!
   const aiDataClean = structuredCloneSafe(payload.aiData || emptyAiData());
   const aiJson = JSON.stringify(aiDataClean, null, 2);
   subfolders['AI Data'].push({
@@ -1028,6 +1044,25 @@ async function buildUpdatedRecord(
     updatedAt: now,
     textContent: aiJson,
   });
+
+  if (Array.isArray(aiDataClean.aiLibraryItems)) {
+    for (const item of aiDataClean.aiLibraryItems) {
+      if (!item || typeof item !== 'object') continue;
+      const rel = String(item.relativePath || '');
+      const fname = String(item.filename || '');
+      if (!rel || !fname) continue;
+      const targetSub = item.subfolder === 'Images' ? 'Images' : 'AI Data';
+      subfolders[targetSub].push({
+        relativePath: rel,
+        subfolder: targetSub,
+        name: fname,
+        mimeType: String(item.mimeType || 'image/png'),
+        sizeBytes: Number(item.sizeBytes || 0),
+        updatedAt: String(item.createdAt || now),
+        blobKey: `${sessionId}::${rel}`,
+      });
+    }
+  }
 
   // 7. Audio Files/ + scrubbed DAW session
   const scrubbedDaw = scrubDawSessionForManifest(

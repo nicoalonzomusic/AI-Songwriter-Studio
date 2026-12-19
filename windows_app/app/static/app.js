@@ -1130,6 +1130,9 @@
     const activeSessEntry = window.SongwriterSessions?.getActiveEntry?.();
     setSaveStatus(activeSessEntry?.isUnsaved ? "Unsaved (Blank)" : "Session Loaded");
     window.dispatchEvent(new CustomEvent("songwriter:state-sync", { detail: { projectId: proj.id } }));
+    if (window.SongwriterAiWorkspace && typeof window.SongwriterAiWorkspace.onSessionChanged === "function") {
+      window.SongwriterAiWorkspace.onSessionChanged(proj.id, activeSessEntry || null);
+    }
   }
 
   async function loadProject(projectId) {
@@ -4888,6 +4891,9 @@
     }
   }
 
+  let openExportModalRef = () => {};
+  let toggleMainInstrumentalPlayRef = () => {};
+
   function wireEvents() {
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4898,9 +4904,14 @@
         el("tab-studio").classList.toggle("hidden", tab !== "studio");
         const dawEl = el("tab-daw");
         if (dawEl) dawEl.classList.toggle("hidden", tab !== "daw");
+        const aiEl = el("tab-ai");
+        if (aiEl) aiEl.classList.toggle("hidden", tab !== "ai");
         el("tab-diagnostics").classList.toggle("hidden", tab !== "diagnostics");
         if (window.SongwriterDaw && typeof window.SongwriterDaw.onTabChange === "function") {
           window.SongwriterDaw.onTabChange(tab);
+        }
+        if (tab === "ai" && window.SongwriterAiWorkspace?.onTabActivated) {
+          window.SongwriterAiWorkspace.onTabActivated();
         }
         if (tab === "diagnostics") refreshDiagnostics();
       });
@@ -5905,6 +5916,61 @@
           }
         }
       }
+
+      if (
+        (e.code === "Space" || e.key === " " || e.key === "Spacebar") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.repeat
+      ) {
+        const studioTab = el("tab-studio");
+        const inLyricsTab = Boolean(studioTab && !studioTab.classList?.contains?.("hidden"));
+        const hasMainAudio = state.project?.instrumental?.status === "ready";
+        const blockedByModal = Boolean(
+          state.exportModal?.open ||
+            state.refRecorder?.open ||
+            state.refRecorder?.chooserOpen
+        );
+        const isTypingNode = (node) => {
+          if (!node || typeof node !== "object") return false;
+          const tag = String(node.tagName || "").toUpperCase();
+          if (tag === "TEXTAREA" || tag === "SELECT") return true;
+          if (tag === "INPUT") {
+            const t = String(node.type || node.getAttribute?.("type") || "text").toLowerCase();
+            return ![
+              "range",
+              "checkbox",
+              "radio",
+              "button",
+              "submit",
+              "reset",
+              "file",
+              "color",
+              "image",
+            ].includes(t);
+          }
+          if (node.isContentEditable) return true;
+          if (typeof node.closest === "function") {
+            if (node.closest('[contenteditable="true"], [contenteditable=""], [role="textbox"]')) {
+              return true;
+            }
+          }
+          return false;
+        };
+        if (
+          inLyricsTab &&
+          hasMainAudio &&
+          !blockedByModal &&
+          !isTypingNode(e.target) &&
+          !isTypingNode(document.activeElement)
+        ) {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          if (typeof e.stopPropagation === "function") e.stopPropagation();
+          toggleMainInstrumentalPlayRef();
+          return;
+        }
+      }
     });
 
     async function writeClipboardText(txt, edOverride = null) {
@@ -6461,6 +6527,7 @@
       }
       renderExportModal();
     }
+    openExportModalRef = openExportModal;
 
     function closeExportModal() {
       if (!state.exportModal) return;
@@ -10386,6 +10453,7 @@
       }
       syncMainInstrumentalPlaybackUi();
     };
+    toggleMainInstrumentalPlayRef = toggleMainInstrumentalPlay;
 
     el("btnPlayPause").addEventListener("click", toggleMainInstrumentalPlay);
     el("btnMainCardPlayPause")?.addEventListener("click", toggleMainInstrumentalPlay);
@@ -10578,9 +10646,21 @@
     getActiveEditor,
     getProjectId: () => state.project?.id || null,
     getBriefTitle: () => String(state.project?.brief?.title || "").trim(),
+    getLiveProjectSnapshot: () => {
+      if (!state.project) return null;
+      const copy = JSON.parse(JSON.stringify(state.project));
+      copy.sheets = (state.sheets || []).map((sh) => {
+        const ed = getEditorForSheet(sh.id);
+        return {
+          ...sh,
+          lyricsText: ed ? ed.value : sh.lyricsText || "",
+        };
+      });
+      return copy;
+    },
     performUndo,
     performRedo,
-    openExportModal,
+    openExportModal: (...args) => openExportModalRef(...args),
     switchToTab: (tabName) => {
       const btn = document.querySelector(`.nav-btn[data-tab="${tabName}"]`);
       if (btn) btn.click();

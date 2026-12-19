@@ -8,6 +8,8 @@
   const FONT_SIZE_STORAGE_KEY = "aisong_lyrics_font_size_v1";
   const SYLLABLE_STORAGE_KEY = "aisong_syllable_counter_v1";
   const RHYME_STORAGE_KEY = "aisong_rhyme_helper_v1";
+  const RHYME_SHOW_ENTERED_SYL_KEY = "aisong_rhyme_show_entered_syl_v1";
+  const RHYME_SHOW_GEN_SYL_KEY = "aisong_rhyme_show_gen_syl_v1";
 
   const sessState = {
     lastSaveRoot: "",
@@ -16,14 +18,20 @@
     recentSessions: [],
     realTimeAutoSave: readBoolPref(AUTO_SAVE_STORAGE_KEY, true),
     syllableCounter: readBoolPref(SYLLABLE_STORAGE_KEY, false),
-    rhymeHelper: readBoolPref(RHYME_STORAGE_KEY, false),
-    fontSize: readStrPref(FONT_SIZE_STORAGE_KEY, "standard"),
+    rhymeHelper: readBoolPref(RHYME_STORAGE_KEY, true),
+    rhymeShowEnteredSyllables: readBoolPref(RHYME_SHOW_ENTERED_SYL_KEY, true),
+    rhymeShowGeneratedSyllables: readBoolPref(RHYME_SHOW_GEN_SYL_KEY, false),
+    fontSize: readStrPref(FONT_SIZE_STORAGE_KEY, "large"),
     saveModalMode: "save-blank", // "save-blank" | "save-as"
     activeDashTab: "create",
     findIndex: 0,
     toastTimer: null,
     initialized: false,
     menuListenersAttached: false,
+    rhymeTimer: null,
+    rhymeReqSeq: 0,
+    rhymeSeenByTarget: {},
+    rhymeRefreshByTarget: {},
   };
 
   function readBoolPref(key, fallback) {
@@ -93,8 +101,8 @@
   }
 
   function applyFontSizeClass() {
-    document.body.classList.remove("lyrics-font-compact", "lyrics-font-standard", "lyrics-font-large");
-    const size = ["compact", "standard", "large"].includes(sessState.fontSize) ? sessState.fontSize : "standard";
+    document.body.classList.remove("lyrics-font-compact", "lyrics-font-standard", "lyrics-font-large", "lyrics-font-xlarge");
+    const size = ["compact", "standard", "large", "xlarge"].includes(sessState.fontSize) ? sessState.fontSize : "large";
     document.body.classList.add(`lyrics-font-${size}`);
   }
 
@@ -314,6 +322,9 @@
       await window.SongwriterDaw.resetAndLoadSession(entry.id, dawSess);
     } else if (window.SongwriterDaw && typeof window.SongwriterDaw.loadProjectSession === "function") {
       await window.SongwriterDaw.loadProjectSession(entry.id);
+    }
+    if (window.SongwriterAiWorkspace && typeof window.SongwriterAiWorkspace.onSessionChanged === "function") {
+      window.SongwriterAiWorkspace.onSessionChanged(entry.id, entry);
     }
     updateSyllableCounterUi();
     updateLyricsMenuStates();
@@ -653,39 +664,151 @@
     return Array.from(results).slice(0, 10);
   }
 
-  function renderRhymeResults(word) {
+  function syncRhymeInputSizing(rawValue) {
+    const val = String(rawValue || "");
+    const wrap = $("rhymeInputWrap");
+    const mirror = $("rhymeInputMirror");
+    const btnRefresh = $("btnRhymeRefresh");
+    const hasText = val.trim().length > 0;
+    if (mirror) mirror.textContent = val || "word or phrase...";
+    wrap?.classList.toggle("has-text", hasText);
+    btnRefresh?.classList.toggle("hidden", !hasText);
+    const sylBadge = $("rhymeTargetSylBadge");
+    if (sylBadge) {
+      const sylCount = hasText ? countLineSyllables(val) : 0;
+      if (sylCount > 0) {
+        sylBadge.textContent = `${sylCount} syl`;
+        sylBadge.classList.remove("hidden");
+      } else {
+        sylBadge.classList.add("hidden");
+      }
+    }
+  }
+
+  function collectRhymeSessionContext() {
+    const ed = window.SongwriterApp?.getActiveEditor?.();
+    const sheets = [];
+    document.querySelectorAll(".lyrics-textarea").forEach((node, idx) => {
+      sheets.push({
+        sheetNumber: idx + 1,
+        lyricsText: String(node.value || "").slice(0, 2200),
+        isActive: node === ed,
+      });
+    });
+    return {
+      brief: {
+        title: $("briefTitle")?.value?.trim() || "",
+        subject: $("briefSubject")?.value?.trim() || "",
+        perspective: $("briefPerspective")?.value?.trim() || "",
+        emotionalDirection: $("briefEmotion")?.value?.trim() || "",
+      },
+      instrumental: {
+        displayName: $("mainCardName")?.textContent?.trim() || "None uploaded",
+        bpm: $("inputManualBpm")?.value?.trim() || "",
+        musicalKey: $("inputManualKey")?.value?.trim() || "",
+        vibeSummary: $("mainCardVibeBtn")?.textContent?.trim() || "",
+      },
+      sheets,
+    };
+  }
+
+  function insertRhymeIntoActiveEditor(text) {
+    const ed = window.SongwriterApp?.getActiveEditor?.();
+    if (!ed) return;
+    const start = ed.selectionStart || 0;
+    const end = ed.selectionEnd || 0;
+    const val = ed.value || "";
+    const prefix = start > 0 && !/\s/.test(val[start - 1]) ? " " : "";
+    ed.value = val.slice(0, start) + prefix + text + val.slice(end);
+    const pos = start + prefix.length + text.length;
+    ed.selectionStart = ed.selectionEnd = pos;
+    ed.dispatchEvent(new Event("input", { bubbles: true }));
+    ed.focus();
+  }
+
+  async function renderRhymeResults(word, isRefresh = false) {
     const box = $("rhymeResultsInline");
+    const btnRefresh = $("btnRhymeRefresh");
+    const target = String(word || "").trim();
+    syncRhymeInputSizing($("rhymeQueryInput")?.value || "");
     if (!box) return;
-    box.innerHTML = "";
-    const rhymes = findRhymesForWord(word);
-    if (rhymes.length === 0) {
+    if (!target) {
+      box.innerHTML = "";
       const hint = document.createElement("span");
       hint.className = "meta-text";
-      hint.textContent = word ? `No local rhymes for "${word}"` : "Enter a word (e.g. night, dream, pain)";
+      hint.textContent = "Enter a word or phrase for contextual rhymes";
       box.appendChild(hint);
       return;
     }
-    rhymes.forEach((r) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "rhyme-word-btn";
-      b.textContent = r;
-      b.title = `Insert "${r}" at cursor`;
-      b.addEventListener("click", () => {
-        const ed = window.SongwriterApp?.getActiveEditor?.();
-        if (!ed) return;
-        const start = ed.selectionStart || 0;
-        const end = ed.selectionEnd || 0;
-        const val = ed.value || "";
-        const prefix = start > 0 && !/\s/.test(val[start - 1]) ? " " : "";
-        ed.value = val.slice(0, start) + prefix + r + val.slice(end);
-        const pos = start + prefix.length + r.length;
-        ed.selectionStart = ed.selectionEnd = pos;
-        ed.dispatchEvent(new Event("input", { bubbles: true }));
-        ed.focus();
+
+    const seq = ++sessState.rhymeReqSeq;
+    const key = target.toLowerCase();
+    const prevSeen = sessState.rhymeSeenByTarget[key] || [];
+    const prevCount = sessState.rhymeRefreshByTarget[key] || 0;
+    const nextCount = isRefresh ? prevCount + 1 : prevCount;
+    const excludeList = isRefresh ? prevSeen : [];
+    const localSyl = countLineSyllables(target);
+
+    if (btnRefresh) btnRefresh.disabled = true;
+    box.innerHTML = "";
+    const loadingEl = document.createElement("span");
+    loadingEl.className = "meta-text";
+    loadingEl.textContent = "Finding contextual rhymes...";
+    box.appendChild(loadingEl);
+
+    try {
+      const data = await apiJson("/api/ai/rhymes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetText: target,
+          targetSyllables: localSyl > 0 ? localSyl : null,
+          excludeList,
+          refreshCount: nextCount,
+          sessionContext: collectRhymeSessionContext(),
+        }),
       });
-      box.appendChild(b);
-    });
+      if (seq !== sessState.rhymeReqSeq) return;
+      const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+      const updatedSeen = Array.from(new Set([...(isRefresh ? prevSeen : []), ...suggestions.map((s) => String(s.text || s))]));
+      sessState.rhymeSeenByTarget[key] = updatedSeen;
+      sessState.rhymeRefreshByTarget[key] = nextCount;
+      box.innerHTML = "";
+      if (suggestions.length === 0) {
+        const emptyEl = document.createElement("span");
+        emptyEl.className = "meta-text";
+        emptyEl.textContent = `No new rhymes returned for "${target}" — click refresh to retry.`;
+        box.appendChild(emptyEl);
+        return;
+      }
+      suggestions.forEach((item) => {
+        const text = typeof item === "string" ? item : String(item.text || "").trim();
+        if (!text) return;
+        const syl = typeof item === "object" && Number(item.syllables) > 0 ? Math.round(Number(item.syllables)) : countLineSyllables(text);
+        const rType = typeof item === "object" ? String(item.rhymeType || "") : "";
+        const why = typeof item === "object" ? String(item.whyItFits || "") : "";
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `rhyme-word-btn${rType === "exact-syllable" ? " is-exact-syl" : ""}`;
+        b.textContent = sessState.rhymeShowGeneratedSyllables && syl > 0 ? `${text} (${syl}s)` : text;
+        b.dataset.rhymeWord = text;
+        b.dataset.rhymeSyl = String(syl || 0);
+        b.title = `Insert "${text}"${sessState.rhymeShowGeneratedSyllables && syl > 0 ? ` · ${syl} syl` : ""}${rType ? ` · ${rType}` : ""}${why ? ` — ${why}` : ""}`;
+        b.addEventListener("click", () => insertRhymeIntoActiveEditor(text));
+        box.appendChild(b);
+      });
+    } catch (err) {
+      if (seq !== sessState.rhymeReqSeq) return;
+      box.innerHTML = "";
+      const errEl = document.createElement("span");
+      errEl.className = "meta-text";
+      errEl.textContent = err.message || "Unable to fetch contextual rhymes.";
+      box.appendChild(errEl);
+    } finally {
+      if (seq === sessState.rhymeReqSeq && btnRefresh) {
+        btnRefresh.disabled = false;
+      }
+    }
   }
 
   // ---- Find & Replace ----
@@ -774,7 +897,7 @@
   function openPrefsModal() {
     closeLyricsMenus();
     if ($("prefsDefaultRoot")) $("prefsDefaultRoot").value = sessState.lastSaveRoot || "";
-    if ($("prefsFontSize")) $("prefsFontSize").value = sessState.fontSize || "standard";
+    if ($("prefsFontSize")) $("prefsFontSize").value = sessState.fontSize || "large";
     if ($("chkPrefsAutoSave")) $("chkPrefsAutoSave").checked = sessState.realTimeAutoSave;
     $("prefsError")?.classList.add("hidden");
     $("sessionPrefsModal")?.classList.remove("hidden");
@@ -782,7 +905,7 @@
 
   async function savePrefsModal() {
     const rootVal = $("prefsDefaultRoot")?.value?.trim() || "";
-    const fontVal = $("prefsFontSize")?.value || "standard";
+    const fontVal = $("prefsFontSize")?.value || "large";
     const autoVal = Boolean($("chkPrefsAutoSave")?.checked);
     if (rootVal) {
       try {
@@ -976,6 +1099,16 @@
             action: () => {
               sessState.fontSize = "large";
               writeStrPref(FONT_SIZE_STORAGE_KEY, "large");
+              applyFontSizeClass();
+              buildLyricsMenuBar();
+            },
+          },
+          {
+            label: `${sessState.fontSize === "xlarge" ? "✓ " : ""}Editor Size: Extra Large`,
+            k: "",
+            action: () => {
+              sessState.fontSize = "xlarge";
+              writeStrPref(FONT_SIZE_STORAGE_KEY, "xlarge");
               applyFontSizeClass();
               buildLyricsMenuBar();
             },
@@ -1201,9 +1334,83 @@
     $("btnCloseShortcutsHelp")?.addEventListener("click", () => $("shortcutsHelpModal")?.classList.add("hidden"));
     $("btnShortcutsOk")?.addEventListener("click", () => $("shortcutsHelpModal")?.classList.add("hidden"));
 
-    // Rhyme Helper & Syllable updates
+    // Rhyme Helper & Syllable updates (starts ONLY after text is entered and Enter is pressed)
     $("rhymeQueryInput")?.addEventListener("input", (e) => {
-      renderRhymeResults(e.target.value);
+      const val = e.target.value;
+      syncRhymeInputSizing(val);
+      if (sessState.rhymeTimer) {
+        clearTimeout(sessState.rhymeTimer);
+        sessState.rhymeTimer = null;
+      }
+      if (!val.trim()) {
+        void renderRhymeResults("", false);
+      }
+    });
+    $("rhymeQueryInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.value.trim()) {
+        e.preventDefault();
+        if (sessState.rhymeTimer) clearTimeout(sessState.rhymeTimer);
+        const key = e.target.value.trim().toLowerCase();
+        const alreadyFetched = (sessState.rhymeSeenByTarget[key] || []).length > 0;
+        void renderRhymeResults(e.target.value, alreadyFetched);
+      }
+    });
+    $("btnRhymeRefresh")?.addEventListener("click", () => {
+      const val = $("rhymeQueryInput")?.value?.trim() || "";
+      if (!val) return;
+      if (sessState.rhymeTimer) clearTimeout(sessState.rhymeTimer);
+      void renderRhymeResults(val, true);
+    });
+    const refreshRhymeSylVisibility = () => {
+      const badge = $("rhymeTargetSylBadge");
+      if (badge) badge.classList.toggle("hidden", !sessState.rhymeShowEnteredSyllables);
+      document.querySelectorAll(".rhyme-word-btn").forEach((btn) => {
+        const w = btn.dataset.rhymeWord || "";
+        const s = Number(btn.dataset.rhymeSyl || 0);
+        if (w) btn.textContent = sessState.rhymeShowGeneratedSyllables && s > 0 ? `${w} (${s}s)` : w;
+      });
+    };
+    const closeRhymeCtxMenu = () => {
+      const el = document.getElementById("rhymeSylContextMenu");
+      if (el) el.remove();
+    };
+    $("rhymeStripBox")?.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      closeRhymeCtxMenu();
+      const menu = document.createElement("div");
+      menu.id = "rhymeSylContextMenu";
+      menu.style.cssText = `position:fixed;left:${Math.min(e.clientX, window.innerWidth - 260)}px;top:${Math.min(e.clientY, window.innerHeight - 90)}px;z-index:10050;background:#2b2b2b;border:1px solid #444;border-radius:3px;padding:4px 0;min-width:245px;box-shadow:0 8px 24px rgba(0,0,0,.55);font-size:11px;`;
+      const makeItem = (label, checked, onToggle) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.style.cssText = "width:100%;padding:6px 12px;text-align:left;background:transparent;border:0;color:#e6e7eb;display:flex;justify-content:space-between;gap:12px;cursor:pointer;";
+        btn.innerHTML = `<span>${label}</span><span style="font-family:monospace;font-size:10px">${checked ? "ON" : "OFF"}</span>`;
+        btn.addEventListener("click", () => {
+          onToggle();
+          closeRhymeCtxMenu();
+        });
+        return btn;
+      };
+      menu.appendChild(
+        makeItem("Show syllables for entered text", sessState.rhymeShowEnteredSyllables, () => {
+          sessState.rhymeShowEnteredSyllables = !sessState.rhymeShowEnteredSyllables;
+          writeBoolPref(RHYME_SHOW_ENTERED_SYL_KEY, sessState.rhymeShowEnteredSyllables);
+          refreshRhymeSylVisibility();
+        })
+      );
+      menu.appendChild(
+        makeItem("Show syllables for generated rhymes", sessState.rhymeShowGeneratedSyllables, () => {
+          sessState.rhymeShowGeneratedSyllables = !sessState.rhymeShowGeneratedSyllables;
+          writeBoolPref(RHYME_SHOW_GEN_SYL_KEY, sessState.rhymeShowGeneratedSyllables);
+          refreshRhymeSylVisibility();
+        })
+      );
+      document.body.appendChild(menu);
+      setTimeout(() => {
+        document.addEventListener("mousedown", (ev) => {
+          if (!menu.contains(ev.target)) closeRhymeCtxMenu();
+        }, { once: true });
+      }, 0);
     });
     document.addEventListener("input", (e) => {
       if (e.target && e.target.classList?.contains("lyrics-textarea") && sessState.syllableCounter) {

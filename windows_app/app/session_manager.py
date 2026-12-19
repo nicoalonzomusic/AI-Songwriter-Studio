@@ -859,11 +859,12 @@ class SessionFolderManager:
                     if f.is_file():
                         self._copy_if_exists(f, new_dir / "Images" / f.name)
 
-            # 5. Copy AI Data/
+            # 5. Copy AI Data/ (including ai_workspace.json and attachments/)
             if (old_dir / "AI Data").is_dir():
-                for f in (old_dir / "AI Data").iterdir():
+                for f in (old_dir / "AI Data").rglob("*"):
                     if f.is_file():
-                        self._copy_if_exists(f, new_dir / "AI Data" / f.name)
+                        rel_inside = f.relative_to(old_dir / "AI Data")
+                        self._copy_if_exists(f, new_dir / "AI Data" / rel_inside)
                 ai_json = new_dir / "AI Data" / "ai_data.json"
                 if ai_json.is_file():
                     try:
@@ -871,6 +872,14 @@ class SessionFolderManager:
                         ad["sessionId"] = new_id
                         ad["sessionName"] = clean_name
                         atomic_write_json(ai_json, ad)
+                    except Exception:
+                        pass
+                ai_ws_json = new_dir / "AI Data" / "ai_workspace.json"
+                if ai_ws_json.is_file():
+                    try:
+                        aws = json.loads(ai_ws_json.read_text(encoding="utf-8"))
+                        aws["sessionId"] = new_id
+                        atomic_write_json(ai_ws_json, aws)
                     except Exception:
                         pass
 

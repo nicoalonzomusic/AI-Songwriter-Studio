@@ -96,6 +96,11 @@ class AppPaths:
             self.root,
             self.runtime_dir,
             self.models_dir,
+            self.model_slot_dir("llm"),
+            self.model_slot_dir("stt"),
+            self.model_slot_dir("tts"),
+            self.model_slot_dir("image"),
+            self.model_slot_dir("music"),
             self.env_dir,
             self.cache_dir,
             self.cache_dir / "pip",
@@ -206,14 +211,33 @@ class AppPaths:
     def active_model_config_file(self) -> Path:
         return self.models_dir / "active_model.json"
 
+    def ai_router_config_file(self) -> Path:
+        return self.models_dir / "ai_router_config.json"
+
+    def model_slot_dir(self, slot: str) -> Path:
+        clean = str(slot or "").strip().lower()
+        mapping = {
+            "llm": self.models_dir / "llm",
+            "stt": self.models_dir / "stt",
+            "tts": self.models_dir / "tts",
+            "image": self.models_dir / "image",
+            "music": self.models_dir / "music",
+        }
+        return mapping.get(clean, self.models_dir / clean)
+
     def list_available_models(self) -> list[Path]:
-        if not self.models_dir.exists():
-            return []
-        models = [
-            p
-            for p in self.models_dir.iterdir()
-            if p.is_file() and p.suffix.lower() == ".gguf"
-        ]
+        seen: dict[str, Path] = {}
+        for folder in (self.model_slot_dir("llm"), self.models_dir):
+            if not folder.exists():
+                continue
+            for p in folder.iterdir():
+                if (
+                    p.is_file()
+                    and p.suffix.lower() == ".gguf"
+                    and "mmproj" not in p.name.lower()
+                ):
+                    seen.setdefault(p.name, p)
+        models = list(seen.values())
         models.sort(key=lambda p: (0 if p.name == DEFAULT_MODEL_FILENAME else 1, p.name.lower()))
         return models
 
@@ -222,7 +246,8 @@ class AppPaths:
         if env_model:
             candidate = Path(env_model)
             if not candidate.is_absolute():
-                candidate = self.models_dir / candidate.name
+                llm_cand = self.model_slot_dir("llm") / candidate.name
+                candidate = llm_cand if llm_cand.is_file() else (self.models_dir / candidate.name)
             if candidate.is_file() and candidate.suffix.lower() == ".gguf":
                 return candidate
 
@@ -232,15 +257,20 @@ class AppPaths:
                 data = json.loads(cfg_file.read_text(encoding="utf-8"))
                 fname = str(data.get("filename") or "").strip()
                 if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
-                    candidate = (self.models_dir / fname).resolve()
-                    if (
-                        candidate.parent == self.models_dir.resolve()
-                        and candidate.is_file()
-                        and candidate.suffix.lower() == ".gguf"
-                    ):
-                        return candidate
+                    for folder in (self.model_slot_dir("llm"), self.models_dir):
+                        candidate = (folder / fname).resolve()
+                        if (
+                            candidate.parent == folder.resolve()
+                            and candidate.is_file()
+                            and candidate.suffix.lower() == ".gguf"
+                        ):
+                            return candidate
             except Exception:
                 pass
+
+        default_llm = self.model_slot_dir("llm") / DEFAULT_MODEL_FILENAME
+        if default_llm.is_file():
+            return default_llm
 
         default_path = self.default_model_path()
         if default_path.is_file():
@@ -261,10 +291,16 @@ class AppPaths:
         if not clean.lower().endswith(".gguf"):
             raise ValueError("Selected model file must have a .gguf extension.")
         self.models_dir.mkdir(parents=True, exist_ok=True)
-        models_resolved = self.models_dir.resolve()
-        candidate = (self.models_dir / clean).resolve()
-        if candidate.parent != models_resolved or not candidate.is_file():
-            raise ValueError(f"Model '{clean}' was not found in '{self.models_dir}'.")
+        self.model_slot_dir("llm").mkdir(parents=True, exist_ok=True)
+        candidate: Path | None = None
+        for folder in (self.model_slot_dir("llm"), self.models_dir):
+            resolved_dir = folder.resolve()
+            cand = (folder / clean).resolve()
+            if cand.parent == resolved_dir and cand.is_file():
+                candidate = cand
+                break
+        if candidate is None:
+            raise ValueError(f"Model '{clean}' was not found in '{self.model_slot_dir('llm')}' or '{self.models_dir}'.")
         payload = {
             "filename": candidate.name,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

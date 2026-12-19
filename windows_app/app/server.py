@@ -38,6 +38,7 @@ from .session_manager import (
     SessionFolderManager,
     build_lyrics_pdf_bytes,
 )
+from .ai_router import AiRouter
 from .spellcheck import (
     build_spellcheck_messages,
     fast_fallback_spellcheck,
@@ -111,6 +112,7 @@ class SongwriterAppContext:
         self.llama = llama_mgr or LlamaServerManager(self.paths)
         self.foobar = foobar_engine or FoobarPlaybackEngine(self.paths)
         self.daw = DawEngine(self.paths, session_manager=self.sessions)
+        self.ai_router = AiRouter(self.paths, self.sessions, self.llama)
 
     def flush_active_on_shutdown(self) -> None:
         try:
@@ -531,12 +533,50 @@ def create_handler(ctx: SongwriterAppContext):
                     self.send_error(HTTPStatus.NOT_FOUND)
                 return
 
+            if path == "/api/ai/slots":
+                self._send_json(200, ctx.ai_router.slots.discover_all_slots())
+                return
+
+            m_ai_ws = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/workspace", path)
+            if m_ai_ws:
+                self._send_json(200, ctx.ai_router.store.get_workspace_state(m_ai_ws.group(1)))
+                return
+
+            m_ai_search = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/search", path)
+            if m_ai_search:
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                self._send_json(200, {"results": ctx.ai_router.store.search_threads(m_ai_search.group(1), q)})
+                return
+
+            m_ai_file = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/(images|attachments)/([^/]+)", path)
+            if m_ai_file:
+                sid, bucket, raw_name = m_ai_file.group(1), m_ai_file.group(2), unquote(m_ai_file.group(3))
+                if ".." in raw_name or "/" in raw_name or "\\" in raw_name:
+                    self._send_json(400, {"error": "Invalid filename."})
+                    return
+                sdir = ctx.ai_router.store._session_dir(sid)
+                base_dir = (sdir / "Images") if bucket == "images" else (sdir / "AI Data" / "attachments")
+                fpath = (base_dir / raw_name).resolve()
+                if fpath.parent != base_dir.resolve() or not fpath.is_file():
+                    self._send_json(404, {"error": "File not found."})
+                    return
+                ctype, _ = mimetypes.guess_type(str(fpath))
+                raw_bytes = fpath.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype or "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+                return
+
             if path == "/" or path in (
                 "/index.html",
                 "/styles.css",
                 "/app.js",
                 "/spellcheck.js",
                 "/session_dashboard.js",
+                "/ai_workspace.js",
                 "/daw.css",
                 "/daw.js",
                 "/daw_shortcuts.js",
@@ -1110,6 +1150,96 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
                 return
 
+            if path == "/api/ai/rhymes":
+                try:
+                    body = self._read_json_body()
+                    target_text = str(body.get("targetText") or "").strip()[:240]
+                    if not target_text:
+                        self._send_json(400, {"error": "targetText is required."})
+                        return
+                    raw_syl = body.get("targetSyllables")
+                    target_syl = int(raw_syl) if raw_syl is not None and str(raw_syl).strip().isdigit() and int(raw_syl) > 0 else None
+                    refresh_count = max(0, int(body.get("refreshCount") or 0))
+                    exclude_list = [
+                        str(x).strip()
+                        for x in (body.get("excludeList") or [])
+                        if str(x).strip()
+                    ][-180:]
+                    sctx = body.get("sessionContext") if isinstance(body.get("sessionContext"), dict) else {}
+                    brief = sctx.get("brief") if isinstance(sctx.get("brief"), dict) else {}
+                    inst = sctx.get("instrumental") if isinstance(sctx.get("instrumental"), dict) else {}
+                    sheets = sctx.get("sheets") if isinstance(sctx.get("sheets"), list) else []
+                    sheets_txt = "\n\n".join(
+                        f"[Sheet {s.get('sheetNumber', idx + 1)}{' (ACTIVE)' if s.get('isActive') else ''}]\n{str(s.get('lyricsText') or '').strip()[:2000]}"
+                        for idx, s in enumerate(sheets[:6])
+                        if isinstance(s, dict)
+                    )
+                    exclude_note = (
+                        "\nDO NOT REPEAT ANY OF THESE PREVIOUSLY SHOWN SUGGESTIONS:\n" + ", ".join(exclude_list)
+                        if exclude_list
+                        else ""
+                    )
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are an elite songwriting rhyme engine inside AI Songwriter Studio. "
+                                "Match exact ending vowel/consonant sounds AND exact syllable counts (including multi-word phrase rhymes and compound words) "
+                                "in tight context with the open song session. "
+                                "Return STRICT JSON ONLY: {\"targetSyllables\": <int>, \"suggestions\": [{\"text\": \"...\", \"syllables\": <int>, \"rhymeType\": \"exact-syllable|perfect|multi-syllable|phrase|slant\", \"whyItFits\": \"...\"}]}."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"TARGET TEXT: \"{target_text}\"\n"
+                                f"Estimated syllables: {target_syl or 'compute'}\n"
+                                f"Refresh batch #: {refresh_count + 1}\n"
+                                f"Brief: title={brief.get('title','')}, subject={brief.get('subject','')}, perspective={brief.get('perspective','')}, emotion={brief.get('emotionalDirection','')}\n"
+                                f"Instrumental: {inst.get('displayName','')} | BPM={inst.get('bpm','')} | Key={inst.get('musicalKey','')} | Vibe={inst.get('vibeSummary','')}\n"
+                                f"Lyrics Sheets:\n{sheets_txt or '(empty)'}"
+                                f"{exclude_note}\n"
+                                "Return 12 to 16 assorted singable rhymes including exact syllable matches, single words, multi-word mosaic phrases, and slant rhymes."
+                            ),
+                        },
+                    ]
+                    raw_res = ctx.llama.chat_completion(messages, max_tokens=640, direct_mode=True)
+                    raw_text = str(raw_res.get("text") or "").strip()
+                    if not raw_text:
+                        altrs = raw_res.get("suggestions") or []
+                        raw_text = str(altrs[0] if altrs else "").strip()
+                    json_start = raw_text.find("{")
+                    json_end = raw_text.rfind("}")
+                    if json_start == -1 or json_end <= json_start:
+                        raise ValueError("Model did not return valid rhyme JSON.")
+                    parsed = json.loads(raw_text[json_start : json_end + 1])
+                    excl_low = {target_text.lower(), *(x.lower() for x in exclude_list)}
+                    seen: set[str] = set()
+                    suggestions = []
+                    for item in (parsed.get("suggestions") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        txt = str(item.get("text") or "").strip()
+                        if not txt or txt.lower() in excl_low or txt.lower() in seen:
+                            continue
+                        seen.add(txt.lower())
+                        suggestions.append({
+                            "text": txt,
+                            "syllables": max(1, int(item.get("syllables") or 1)),
+                            "rhymeType": str(item.get("rhymeType") or "perfect").strip(),
+                            "whyItFits": str(item.get("whyItFits") or "").strip(),
+                        })
+                    self._send_json(200, {
+                        "ok": True,
+                        "targetText": target_text,
+                        "targetSyllables": int(parsed.get("targetSyllables") or target_syl or 1),
+                        "suggestions": suggestions[:18],
+                        "refreshCount": refresh_count,
+                    })
+                except (ProjectError, LlamaError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(503 if isinstance(exc, LlamaError) else 400, {"error": str(exc)})
+                return
+
             if path == "/api/models/select":
                 try:
                     body = self._read_json_body()
@@ -1602,6 +1732,140 @@ def create_handler(ctx: SongwriterAppContext):
                             pass
 
                     self._send_json(200, result)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/slots/select":
+                try:
+                    body = self._read_json_body()
+                    info = ctx.ai_router.slots.select_slot_model(
+                        str(body.get("slot") or ""),
+                        str(body.get("filename") or ""),
+                    )
+                    self._send_json(200, info)
+                except (ProjectError, LlamaError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_ai_threads = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/threads", path)
+            if m_ai_threads:
+                try:
+                    sid = m_ai_threads.group(1)
+                    body = self._read_json_body()
+                    action = str(body.get("action") or "create").strip().lower()
+                    if action == "create":
+                        thr = ctx.ai_router.store.create_thread(sid, title=str(body.get("title") or "New chat"))
+                        self._send_json(201, {"thread": thr, "workspace": ctx.ai_router.store.get_workspace_state(sid)})
+                    elif action == "rename":
+                        thr = ctx.ai_router.store.rename_thread(sid, str(body.get("threadId") or ""), str(body.get("title") or ""))
+                        self._send_json(200, {"thread": thr, "workspace": ctx.ai_router.store.get_workspace_state(sid)})
+                    elif action == "pin":
+                        thr = ctx.ai_router.store.toggle_pin(sid, str(body.get("threadId") or ""), body.get("pinned"))
+                        ws_state = ctx.ai_router.store.get_workspace_state(sid)
+                        self._send_json(200, {"thread": thr, "workspace": ws_state, "pinned": ws_state["pinned"]})
+                    elif action == "delete":
+                        ws = ctx.ai_router.store.delete_thread(sid, str(body.get("threadId") or ""))
+                        self._send_json(200, {"workspace": ws})
+                    else:
+                        raise ValueError(f"Unknown thread action '{action}'.")
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_ai_use_ref = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/use-as-image-reference", path)
+            if m_ai_use_ref:
+                try:
+                    sid = m_ai_use_ref.group(1)
+                    body = self._read_json_body()
+                    fname = Path(str(body.get("filename") or "")).name
+                    if not fname:
+                        raise ValueError("filename is required.")
+                    sdir = ctx.ai_router.store._session_dir(sid)
+                    img_path = (sdir / "Images" / fname).resolve()
+                    if not img_path.is_file():
+                        img_path = (sdir / "AI Data" / "attachments" / fname).resolve()
+                    if not img_path.is_file():
+                        raise ValueError(f"Image '{fname}' not found in session Images/ or attachments/.")
+                    raw = img_path.read_bytes()
+                    ctype, _ = mimetypes.guess_type(str(img_path))
+                    updated = ctx.store.attach_image_reference(
+                        sid,
+                        fname,
+                        raw,
+                        content_type=ctype or "image/png",
+                    )
+                    self._send_json(200, {"ok": True, "project": updated})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/chat":
+                try:
+                    body = self._read_json_body(max_bytes=32 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    proj = body.get("project") if isinstance(body.get("project"), dict) else None
+                    daw_sess = body.get("dawSession") if isinstance(body.get("dawSession"), dict) else None
+                    if proj is None:
+                        try:
+                            proj = ctx.store.load_project(sid)
+                        except ProjectError:
+                            proj = {}
+                    if daw_sess is None:
+                        try:
+                            daw_sess = ctx.daw.load_session(sid, project_store=ctx.store)
+                        except Exception:
+                            daw_sess = None
+                    res = ctx.ai_router.handle_chat(
+                        session_id=sid,
+                        thread_id=body.get("threadId"),
+                        user_message=str(body.get("message") or ""),
+                        history=body.get("history") if isinstance(body.get("history"), list) else [],
+                        project=proj,
+                        daw_session=daw_sess,
+                        mentions=body.get("mentions") if isinstance(body.get("mentions"), list) else [],
+                        attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else [],
+                        temporary_chat=bool(body.get("temporaryChat")),
+                    )
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/stt":
+                try:
+                    body = self._read_json_body(max_bytes=32 * 1024 * 1024)
+                    import base64 as _b64
+                    audio_b64 = str(body.get("audioBase64") or "").strip()
+                    if not audio_b64:
+                        raise ValueError("audioBase64 is required.")
+                    raw = _b64.b64decode(audio_b64)
+                    res = ctx.ai_router.transcribe_audio_stt(raw, filename=str(body.get("filename") or "dictation.wav"))
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/tts":
+                try:
+                    body = self._read_json_body()
+                    res = ctx.ai_router.synthesize_speech_tts(str(body.get("text") or ""))
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/image":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    res = ctx.ai_router.generate_or_edit_image(
+                        sid,
+                        str(body.get("prompt") or ""),
+                        temporary_chat=bool(body.get("temporaryChat")),
+                        source_image_path=body.get("sourceImagePath"),
+                    )
+                    self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 return

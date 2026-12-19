@@ -18,6 +18,7 @@
       <nav class="nav-tabs" aria-label="Workspace views">
         <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
         <button class="nav-btn" data-tab="daw" type="button">Studio</button>
+        <button class="nav-btn" data-tab="ai" type="button">AI</button>
         <button class="nav-btn" data-tab="diagnostics" type="button">Diagnostics</button>
       </nav>
     </div>
@@ -42,7 +43,12 @@
       </div>
       <div id="rhymeStripBox" class="rhyme-strip-box hidden">
         <span class="strip-label">Rhyme Helper</span>
-        <input id="rhymeQueryInput" class="rhyme-query-input" type="text" placeholder="Type word or click lyric..." aria-label="Word to find rhymes for" />
+        <div id="rhymeInputWrap" class="rhyme-input-wrap">
+          <span id="rhymeInputMirror" class="rhyme-input-mirror" aria-hidden="true">word or phrase...</span>
+          <input id="rhymeQueryInput" class="rhyme-query-input" type="text" placeholder="word or phrase..." aria-label="Word or phrase to find contextual rhymes for" />
+          <button id="btnRhymeRefresh" class="rhyme-refresh-btn hidden" type="button" title="Refresh for a brand-new set of contextual rhyme suggestions" aria-label="Refresh rhyme suggestions">&#x21bb;</button>
+        </div>
+        <span id="rhymeTargetSylBadge" class="rhyme-syl-badge hidden"></span>
         <div id="rhymeResultsInline" class="rhyme-results-inline"></div>
       </div>
     </div>
@@ -495,6 +501,142 @@
 
   <!-- ISOLATED PRO TOOLS 2021.6/2021.7 STUDIO DAW TAB -->
   <section id="tab-daw" class="daw-shell hidden" aria-label="Studio DAW Workspace"></section>
+
+  <!-- SESSION-ISOLATED CHATGPT/GROK-STYLE AI WORKSPACE TAB -->
+  <main id="tab-ai" class="ai-workspace-shell hidden" aria-label="AI Workspace">
+    <aside id="aiSidebar" class="ai-sidebar" aria-label="AI Session History and Library">
+      <div class="ai-sidebar-top">
+        <button id="btnAiNewChat" class="ai-new-chat-btn" type="button">
+          <span aria-hidden="true">+</span>
+          <span>New chat</span>
+        </button>
+        <div class="ai-search-wrap">
+          <input id="aiSearchInput" class="ai-search-input" type="search" placeholder="Search session chats..." aria-label="Search session chats" />
+        </div>
+      </div>
+
+      <div id="aiSearchResults" class="ai-sidebar-scroll hidden"></div>
+
+      <div id="aiSidebarSections" class="ai-sidebar-sections">
+        <section class="ai-sidebar-block">
+          <div class="ai-sidebar-heading">Pinned</div>
+          <div id="aiPinnedList" class="ai-thread-list"></div>
+        </section>
+
+        <section class="ai-sidebar-block ai-recents-block">
+          <div class="ai-sidebar-heading">Recents</div>
+          <div id="aiRecentsList" class="ai-thread-list ai-recents-scroll"></div>
+        </section>
+
+        <section class="ai-sidebar-block ai-library-block">
+          <div class="ai-sidebar-heading">Library</div>
+          <div id="aiLibraryGrid" class="ai-library-grid"></div>
+        </section>
+      </div>
+    </aside>
+
+    <div class="ai-main-pane">
+      <div class="ai-topbar">
+        <div class="ai-topbar-left">
+          <button id="btnAiToggleSidebar" class="btn btn-ghost btn-compact" type="button" title="Toggle sidebar" aria-label="Toggle AI sidebar">&#9776;</button>
+          <span id="aiActiveThreadTitle" class="ai-thread-heading">AI Workspace</span>
+        </div>
+        <div class="ai-topbar-right">
+          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button">Settings &rarr; AI Models</button>
+          <button id="btnAiTempToggle" class="ai-temp-toggle-btn" type="button" title="Temporary Chat (RAM only, never saved to AI Data)" aria-label="Temporary Chat" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="aiTempBanner" class="ai-temp-banner hidden">
+        Temporary Chat — Messages stay strictly in RAM and will NOT be saved to this session's AI Data\, Recents, Search, or Library.
+      </div>
+
+      <div id="aiMessagesList" class="ai-messages-list"></div>
+
+      <div class="ai-composer-outer">
+        <div id="aiMentionPicker" class="ai-mention-picker hidden" role="listbox" aria-label="Session asset mentions"></div>
+        <div id="aiPlusPopover" class="ai-plus-popover hidden">
+          <button id="btnAiAddFileItem" class="ai-plus-item" type="button">Add files (Image, Audio, PDF, Text)</button>
+          <button id="btnAiOpenMentionItem" class="ai-plus-item" type="button">Mention session asset (@)</button>
+          <button id="btnAiGenImageItem" class="ai-plus-item" type="button">Generate / Edit Image (/imagine)</button>
+        </div>
+
+        <div class="ai-composer-box">
+          <div id="aiComposerChips" class="ai-composer-chips hidden"></div>
+          <textarea id="aiComposerInput" class="ai-composer-input" rows="2" placeholder="Ask anything about your song, @mention any Lyrics sheet, DAW track, or upload files..."></textarea>
+          <input id="aiFileInput" type="file" multiple accept="image/*,audio/*,.pdf,.txt,.md,.json,.lrc,.srt" class="hidden" />
+          <div class="ai-composer-toolbar">
+            <div class="ai-composer-left">
+              <button id="btnAiAttachMenu" class="ai-icon-btn" type="button" title="Add files or actions" aria-label="Add files">+</button>
+              <button id="btnAiMentionBtn" class="ai-icon-btn" type="button" title="Mention session asset (@)" aria-label="Mention session asset">@</button>
+            </div>
+            <div class="ai-composer-right">
+              <button id="btnAiMic" class="ai-icon-btn" type="button" title="Dictation Microphone" aria-label="Microphone dictation">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+              </button>
+              <button id="btnAiStartVoice" class="ai-voice-circle-btn" type="button" title="Start Voice" aria-label="Start Voice">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+              </button>
+              <button id="btnAiSend" class="ai-send-btn" type="button" title="Send" aria-label="Send message">&#8593;</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- VOICE CONVERSATION OVERLAY -->
+    <div id="aiVoiceOverlay" class="ai-voice-overlay hidden" role="dialog" aria-modal="true" aria-label="Voice Conversation">
+      <div class="ai-voice-card">
+        <canvas id="aiVoiceCanvas" width="320" height="120"></canvas>
+        <div id="aiVoiceStatus" class="ai-voice-status">Listening...</div>
+        <div class="ai-voice-input-row">
+          <input id="aiVoiceTextInput" class="control" type="text" placeholder="Or type a voice turn..." />
+          <button id="btnAiVoiceSendText" class="btn btn-secondary btn-compact" type="button">Speak Turn</button>
+        </div>
+        <button id="btnAiVoiceStop" class="btn btn-primary" type="button">Stop Voice</button>
+      </div>
+    </div>
+
+    <!-- AI LIBRARY IMAGE PREVIEW MODAL -->
+    <div id="aiImagePreviewModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Library Image Preview">
+      <div class="pt-dash-card pt-dash-card-compact">
+        <div class="pt-dash-header">
+          <h2 id="aiLibPreviewTitle" class="pt-dash-title">Library Preview</h2>
+          <button id="btnCloseAiImagePreview" class="pt-dash-close-btn" type="button" aria-label="Close Preview">&times;</button>
+        </div>
+        <div class="pt-dash-panel">
+          <img id="aiLibPreviewImg" class="ai-lib-preview-img" alt="Preview" />
+          <div class="pt-dash-panel-actions">
+            <a id="aiLibDownloadBtn" class="pt-dash-btn pt-dash-btn-secondary" href="#" download>Download</a>
+            <button id="btnAiUseAsImageRef" class="pt-dash-btn pt-dash-btn-primary" type="button">Use as Image Reference</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SETTINGS -> AI MODELS HOT-SWAP MODAL -->
+    <div id="aiModelsModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="AI Models Router Settings">
+      <div class="pt-dash-card">
+        <div class="pt-dash-header">
+          <div>
+            <h2 class="pt-dash-title">Settings &rarr; AI Models (Model-Agnostic Router)</h2>
+            <p class="pt-dash-subtitle">Drop any .gguf, Whisper STT, Kokoro/Piper TTS, or stable-diffusion.cpp model into D:\SongwriterAI\models\ and hot-swap anytime.</p>
+          </div>
+          <button id="btnCloseAiModelsModal" class="pt-dash-close-btn" type="button" aria-label="Close AI Models">&times;</button>
+        </div>
+        <div class="pt-dash-panel">
+          <div id="aiModelsSlotsList" class="ai-slots-list"></div>
+          <div class="pt-dash-panel-actions">
+            <button id="btnRefreshAiSlots" class="pt-dash-btn" type="button">Refresh Models</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
 
   <!-- DIAGNOSTICS TAB -->
   <main id="tab-diagnostics" class="diagnostics-page hidden">
@@ -999,8 +1141,9 @@
             <label for="prefsFontSize" class="pt-dash-label">Lyrics Font Size</label>
             <select id="prefsFontSize" class="pt-dash-select">
               <option value="compact">Compact (13px)</option>
-              <option value="standard" selected>Standard (15px)</option>
-              <option value="large">Large (18px)</option>
+              <option value="standard">Standard (15px)</option>
+              <option value="large" selected>Large (18px)</option>
+              <option value="xlarge">Extra Large (23px)</option>
             </select>
           </div>
           <div class="pt-dash-field">
@@ -1053,6 +1196,7 @@
   <script src="/daw_shortcuts.js"></script>
   <script src="/daw.js"></script>
   <script src="/session_dashboard.js"></script>
+  <script src="/ai_workspace.js"></script>
   <script src="/app.js"></script>
   <script src="/spellcheck.js"></script>
 </body>

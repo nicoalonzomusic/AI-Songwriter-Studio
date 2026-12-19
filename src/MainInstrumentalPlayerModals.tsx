@@ -40,6 +40,251 @@ export interface MainInstrumentalMarker {
   promptText: string;
 }
 
+export interface MainInstrumentalRangeSelection {
+  startSec: number;
+  endSec: number;
+}
+
+export const MIN_MAIN_SELECTION_SEC = 0.02;
+
+export function normalizeMainSelection(
+  selection: MainInstrumentalRangeSelection | null | undefined,
+  durationSec: number
+): MainInstrumentalRangeSelection | null {
+  if (!selection) return null;
+  const rawStart = Number(selection.startSec);
+  const rawEnd = Number(selection.endSec);
+  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
+  const maxDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  let s = Math.min(rawStart, rawEnd);
+  let e = Math.max(rawStart, rawEnd);
+  if (maxDur > 0) {
+    s = Math.max(0, Math.min(maxDur, s));
+    e = Math.max(0, Math.min(maxDur, e));
+  } else {
+    s = Math.max(0, s);
+    e = Math.max(0, e);
+  }
+  if (e - s < MIN_MAIN_SELECTION_SEC) return null;
+  return { startSec: s, endSec: e };
+}
+
+export function computeWaveformRangeSelection(
+  anchorTimeSec: number,
+  currentTimeSec: number,
+  durationSec: number,
+  opts?: {
+    gridSnap?: boolean;
+    bpm?: number | null;
+    gridDivision?: BpmGridDivision;
+    gridOriginSec?: number;
+  }
+): MainInstrumentalRangeSelection | null {
+  const maxDur = Math.max(0, Number(durationSec) || 0);
+  if (maxDur <= 0) return null;
+  const snap = Boolean(opts?.gridSnap && opts?.bpm && opts.bpm > 0);
+  const a = snap
+    ? snapTimeToBpmGrid(anchorTimeSec, maxDur, opts!.bpm!, opts?.gridDivision || '1/4', opts?.gridOriginSec || 0)
+    : Math.max(0, Math.min(maxDur, Number(anchorTimeSec) || 0));
+  const b = snap
+    ? snapTimeToBpmGrid(currentTimeSec, maxDur, opts!.bpm!, opts?.gridDivision || '1/4', opts?.gridOriginSec || 0)
+    : Math.max(0, Math.min(maxDur, Number(currentTimeSec) || 0));
+  const startSec = Math.min(a, b);
+  const endSec = Math.max(a, b);
+  if (endSec - startSec < MIN_MAIN_SELECTION_SEC) return null;
+  return { startSec, endSec };
+}
+
+export function computePlaybackStartTime(
+  currentTimeSec: number,
+  durationSec: number,
+  selection: MainInstrumentalRangeSelection | null | undefined,
+  loopActive: boolean
+): number {
+  const safeDur = Math.max(0, Number(durationSec) || 0);
+  const cur = Number.isFinite(currentTimeSec) ? Math.max(0, currentTimeSec) : 0;
+  const sel = normalizeMainSelection(selection, safeDur);
+  if (sel) {
+    if (cur >= sel.startSec - 0.001 && cur < sel.endSec - 0.02) {
+      return Math.max(sel.startSec, Math.min(sel.endSec, cur));
+    }
+    return sel.startSec;
+  }
+  if (safeDur > 0 && cur >= safeDur - 0.02) {
+    return 0;
+  }
+  return loopActive && safeDur > 0 ? cur % safeDur : Math.min(safeDur || cur, cur);
+}
+
+export function computeGaplessLivePosition(
+  startOffset: number,
+  elapsedSec: number,
+  loopStart: number,
+  loopEnd: number
+): number {
+  const lo = Math.max(0, Number(loopStart) || 0);
+  const hi = Math.max(lo + 0.001, Number(loopEnd) || lo + 0.001);
+  const len = hi - lo;
+  const rel = ((Number(startOffset) || lo) - lo + Math.max(0, Number(elapsedSec) || 0)) % len;
+  return lo + (rel < 0 ? rel + len : rel);
+}
+
+export interface MainSelectionSeekGuard {
+  targetSec: number;
+  endSec: number;
+  expiresAtMs: number;
+}
+
+export function createSelectionSeekGuard(
+  targetSec: number,
+  selection: MainInstrumentalRangeSelection | null | undefined,
+  durationSec: number,
+  nowMs = Date.now(),
+  graceMs = 1500
+): MainSelectionSeekGuard | null {
+  const sel = normalizeMainSelection(selection, durationSec);
+  if (!sel) return null;
+  const safeTarget = Math.max(0, Number(targetSec) || 0);
+  const selSpan = Math.max(MIN_MAIN_SELECTION_SEC, sel.endSec - sel.startSec);
+  const endMargin = Math.min(0.02, Math.max(0.004, selSpan * 0.2));
+  if (safeTarget >= sel.endSec - endMargin) return null;
+  return {
+    targetSec: safeTarget,
+    endSec: sel.endSec,
+    expiresAtMs: nowMs + Math.max(100, graceMs),
+  };
+}
+
+export function evaluateSelectionPlaybackBoundary(opts: {
+  currentTimeSec: number;
+  durationSec: number;
+  selection: MainInstrumentalRangeSelection | null | undefined;
+  loopActive: boolean;
+  seeking?: boolean;
+  seekGuard: MainSelectionSeekGuard | null;
+  nowMs?: number;
+}): {
+  action: 'none' | 'loop_to_start' | 'stop_at_end';
+  targetSec: number;
+  nextSeekGuard: MainSelectionSeekGuard | null;
+} {
+  const cur = Number.isFinite(opts.currentTimeSec) ? Math.max(0, opts.currentTimeSec) : 0;
+  const sel = normalizeMainSelection(opts.selection, opts.durationSec);
+  if (!sel) {
+    return { action: 'none', targetSec: cur, nextSeekGuard: null };
+  }
+  const nowMs = opts.nowMs ?? Date.now();
+  const selSpan = Math.max(MIN_MAIN_SELECTION_SEC, sel.endSec - sel.startSec);
+  const landedMargin = Math.min(0.05, Math.max(0.005, selSpan * 0.25));
+
+  if (opts.seeking) {
+    return { action: 'none', targetSec: cur, nextSeekGuard: opts.seekGuard };
+  }
+
+  let activeGuard = opts.seekGuard;
+  if (activeGuard) {
+    if (cur >= activeGuard.targetSec - 0.15 && cur < sel.endSec - landedMargin) {
+      // Async seek has landed safely inside the selection before the end boundary.
+      activeGuard = null;
+    } else if (nowMs < activeGuard.expiresAtMs && cur >= sel.endSec - landedMargin) {
+      // Browser is still reporting a stale pre-seek currentTime at the end of the selection.
+      return { action: 'none', targetSec: activeGuard.targetSec, nextSeekGuard: activeGuard };
+    } else if (nowMs >= activeGuard.expiresAtMs) {
+      activeGuard = null;
+    }
+  }
+
+  if (cur >= sel.endSec - 0.004) {
+    if (opts.loopActive) {
+      return {
+        action: 'loop_to_start',
+        targetSec: sel.startSec,
+        nextSeekGuard: createSelectionSeekGuard(sel.startSec, sel, opts.durationSec, nowMs),
+      };
+    }
+    return {
+      action: 'stop_at_end',
+      targetSec: sel.endSec,
+      nextSeekGuard: null,
+    };
+  }
+
+  return { action: 'none', targetSec: cur, nextSeekGuard: activeGuard };
+}
+
+export function isTextTypingElement(target: EventTarget | null | undefined): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    type?: string;
+    isContentEditable?: boolean;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const inputType = String(el.type || el.getAttribute?.('type') || 'text').toLowerCase();
+    if (
+      inputType === 'range' ||
+      inputType === 'checkbox' ||
+      inputType === 'radio' ||
+      inputType === 'button' ||
+      inputType === 'submit' ||
+      inputType === 'reset' ||
+      inputType === 'file' ||
+      inputType === 'color' ||
+      inputType === 'image'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (el.isContentEditable) return true;
+  const ceAttr = el.getAttribute?.('contenteditable');
+  if (ceAttr === '' || ceAttr === 'true') return true;
+  if (typeof el.closest === 'function') {
+    if (el.closest('[contenteditable="true"], [contenteditable=""], [role="textbox"]')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldToggleMainPlaybackOnSpace(params: {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  repeat?: boolean;
+  inLyricsSection: boolean;
+  hasMainAudio: boolean;
+  mainInstFullscreenOpen: boolean;
+  blockedByModal: boolean;
+  target: EventTarget | null | undefined;
+  activeElement: EventTarget | null | undefined;
+  isElementInsideMainInstModal?: (el: EventTarget | null | undefined) => boolean;
+}): boolean {
+  const isSpace = params.code === 'Space' || params.key === ' ' || params.key === 'Spacebar';
+  if (!isSpace) return false;
+  if (params.ctrlKey || params.metaKey || params.altKey || params.repeat) return false;
+  if (!params.inLyricsSection || !params.hasMainAudio) return false;
+  if (params.blockedByModal) return false;
+
+  if (params.mainInstFullscreenOpen) {
+    const check = params.isElementInsideMainInstModal;
+    const targetTyping = isTextTypingElement(params.target) && (!check || check(params.target));
+    const activeTyping = isTextTypingElement(params.activeElement) && (!check || check(params.activeElement));
+    return !(targetTyping || activeTyping);
+  }
+
+  if (isTextTypingElement(params.target) || isTextTypingElement(params.activeElement)) {
+    return false;
+  }
+  return true;
+}
+
 export function formatInstrumentalClock(sec: number, showMs = false): string {
   const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
   const mins = Math.floor(safe / 60);
@@ -235,6 +480,10 @@ interface BeatStarsWaveformBarProps {
   maxZoom?: number;
   onZoomChange?: (nextZoom: number, nextViewStartSec: number) => void;
   onSeek: (timeSec: number) => void;
+  selection?: MainInstrumentalRangeSelection | null;
+  enableRangeSelection?: boolean;
+  onSelectionChange?: (nextSelection: MainInstrumentalRangeSelection | null) => void;
+  onSelectionCommit?: (nextSelection: MainInstrumentalRangeSelection | null, clickTimeSec?: number) => void;
   onUpdateMarkerTime: (markerId: string, nextTimeSec: number) => void;
   onOpenMarkerModal: (markerId: string) => void;
   onUpdateMarkerTitle?: (markerId: string, nextTitle: string) => void;
@@ -262,6 +511,10 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
   maxZoom: maxZoomProp,
   onZoomChange,
   onSeek,
+  selection = null,
+  enableRangeSelection = false,
+  onSelectionChange,
+  onSelectionCommit,
   onUpdateMarkerTime,
   onOpenMarkerModal,
   onUpdateMarkerTitle,
@@ -280,10 +533,13 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
   const [draggingMarkerId, setDraggingMarkerId] = useState<string | null>(null);
   const clickRenameTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
-    type: 'none' | 'seek' | 'marker';
+    type: 'none' | 'seek' | 'select' | 'marker';
     markerId?: string;
     startX: number;
+    anchorRawTime?: number;
+    lastClientX?: number;
     moved: boolean;
+    lastSelection?: MainInstrumentalRangeSelection | null;
   }>({ type: 'none', startX: 0, moved: false });
 
   const sortedMarkers = useMemo(
@@ -412,10 +668,32 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         ev.preventDefault();
       }
       const clientX = 'touches' in ev && ev.touches.length ? ev.touches[0].clientX : (ev as MouseEvent).clientX;
-      if (Math.abs(clientX - st.startX) > 2) {
+      st.lastClientX = clientX;
+      const dist = Math.abs(clientX - st.startX);
+      if (dist > 2 && st.type === 'marker') {
+        st.moved = true;
+      } else if (dist > 4 && st.type === 'select') {
+        st.moved = true;
+      } else if (dist > 2 && st.type === 'seek') {
         st.moved = true;
       }
-      if (st.type === 'seek' && !disabled && duration > 0) {
+
+      if (st.type === 'select' && !disabled && duration > 0) {
+        if (!st.moved) return;
+        const rawCur = timeFromClientX(clientX, false);
+        const rawAnchor = st.anchorRawTime ?? rawCur;
+        const shouldSnap = !compact && gridActive && Boolean(effBpm);
+        const nextSel = computeWaveformRangeSelection(rawAnchor, rawCur, duration, {
+          gridSnap: shouldSnap,
+          bpm: effBpm,
+          gridDivision,
+          gridOriginSec,
+        });
+        st.lastSelection = nextSel;
+        if (onSelectionChange) {
+          onSelectionChange(nextSel);
+        }
+      } else if (st.type === 'seek' && !disabled && duration > 0) {
         const nextT = timeFromClientX(clientX, false);
         onSeek(nextT);
       } else if (st.type === 'marker' && st.markerId && duration > 0 && st.moved) {
@@ -424,9 +702,42 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       }
     };
 
-    const onUp = () => {
-      if (dragStateRef.current.type === 'marker') {
+    const onUp = (ev?: MouseEvent | TouchEvent) => {
+      const st = dragStateRef.current;
+      if (st.type === 'marker') {
         setDraggingMarkerId(null);
+      } else if (st.type === 'select' && !disabled && duration > 0) {
+        const upClientX =
+          ev && 'changedTouches' in ev && ev.changedTouches?.length
+            ? ev.changedTouches[0].clientX
+            : ev && 'clientX' in ev
+            ? (ev as MouseEvent).clientX
+            : st.lastClientX ?? st.startX;
+        const clickTime = timeFromClientX(st.moved ? upClientX : st.startX, false);
+        if (st.moved) {
+          const rawAnchor = st.anchorRawTime ?? clickTime;
+          const rawCur = timeFromClientX(upClientX, false);
+          const shouldSnap = !compact && gridActive && Boolean(effBpm);
+          const finalSel = computeWaveformRangeSelection(rawAnchor, rawCur, duration, {
+            gridSnap: shouldSnap,
+            bpm: effBpm,
+            gridDivision,
+            gridOriginSec,
+          });
+          if (onSelectionCommit) {
+            onSelectionCommit(finalSel, finalSel ? finalSel.startSec : clickTime);
+          } else {
+            onSelectionChange?.(finalSel);
+            onSeek(finalSel ? finalSel.startSec : clickTime);
+          }
+        } else {
+          if (onSelectionCommit) {
+            onSelectionCommit(null, clickTime);
+          } else {
+            onSelectionChange?.(null);
+            onSeek(clickTime);
+          }
+        }
       }
       dragStateRef.current = { type: 'none', startX: 0, moved: false };
     };
@@ -636,7 +947,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       paintSet(pCtx, 'rgba(244,244,245,0.90)', '#ffffff', 'rgba(255,255,255,0.22)');
     };
 
-    const useSmoothDawRender = !compact || (allowCompactWheelZoom && effZoom > 1.02);
+    const useSmoothDawRender = true;
 
     if (hasSampleData && waveformData) {
       const chL = waveformData.channels[0];
@@ -849,6 +1160,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     gridActive,
     effBpm,
     canvasSize,
+    selection,
   });
   overlayStateRef.current = {
     currentTime,
@@ -865,6 +1177,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     gridActive,
     effBpm,
     canvasSize,
+    selection,
   };
 
   useEffect(() => {
@@ -919,6 +1232,56 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
       }
 
       ctx.scale(dpr, dpr);
+
+      // Draw dragged range highlight selection (dim outside + subtle white band + crisp boundary lines)
+      const normSel = normalizeMainSelection(st.selection, st.duration);
+      if (normSel && st.duration > 0) {
+        const sx1 = ((normSel.startSec - st.clampedViewStart) / st.viewSpanSec) * w;
+        const sx2 = ((normSel.endSec - st.clampedViewStart) / st.viewSpanSec) * w;
+        const visX1 = Math.max(0, Math.min(w, sx1));
+        const visX2 = Math.max(0, Math.min(w, sx2));
+
+        // Dim unselected areas outside highlight
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+        if (visX1 > 0) {
+          ctx.fillRect(0, 0, visX1, h);
+        }
+        if (visX2 < w) {
+          ctx.fillRect(visX2, 0, w - visX2, h);
+        }
+
+        // Translucent white highlight band over selected range
+        if (visX2 > visX1) {
+          ctx.fillStyle = st.compact ? 'rgba(255, 255, 255, 0.17)' : 'rgba(255, 255, 255, 0.14)';
+          ctx.fillRect(visX1, 0, visX2 - visX1, h);
+        }
+
+        // Crisp left & right boundary edge lines + small fullscreen top/bottom bracket caps
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = st.compact ? 1.5 : 2;
+        if (sx1 >= -1 && sx1 <= w + 1) {
+          ctx.beginPath();
+          ctx.moveTo(sx1, 0);
+          ctx.lineTo(sx1, h);
+          ctx.stroke();
+          if (!st.compact) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.fillRect(sx1, 0, 6, 3);
+            ctx.fillRect(sx1, h - 3, 6, 3);
+          }
+        }
+        if (sx2 >= -1 && sx2 <= w + 1) {
+          ctx.beginPath();
+          ctx.moveTo(sx2, 0);
+          ctx.lineTo(sx2, h);
+          ctx.stroke();
+          if (!st.compact) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.fillRect(sx2 - 6, 0, 6, 3);
+            ctx.fillRect(sx2 - 6, h - 3, 6, 3);
+          }
+        }
+      }
 
       // Vertical marker guide poles anchored directly at the marker bottom-left timestamp — turns pure White #ffffff while dragging
       if (!st.hideMarkers) {
@@ -978,6 +1341,7 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     viewSpanSec,
     sortedMarkers,
     draggingMarkerId,
+    selection,
   ]);
 
   const commitInlineTitle = (markerId: string) => {
@@ -1143,18 +1507,41 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
         onMouseDown={(e) => {
           if (e.button !== 0 || disabled || duration <= 0) return;
           e.stopPropagation();
-          dragStateRef.current = { type: 'seek', startX: e.clientX, moved: false };
-          onSeek(timeFromClientX(e.clientX, false));
+          if (enableRangeSelection) {
+            dragStateRef.current = {
+              type: 'select',
+              startX: e.clientX,
+              lastClientX: e.clientX,
+              anchorRawTime: timeFromClientX(e.clientX, false),
+              moved: false,
+              lastSelection: selection,
+            };
+          } else {
+            dragStateRef.current = { type: 'seek', startX: e.clientX, moved: false };
+            onSeek(timeFromClientX(e.clientX, false));
+          }
         }}
         onTouchStart={(e) => {
           if (!e.touches.length || disabled || duration <= 0) return;
           e.stopPropagation();
-          dragStateRef.current = { type: 'seek', startX: e.touches[0].clientX, moved: false };
-          onSeek(timeFromClientX(e.touches[0].clientX, false));
+          const cx = e.touches[0].clientX;
+          if (enableRangeSelection) {
+            dragStateRef.current = {
+              type: 'select',
+              startX: cx,
+              lastClientX: cx,
+              anchorRawTime: timeFromClientX(cx, false),
+              moved: false,
+              lastSelection: selection,
+            };
+          } else {
+            dragStateRef.current = { type: 'seek', startX: cx, moved: false };
+            onSeek(timeFromClientX(cx, false));
+          }
         }}
         className={`relative w-full touch-none ${
           compact ? 'rounded' : 'flex-1 min-h-[140px] bg-[#0f0f13] border border-zinc-800 rounded-b overflow-hidden'
-        } ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+        } ${disabled ? 'opacity-60 cursor-not-allowed' : enableRangeSelection ? 'cursor-crosshair' : 'cursor-pointer'}`}
       >
         <canvas ref={canvasRef} className="w-full h-full block" />
         {compact && allowCompactWheelZoom && effZoom > 1.02 && onZoomChange && (
@@ -1321,6 +1708,10 @@ interface MainInstrumentalFullscreenModalProps {
   onClose: () => void;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
+  selection?: MainInstrumentalRangeSelection | null;
+  onSelectionChange?: (nextSelection: MainInstrumentalRangeSelection | null) => void;
+  onSelectionCommit?: (nextSelection: MainInstrumentalRangeSelection | null, clickTimeSec?: number) => void;
+  modalContainerRef?: React.RefObject<HTMLDivElement | null>;
   onChangeVolume: (nextVol: number) => void;
   onToggleLoop: () => void;
   onAddMarkerAtPlayhead: () => void;
@@ -1357,6 +1748,10 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
   onClose,
   onTogglePlay,
   onSeek,
+  selection = null,
+  onSelectionChange,
+  onSelectionCommit,
+  modalContainerRef,
   onChangeVolume,
   onToggleLoop,
   onAddMarkerAtPlayhead,
@@ -1375,12 +1770,29 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
   const [bpmDraft, setBpmDraft] = useState('');
   const [editingKey, setEditingKey] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
+  const internalModalRef = useRef<HTMLDivElement | null>(null);
+
+  const setModalRef = (node: HTMLDivElement | null) => {
+    internalModalRef.current = node;
+    if (modalContainerRef && 'current' in modalContainerRef) {
+      (modalContainerRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
+    }
+  };
 
   useEffect(() => {
     setZoom(1);
     setViewStartSec(0);
     setEditingBpm(false);
     setEditingKey(false);
+    // Ensure Spacebar controls fullscreen playback immediately even if a Lyrics sheet textarea was previously focused
+    if (open && typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && isTextTypingElement(active) && !internalModalRef.current?.contains(active)) {
+        try {
+          active.blur();
+        } catch {}
+      }
+    }
   }, [audioUrl, open]);
 
   if (!open) return null;
@@ -1408,6 +1820,7 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
 
   return (
     <div
+      ref={setModalRef}
       className="fixed inset-0 z-[105] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
@@ -1647,6 +2060,10 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
                 setViewStartSec(nextStart);
               }}
               onSeek={onSeek}
+              selection={selection}
+              enableRangeSelection={true}
+              onSelectionChange={onSelectionChange}
+              onSelectionCommit={onSelectionCommit}
               onUpdateMarkerTime={onUpdateMarkerTime}
               onOpenMarkerModal={onOpenMarkerModal}
               onUpdateMarkerTitle={onUpdateMarkerTitle}
@@ -1674,11 +2091,22 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
             <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-400">
               <span>{effZoom > 1.02 ? formatInstrumentalClock(clampedStart, showMs) : formatInstrumentalClock(currentTime)}</span>
               <span className="text-[11px] font-sans text-zinc-500">
-                {gridActive
-                  ? `${isSyncingGrid ? 'Locking beat grid...' : 'Grid locked'} at ${gridDivision} · ${gridBpm} BPM${
-                      gridOriginSec > 0 ? ` · Grid anchor ${gridOriginSec.toFixed(4)}s` : ''
-                    }`
-                  : 'Free timeline positioning (Grid Off)'}
+                {(() => {
+                  const sel = normalizeMainSelection(selection, duration);
+                  const gridLabel = gridActive
+                    ? `${isSyncingGrid ? 'Locking beat grid...' : 'Grid locked'} at ${gridDivision} · ${gridBpm} BPM${
+                        gridOriginSec > 0 ? ` · Grid anchor ${gridOriginSec.toFixed(4)}s` : ''
+                      }`
+                    : 'Free timeline positioning (Grid Off)';
+                  if (sel) {
+                    const selLabel = `Selection ${formatInstrumentalClock(sel.startSec, showMs)}–${formatInstrumentalClock(
+                      sel.endSec,
+                      showMs
+                    )}${loopActive ? ' (Looping selection)' : ' (Click waveform to clear)'}`;
+                    return `${selLabel} · ${gridLabel}`;
+                  }
+                  return `${gridLabel} · Drag waveform to highlight`;
+                })()}
               </span>
               <span>{effZoom > 1.02 ? formatInstrumentalClock(viewEnd, showMs) : formatInstrumentalClock(duration)}</span>
             </div>

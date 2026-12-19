@@ -51,16 +51,26 @@ import {
   BeatStarsWaveformBar,
   MainInstrumentalFullscreenModal,
   MainInstrumentalMarker,
+  MainInstrumentalRangeSelection,
+  MainSelectionSeekGuard,
   MarkerEditorModal,
+  computeGaplessLivePosition,
+  computePlaybackStartTime,
+  createSelectionSeekGuard,
+  evaluateSelectionPlaybackBoundary,
+  normalizeMainSelection,
+  shouldToggleMainPlaybackOnSpace,
 } from './MainInstrumentalPlayerModals';
 import {
   AudioPluginDescriptor,
   AudioPluginSlotState,
+  BUILTIN_PRO_TOOLS_PLUGINS,
   BuiltInPluginEngineId,
+  DEFAULT_PLUGIN_PARAMS,
   createEmptyInsertSlots,
   extractPluginsFromFileList,
 } from './audioPlugins';
-import { StudioDawWorkspace, DawSessionState } from './StudioDawWorkspace';
+import { StudioDawWorkspace, DawSessionState, DawTrack, DawInsertSlot } from './StudioDawWorkspace';
 import { GlobalSpellChecker, GlobalSpellCheckerHandle } from './GlobalSpellChecker';
 import { normalizeDictionaryKey } from './spellcheckEngine';
 import {
@@ -103,10 +113,26 @@ import {
   VirtualFolderInspectorModal,
 } from './StartupDashboardModal';
 import { LyricsFontSizeMode, LyricsTopMenuBar } from './LyricsTopMenuBar';
+import { AiWorkspace } from './AiWorkspace';
+import {
+  DEFAULT_AI_SESSION_MODEL_SETTINGS,
+  normalizeAiSessionModelSettings,
+} from './aiWorkspaceTypes';
+import type {
+  AiBotDefinition,
+  AiChatThread,
+  AiExecutedActionSummary,
+  AiLibraryItem,
+  AiMentionRef,
+  AiProjectItem,
+  AiSessionModelSettings,
+  AiSessionSnapshotInput,
+  AiStudioAction,
+} from './aiWorkspaceTypes';
 
 const MAX_IMAGE_REFERENCES = 24;
 
-type MainTab = 'preview' | 'studio' | 'setup' | 'tests' | 'files';
+type MainTab = 'preview' | 'studio' | 'ai' | 'setup' | 'tests' | 'files';
 type CoWriterMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion' | 'custom' | 'prompt';
 type DefaultAiMode = 'continue' | 'rewrite' | 'rhymes' | 'hook' | 'shorten' | 'emotion';
 
@@ -1262,6 +1288,26 @@ export default function App() {
   const [fileLoading, setFileLoading] = useState<boolean>(false);
   const [copiedPath, setCopiedPath] = useState<boolean>(false);
   const [diagCopied, setDiagCopied] = useState<boolean>(false);
+  const [aiWorkspaceThreads, setAiWorkspaceThreads] = useState<AiChatThread[]>([]);
+  const [aiWorkspaceActiveThreadId, setAiWorkspaceActiveThreadId] = useState<string | null>(null);
+  const [aiWorkspaceLibraryItems, setAiWorkspaceLibraryItems] = useState<AiLibraryItem[]>([]);
+  const [aiWorkspaceBots, setAiWorkspaceBots] = useState<AiBotDefinition[]>([]);
+  const [aiWorkspaceProjects, setAiWorkspaceProjects] = useState<AiProjectItem[]>([]);
+  const [aiWorkspaceModelSettings, setAiWorkspaceModelSettings] = useState<AiSessionModelSettings>(() => ({
+    ...DEFAULT_AI_SESSION_MODEL_SETTINGS,
+  }));
+  const aiWorkspaceThreadsRef = useRef<AiChatThread[]>([]);
+  aiWorkspaceThreadsRef.current = aiWorkspaceThreads;
+  const aiWorkspaceActiveThreadIdRef = useRef<string | null>(null);
+  aiWorkspaceActiveThreadIdRef.current = aiWorkspaceActiveThreadId;
+  const aiWorkspaceLibraryItemsRef = useRef<AiLibraryItem[]>([]);
+  aiWorkspaceLibraryItemsRef.current = aiWorkspaceLibraryItems;
+  const aiWorkspaceBotsRef = useRef<AiBotDefinition[]>([]);
+  aiWorkspaceBotsRef.current = aiWorkspaceBots;
+  const aiWorkspaceProjectsRef = useRef<AiProjectItem[]>([]);
+  aiWorkspaceProjectsRef.current = aiWorkspaceProjects;
+  const aiWorkspaceModelSettingsRef = useRef<AiSessionModelSettings>(aiWorkspaceModelSettings);
+  aiWorkspaceModelSettingsRef.current = aiWorkspaceModelSettings;
 
   // Studio preview state
   const [preview, setPreview] = useState<PreviewProject>(INITIAL_PREVIEW);
@@ -1694,11 +1740,21 @@ export default function App() {
   const [mainInstFullscreenOpen, setMainInstFullscreenOpen] = useState<boolean>(false);
   const mainInstFullscreenRef = useRef<boolean>(false);
   mainInstFullscreenRef.current = mainInstFullscreenOpen;
+  const mainInstModalContainerRef = useRef<HTMLDivElement | null>(null);
   const [mainCompactZoom, setMainCompactZoom] = useState<number>(1);
   const [mainCompactViewStartSec, setMainCompactViewStartSec] = useState<number>(0);
+  const [mainSelection, setMainSelection] = useState<MainInstrumentalRangeSelection | null>(null);
+  const mainSelectionRef = useRef<MainInstrumentalRangeSelection | null>(null);
+  mainSelectionRef.current = mainSelection;
+  const selectionSeekGuardRef = useRef<MainSelectionSeekGuard | null>(null);
+  const mainPlayRequestSeqRef = useRef<number>(0);
   useEffect(() => {
     setMainCompactZoom(1);
     setMainCompactViewStartSec(0);
+    setMainSelection(null);
+    mainSelectionRef.current = null;
+    selectionSeekGuardRef.current = null;
+    mainPlayRequestSeqRef.current += 1;
   }, [audioUrl]);
   const [bpmGridActive, setBpmGridActive] = useState<boolean>(false);
   const [bpmGridDivision, setBpmGridDivision] = useState<BpmGridDivision>('1/4');
@@ -1709,8 +1765,12 @@ export default function App() {
   const currentTimeRef = useRef<number>(0);
   currentTimeRef.current = currentTime;
   const [duration, setDuration] = useState<number>(0);
+  const durationRef = useRef<number>(0);
+  durationRef.current = duration;
   const [volume, setVolume] = useState<number>(1);
   const [loopActive, setLoopActive] = useState<boolean>(false);
+  const loopActiveRef = useRef<boolean>(false);
+  loopActiveRef.current = loopActive;
   const gaplessLoopRef = useRef<{
     ctx: AudioContext | null;
     buffer: AudioBuffer | null;
@@ -1720,6 +1780,8 @@ export default function App() {
     tapDest: MediaStreamAudioDestinationNode | null;
     playing: boolean;
     startOffset: number;
+    loopStart: number;
+    loopEnd: number;
     startedAtCtxTime: number;
     rafId: number | null;
   }>({
@@ -1731,6 +1793,8 @@ export default function App() {
     tapDest: null,
     playing: false,
     startOffset: 0,
+    loopStart: 0,
+    loopEnd: 0,
     startedAtCtxTime: 0,
     rafId: null,
   });
@@ -1788,9 +1852,9 @@ export default function App() {
   const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => getSessionPreferences().autoSaveEnabled);
   const [lastSaveRootPref, setLastSaveRootPref] = useState<string>(() => getSessionPreferences().lastSaveRoot);
   const [syllableCounterEnabled, setSyllableCounterEnabled] = useState<boolean>(false);
-  const [rhymeHelperEnabled, setRhymeHelperEnabled] = useState<boolean>(false);
+  const [rhymeHelperEnabled, setRhymeHelperEnabled] = useState<boolean>(true);
   const [findReplaceOpen, setFindReplaceOpen] = useState<boolean>(false);
-  const [fontSizeMode, setFontSizeMode] = useState<LyricsFontSizeMode>('standard');
+  const [fontSizeMode, setFontSizeMode] = useState<LyricsFontSizeMode>('large');
   const [sessionLoadToken, setSessionLoadToken] = useState<number>(0);
   const [loadedDawSession, setLoadedDawSession] = useState<Partial<DawSessionState> | null>(null);
   const dawStateSnapshotRef = useRef<DawSessionState | null>(null);
@@ -2383,10 +2447,39 @@ export default function App() {
     const syncFrame = () => {
       const a = audioRef.current;
       if (a && !a.paused) {
-        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        if (now - lastUiTimeCommitMsRef.current >= 95) {
-          lastUiTimeCommitMsRef.current = now;
-          setCurrentTime(a.currentTime);
+        const dur = a.duration || durationRef.current || 0;
+        const evalRes = evaluateSelectionPlaybackBoundary({
+          currentTimeSec: a.currentTime,
+          durationSec: dur,
+          selection: mainSelectionRef.current,
+          loopActive: loopActiveRef.current,
+          seeking: a.seeking,
+          seekGuard: selectionSeekGuardRef.current,
+        });
+        selectionSeekGuardRef.current = evalRes.nextSeekGuard;
+        if (evalRes.action === 'loop_to_start') {
+          currentTimeRef.current = evalRes.targetSec;
+          try {
+            a.currentTime = evalRes.targetSec;
+          } catch {}
+          setCurrentTime(evalRes.targetSec);
+        } else if (evalRes.action === 'stop_at_end') {
+          mainPlayRequestSeqRef.current += 1;
+          currentTimeRef.current = evalRes.targetSec;
+          a.pause();
+          try {
+            a.currentTime = evalRes.targetSec;
+          } catch {}
+          setCurrentTime(evalRes.targetSec);
+          setIsPlaying(false);
+          return;
+        } else if (!a.seeking && evalRes.nextSeekGuard === null) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (now - lastUiTimeCommitMsRef.current >= 95) {
+            lastUiTimeCommitMsRef.current = now;
+            currentTimeRef.current = a.currentTime;
+            setCurrentTime(a.currentTime);
+          }
         }
       }
       rafId = requestAnimationFrame(syncFrame);
@@ -2605,7 +2698,7 @@ export default function App() {
         if (!isFreshSession) return;
 
         if (typeof draft.setupOpen === 'boolean') setSetupOpen(draft.setupOpen);
-        if (typeof draft.activeTab === 'string' && ['preview', 'studio', 'setup', 'tests', 'files'].includes(draft.activeTab)) {
+        if (typeof draft.activeTab === 'string' && ['preview', 'studio', 'ai', 'setup', 'tests', 'files'].includes(draft.activeTab)) {
           setActiveTab(draft.activeTab as MainTab);
         }
         if (draft.preview) {
@@ -2886,6 +2979,12 @@ export default function App() {
         lyricists: snap.lyricists as unknown as Array<Record<string, unknown>>,
         activeLyricistIds: [...snap.activeLyricistIds],
         savedLibraryRefs: savedLibraryRefs as unknown as Array<Record<string, unknown>>,
+        aiThreads: aiWorkspaceThreadsRef.current as unknown as Array<Record<string, unknown>>,
+        activeAiThreadId: aiWorkspaceActiveThreadIdRef.current,
+        aiLibraryItems: aiWorkspaceLibraryItemsRef.current as unknown as Array<Record<string, unknown>>,
+        aiBots: aiWorkspaceBotsRef.current as unknown as Array<Record<string, unknown>>,
+        aiProjects: aiWorkspaceProjectsRef.current as unknown as Array<Record<string, unknown>>,
+        aiModelSettings: aiWorkspaceModelSettingsRef.current as unknown as Record<string, unknown>,
       },
       dawSession: dawStateSnapshotRef.current
         ? (dawStateSnapshotRef.current as unknown as Record<string, unknown>)
@@ -3003,6 +3102,14 @@ export default function App() {
     if (Array.isArray(ai?.savedLibraryRefs)) {
       setSavedLibraryRefs(ai.savedLibraryRefs as unknown as PreviewBrowseCandidate[]);
     }
+    setAiWorkspaceThreads(Array.isArray(ai?.aiThreads) ? (ai.aiThreads as unknown as AiChatThread[]) : []);
+    setAiWorkspaceActiveThreadId(typeof ai?.activeAiThreadId === 'string' ? ai.activeAiThreadId : null);
+    setAiWorkspaceLibraryItems(Array.isArray(ai?.aiLibraryItems) ? (ai.aiLibraryItems as unknown as AiLibraryItem[]) : []);
+    setAiWorkspaceBots(Array.isArray(ai?.aiBots) ? (ai.aiBots as unknown as AiBotDefinition[]) : []);
+    setAiWorkspaceProjects(Array.isArray(ai?.aiProjects) ? (ai.aiProjects as unknown as AiProjectItem[]) : []);
+    setAiWorkspaceModelSettings(
+      normalizeAiSessionModelSettings((ai?.aiModelSettings as Partial<AiSessionModelSettings> | null) || null)
+    );
 
     // Hydrate DAW session strictly isolated per session
     setLoadedDawSession(m.dawSession ? (m.dawSession as unknown as Partial<DawSessionState>) : null);
@@ -3169,6 +3276,12 @@ export default function App() {
     activeLyricistIds,
     customButtons,
     defaultAiButtons,
+    aiWorkspaceThreads,
+    aiWorkspaceActiveThreadId,
+    aiWorkspaceLibraryItems,
+    aiWorkspaceBots,
+    aiWorkspaceProjects,
+    aiWorkspaceModelSettings,
     dawDirtyTick,
   ]);
 
@@ -3347,6 +3460,33 @@ export default function App() {
   }, [isResizingSetup]);
 
   const closePreviewModalRef = useRef<() => void>(() => {});
+  const toggleMainAudioPlayRef = useRef<() => void>(() => {});
+  const spaceGuardRef = useRef<{
+    dashboardOpen: boolean;
+    saveModalMode: null | 'save_blank' | 'save_as';
+    editingMarkerId: string | null;
+    audioRefFullscreenId: string | null;
+    refRecorderOpen: boolean;
+    exportModalOpen: boolean;
+    refActionChooserOpen: boolean;
+  }>({
+    dashboardOpen: false,
+    saveModalMode: null,
+    editingMarkerId: null,
+    audioRefFullscreenId: null,
+    refRecorderOpen: false,
+    exportModalOpen: false,
+    refActionChooserOpen: false,
+  });
+  spaceGuardRef.current = {
+    dashboardOpen,
+    saveModalMode,
+    editingMarkerId,
+    audioRefFullscreenId,
+    refRecorderOpen,
+    exportModalOpen,
+    refActionChooserOpen,
+  };
 
   useEffect(() => {
     const closeMenu = () => {
@@ -3409,6 +3549,39 @@ export default function App() {
             }
           }
         }
+      }
+      const guard = spaceGuardRef.current;
+      const blockedByModal = Boolean(
+        guard.dashboardOpen ||
+          guard.saveModalMode ||
+          guard.editingMarkerId ||
+          guard.audioRefFullscreenId ||
+          guard.refRecorderOpen ||
+          guard.exportModalOpen ||
+          guard.refActionChooserOpen
+      );
+      if (
+        shouldToggleMainPlaybackOnSpace({
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+          repeat: e.repeat,
+          inLyricsSection: latestLyricsRef.current.activeTab === 'preview',
+          hasMainAudio: Boolean(latestLyricsRef.current.audioUrl),
+          mainInstFullscreenOpen: mainInstFullscreenRef.current,
+          blockedByModal,
+          target: e.target,
+          activeElement: document.activeElement,
+          isElementInsideMainInstModal: (node) =>
+            Boolean(mainInstModalContainerRef.current && node && mainInstModalContainerRef.current.contains(node as Node)),
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMainAudioPlayRef.current();
+        return;
       }
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const active = document.activeElement as HTMLElement | null;
@@ -5908,56 +6081,120 @@ export default function App() {
     g.playing = false;
   };
 
-  const startGaplessMainLoop = async (offsetSec = 0): Promise<boolean> => {
+  const ensureAndResumeGaplessCtx = () => {
     const g = gaplessLoopRef.current;
-    const srcUrl = audioUrl;
     const AudioCtx =
       typeof window !== 'undefined'
         ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
         : undefined;
-    if (!AudioCtx || !srcUrl || !loopActive) return false;
+    if (!AudioCtx) return null;
+    try {
+      if (!g.ctx) g.ctx = new AudioCtx();
+      if (g.ctx.state === 'suspended' && typeof g.ctx.resume === 'function') {
+        void g.ctx.resume().catch(() => {});
+      }
+      return g.ctx;
+    } catch {
+      return null;
+    }
+  };
+
+  const startGaplessMainLoop = async (
+    offsetSec = 0,
+    selectionOverride?: MainInstrumentalRangeSelection | null,
+    reqSeq?: number
+  ): Promise<boolean> => {
+    const g = gaplessLoopRef.current;
+    const srcUrl = audioUrl;
+    const ctx = ensureAndResumeGaplessCtx();
+    if (!ctx || !srcUrl || !loopActiveRef.current) return false;
     try {
       if (!g.buffer || g.loadedUrl !== srcUrl) {
         const arr = mainAudioFile ? await mainAudioFile.arrayBuffer() : await (await fetch(srcUrl)).arrayBuffer();
-        if (!g.ctx) g.ctx = new AudioCtx();
-        g.buffer = await g.ctx.decodeAudioData(arr);
+        const cloned = typeof arr.slice === 'function' ? arr.slice(0) : arr;
+        g.buffer = await ctx.decodeAudioData(cloned);
         g.loadedUrl = srcUrl;
       }
+      if (reqSeq !== undefined && reqSeq !== mainPlayRequestSeqRef.current) return false;
+      if (!loopActiveRef.current) return false;
       const decoded = g.buffer;
       if (!decoded || !g.ctx) return false;
-      stopGaplessMainLoop();
       if (g.ctx.state === 'suspended' && typeof g.ctx.resume === 'function') {
-        await g.ctx.resume().catch(() => {});
+        await Promise.race([
+          g.ctx.resume().catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 350)),
+        ]);
       }
+      if (reqSeq !== undefined && reqSeq !== mainPlayRequestSeqRef.current) return false;
+      if (!loopActiveRef.current) return false;
+      // CRITICAL: Never claim gapless succeeded when AudioContext stayed suspended;
+      // fall back cleanly to HTML <audio> playback + rAF selection boundary loop!
+      if (g.ctx.state !== 'running') return false;
+      stopGaplessMainLoop();
       if (!g.gainNode) {
         g.gainNode = g.ctx.createGain();
         g.gainNode.connect(g.ctx.destination);
       }
       g.gainNode.gain.value = Number.isFinite(volume) ? volume : 1;
+      const dur = Math.max(0.001, decoded.duration);
+      const effectiveSel = normalizeMainSelection(
+        selectionOverride !== undefined ? selectionOverride : mainSelectionRef.current,
+        dur
+      );
+      const loopStart = effectiveSel ? effectiveSel.startSec : 0;
+      const loopEnd = effectiveSel ? Math.min(dur, Math.max(loopStart + 0.001, effectiveSel.endSec)) : dur;
+      const loopLen = Math.max(0.001, loopEnd - loopStart);
+      const rawOffset = Number(offsetSec) || 0;
+      const startAt =
+        effectiveSel && rawOffset >= loopStart - 0.001 && rawOffset < loopEnd - 0.005
+          ? Math.max(loopStart, Math.min(loopEnd - 0.001, rawOffset))
+          : effectiveSel
+          ? loopStart
+          : ((rawOffset % dur) + dur) % dur;
+
       const srcNode = g.ctx.createBufferSource();
       srcNode.buffer = decoded;
       srcNode.loop = true;
-      srcNode.loopStart = 0;
-      srcNode.loopEnd = decoded.duration;
+      srcNode.loopStart = loopStart;
+      srcNode.loopEnd = Math.min(dur, Math.max(loopStart + 0.001, loopEnd));
       srcNode.connect(g.gainNode);
-      const dur = Math.max(0.001, decoded.duration);
-      const startAt = ((Number(offsetSec) || 0) % dur + dur) % dur;
       g.startOffset = startAt;
+      g.loopStart = loopStart;
+      g.loopEnd = loopStart + loopLen;
       g.startedAtCtxTime = g.ctx.currentTime;
       g.playing = true;
       g.source = srcNode;
+      currentTimeRef.current = startAt;
+      selectionSeekGuardRef.current = null;
       srcNode.start(0, startAt);
+      setCurrentTime(startAt);
       setIsPlaying(true);
 
       const tick = () => {
         if (!g.playing || !g.ctx || !g.buffer) return;
+        if (g.ctx.state !== 'running') {
+          const fallbackPos = currentTimeRef.current || g.startOffset || 0;
+          stopGaplessMainLoop();
+          const el = audioRef.current;
+          if (el) {
+            try {
+              el.currentTime = fallbackPos;
+            } catch {}
+            applyBitTransparentAudio(el);
+            el.play().catch(() => setIsPlaying(false));
+          } else {
+            setIsPlaying(false);
+          }
+          return;
+        }
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (now - lastUiTimeCommitMsRef.current >= 95) {
           lastUiTimeCommitMsRef.current = now;
           const ctxAny = g.ctx as AudioContext & { outputLatency?: number; baseLatency?: number };
           const latency = Math.max(0, (ctxAny.outputLatency || 0) + (ctxAny.baseLatency || 0));
           const elapsed = Math.max(0, g.ctx.currentTime - g.startedAtCtxTime - latency);
-          const pos = (g.startOffset + elapsed) % Math.max(0.001, g.buffer.duration);
+          const pos = computeGaplessLivePosition(g.startOffset, elapsed, g.loopStart, g.loopEnd || g.buffer.duration);
+          currentTimeRef.current = pos;
           setCurrentTime(pos);
         }
         g.rafId = requestAnimationFrame(tick);
@@ -5970,29 +6207,147 @@ export default function App() {
   };
 
   const toggleMainAudioPlay = async () => {
+    if (!audioUrl) return;
     const g = gaplessLoopRef.current;
     if (g.playing) {
-      const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
-      const pos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
-      if (audioRef.current) audioRef.current.currentTime = pos;
+      mainPlayRequestSeqRef.current += 1;
+      const pos = getMainLivePlaybackTime();
+      selectionSeekGuardRef.current = null;
+      currentTimeRef.current = pos;
+      if (audioRef.current) {
+        try {
+          audioRef.current.currentTime = pos;
+        } catch {}
+      }
       setCurrentTime(pos);
       stopGaplessMainLoop();
       setIsPlaying(false);
       return;
     }
-    if (!audioRef.current) return;
-    if (audioRef.current.paused) {
+    const a = audioRef.current;
+    if (!a) return;
+    if (a.paused || a.ended) {
+      const reqSeq = ++mainPlayRequestSeqRef.current;
       pauseAllPreviewRefs();
       setPlayingRefId(null);
       setRefPaused(true);
-      if (loopActive) {
-        const ok = await startGaplessMainLoop(audioRef.current.currentTime || 0);
-        if (ok) return;
+      const safeDur = a.duration || durationRef.current || 0;
+      const liveSel = normalizeMainSelection(mainSelectionRef.current, safeDur);
+      const curPos = Number.isFinite(a.currentTime) ? a.currentTime : currentTimeRef.current || 0;
+      const startAt = computePlaybackStartTime(
+        curPos,
+        safeDur,
+        liveSel,
+        loopActiveRef.current
+      );
+      selectionSeekGuardRef.current = createSelectionSeekGuard(startAt, liveSel, safeDur);
+      currentTimeRef.current = startAt;
+      setCurrentTime(startAt);
+      try {
+        a.loop = loopActiveRef.current && !liveSel;
+      } catch {}
+      if (a.ended || Math.abs((a.currentTime || 0) - startAt) > 0.005) {
+        try {
+          a.currentTime = startAt;
+        } catch {}
       }
-      applyBitTransparentAudio(audioRef.current);
-      audioRef.current.play().catch(() => {});
+      // Synchronously unlock Web Audio inside the click/Spacebar user gesture BEFORE any await
+      if (loopActiveRef.current) {
+        ensureAndResumeGaplessCtx();
+      }
+      // Start HTML <audio> immediately inside the synchronous user gesture so Loop On + selection ALWAYS plays right away
+      applyBitTransparentAudio(a);
+      const htmlPlayPromise = a.play();
+      if (loopActiveRef.current) {
+        htmlPlayPromise.catch(() => {});
+        const ok = await startGaplessMainLoop(startAt, liveSel, reqSeq);
+        if (ok && reqSeq === mainPlayRequestSeqRef.current && loopActiveRef.current) {
+          try {
+            a.pause();
+          } catch {}
+          return;
+        }
+        if (reqSeq !== mainPlayRequestSeqRef.current) return;
+        if (a.paused) {
+          a.play().catch(() => {
+            if (reqSeq === mainPlayRequestSeqRef.current) {
+              selectionSeekGuardRef.current = null;
+              setIsPlaying(false);
+            }
+          });
+        }
+        return;
+      }
+      htmlPlayPromise.catch(() => {
+        if (reqSeq === mainPlayRequestSeqRef.current) {
+          selectionSeekGuardRef.current = null;
+          setIsPlaying(false);
+        }
+      });
     } else {
-      audioRef.current.pause();
+      mainPlayRequestSeqRef.current += 1;
+      selectionSeekGuardRef.current = null;
+      const pos = Number.isFinite(a.currentTime) ? a.currentTime : currentTimeRef.current || 0;
+      currentTimeRef.current = pos;
+      a.pause();
+      setCurrentTime(pos);
+    }
+  };
+  toggleMainAudioPlayRef.current = () => {
+    void toggleMainAudioPlay();
+  };
+
+  const handleToggleMainLoop = async () => {
+    pushLyricsHistory();
+    const reqSeq = ++mainPlayRequestSeqRef.current;
+    const next = !loopActiveRef.current;
+    loopActiveRef.current = next;
+    setLoopActive(next);
+    const a = audioRef.current;
+    const g = gaplessLoopRef.current;
+    const safeDur = a?.duration || durationRef.current || 0;
+    const liveSel = normalizeMainSelection(mainSelectionRef.current, safeDur);
+    if (a) {
+      applyBitTransparentAudio(a);
+      a.loop = next && !liveSel;
+    }
+    if (next) {
+      ensureAndResumeGaplessCtx();
+    }
+    if (next && a && !a.paused && !a.ended) {
+      const rawCur = Number.isFinite(a.currentTime) ? a.currentTime : currentTimeRef.current || 0;
+      const startAt = computePlaybackStartTime(rawCur, safeDur, liveSel, true);
+      if (liveSel && Math.abs(rawCur - startAt) > 0.01) {
+        selectionSeekGuardRef.current = createSelectionSeekGuard(startAt, liveSel, safeDur);
+        currentTimeRef.current = startAt;
+        setCurrentTime(startAt);
+        try {
+          a.currentTime = startAt;
+        } catch {}
+      }
+      const ok = await startGaplessMainLoop(startAt, liveSel, reqSeq);
+      if (ok && reqSeq === mainPlayRequestSeqRef.current && loopActiveRef.current) {
+        try {
+          a.pause();
+        } catch {}
+      }
+    } else if (!next && g.playing) {
+      const rawCur = getMainLivePlaybackTime();
+      const resumeAt = computePlaybackStartTime(rawCur, safeDur, liveSel, false);
+      stopGaplessMainLoop();
+      if (a) {
+        selectionSeekGuardRef.current = createSelectionSeekGuard(resumeAt, liveSel, safeDur);
+        currentTimeRef.current = resumeAt;
+        setCurrentTime(resumeAt);
+        try {
+          a.currentTime = resumeAt;
+        } catch {}
+        applyBitTransparentAudio(a);
+        a.play().catch(() => {
+          selectionSeekGuardRef.current = null;
+          setIsPlaying(false);
+        });
+      }
     }
   };
 
@@ -6435,15 +6790,70 @@ export default function App() {
     setCurrentTime(0);
     setDuration(0);
     setLoopActive(false);
+    setMainSelection(null);
+    mainSelectionRef.current = null;
   };
 
-  const seekMainAudioTo = (tSec: number) => {
-    const safeMax = duration > 0 ? duration : 100;
+  const seekMainAudioTo = (tSec: number, selectionOverride?: MainInstrumentalRangeSelection | null) => {
+    const safeMax = durationRef.current > 0 ? durationRef.current : 100;
     const t = Math.max(0, Math.min(safeMax, Number(tSec) || 0));
-    if (audioRef.current) audioRef.current.currentTime = t;
+    const activeSel = normalizeMainSelection(
+      selectionOverride !== undefined ? selectionOverride : mainSelectionRef.current,
+      safeMax
+    );
+    selectionSeekGuardRef.current = createSelectionSeekGuard(t, activeSel, safeMax);
+    currentTimeRef.current = t;
+    if (audioRef.current) {
+      try {
+        audioRef.current.currentTime = t;
+      } catch {}
+    }
     setCurrentTime(t);
     if (gaplessLoopRef.current.playing) {
-      startGaplessMainLoop(t).catch(() => {});
+      const reqSeq = ++mainPlayRequestSeqRef.current;
+      startGaplessMainLoop(t, activeSel, reqSeq).catch(() => {});
+    }
+  };
+
+  const handleMainSelectionChange = (nextSel: MainInstrumentalRangeSelection | null) => {
+    const norm = normalizeMainSelection(nextSel, durationRef.current || 0);
+    mainSelectionRef.current = norm;
+    setMainSelection(norm);
+  };
+
+  const handleMainSelectionCommit = (
+    nextSel: MainInstrumentalRangeSelection | null,
+    clickTimeSec?: number
+  ) => {
+    const dur = durationRef.current || audioRef.current?.duration || 0;
+    const norm = normalizeMainSelection(nextSel, dur);
+    mainSelectionRef.current = norm;
+    setMainSelection(norm);
+    if (audioRef.current) {
+      audioRef.current.loop = loopActiveRef.current && !norm;
+    }
+
+    const g = gaplessLoopRef.current;
+    if (norm) {
+      // Newly highlighted range: place playhead at selection start and immediately loop/play from there if currently playing
+      seekMainAudioTo(norm.startSec, norm);
+    } else {
+      // Simple click on waveform clears highlight; seek to clicked position and seamlessly loop full track if Loop On
+      selectionSeekGuardRef.current = null;
+      const targetT = clickTimeSec !== undefined ? clickTimeSec : currentTimeRef.current;
+      const safeMax = dur > 0 ? dur : 100;
+      const clampedT = Math.max(0, Math.min(safeMax, Number(targetT) || 0));
+      currentTimeRef.current = clampedT;
+      if (audioRef.current) {
+        try {
+          audioRef.current.currentTime = clampedT;
+        } catch {}
+      }
+      setCurrentTime(clampedT);
+      if (g.playing) {
+        const reqSeq = ++mainPlayRequestSeqRef.current;
+        startGaplessMainLoop(clampedT, null, reqSeq).catch(() => {});
+      }
     }
   };
 
@@ -6470,11 +6880,10 @@ export default function App() {
   const getMainLivePlaybackTime = useCallback((): number => {
     const g = gaplessLoopRef.current;
     if (g.playing && g.ctx && g.buffer) {
-      const dur = Math.max(0.001, g.buffer.duration);
       const ctxAny = g.ctx as AudioContext & { outputLatency?: number; baseLatency?: number };
       const latency = Math.max(0, (ctxAny.outputLatency || 0) + (ctxAny.baseLatency || 0));
       const elapsed = Math.max(0, g.ctx.currentTime - g.startedAtCtxTime - latency);
-      return (g.startOffset + elapsed) % dur;
+      return computeGaplessLivePosition(g.startOffset, elapsed, g.loopStart, g.loopEnd || g.buffer.duration);
     }
     if (audioRef.current) {
       return audioRef.current.currentTime || 0;
@@ -7036,7 +7445,7 @@ export default function App() {
   return (
     <div
       className={`${
-        activeTab === 'studio' || (activeTab === 'preview' && isPreviewViewportLocked)
+        activeTab === 'studio' || activeTab === 'ai' || (activeTab === 'preview' && isPreviewViewportLocked)
           ? 'h-dvh max-h-dvh overflow-hidden'
           : 'min-h-screen'
       } bg-[#0e0e10] text-zinc-50 flex flex-col`}
@@ -7071,6 +7480,7 @@ export default function App() {
               [
                 ['preview', 'Lyrics'],
                 ['studio', 'Studio'],
+                ['ai', 'AI'],
                 ['setup', 'Setup & Downloads'],
                 ['tests', 'Tests & Diagnostics'],
                 ['files', 'Source Files'],
@@ -7154,6 +7564,60 @@ export default function App() {
             activeLyricsText={
               sheets.find((s) => s.id === activeSheetId)?.lyricsText || sheets[0]?.lyricsText || ''
             }
+            rhymeSessionContext={{
+              brief: {
+                title: (preview.title || titleDraft || '').trim(),
+                subject: preview.subject,
+                perspective: preview.perspective,
+                emotionalDirection: preview.emotionalDirection,
+                emotionalIntensity: preview.emotionalIntensity,
+                syllableTarget: preview.syllableTarget,
+              },
+              sheets: sheets.map((s) => ({
+                sheetNumber: s.sheetNumber,
+                title: s.title || undefined,
+                lyricsText: s.lyricsText,
+                isActive: s.id === activeSheetId,
+              })),
+              instrumental: {
+                displayName: audioUrl ? audioName : 'None uploaded',
+                bpm: (manualBpmDraft.trim() || preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '')).trim(),
+                musicalKey: (manualKeyDraft.trim() || preview.manualKey.trim() || detectedKey || '').trim(),
+                vibeSummary: detectedInstVibe,
+                notes: mainInstNotes,
+                detectedLyrics: mainInstDetectedLyrics,
+                markers: mainMarkers.map((m) => ({
+                  title: m.title,
+                  promptText: m.promptText,
+                })),
+              },
+              audioReferences: audioRefs.map((r) => ({
+                name: r.name,
+                vibeSummary: r.vibeSummary,
+                bpm: r.estimatedBpm ?? null,
+                musicalKey: r.estimatedKey || '',
+                detectedLyrics: r.detectedLyrics || '',
+                notes: r.lyricsText || '',
+              })),
+              imageReferences: imageRefs.map((img, idx) => ({
+                name: img.name,
+                description: img.description,
+                vibeSummary: img.vibeSummary,
+                regionNotes: img.regionNotes
+                  ? Object.entries(img.regionNotes)
+                      .filter(([, v]) => Boolean(v && v.trim()))
+                      .map(([k, v]) => `${k}: ${v.trim()}`)
+                      .join('; ')
+                  : '',
+                isCurrentlyDisplayed: idx === safeImageIndex,
+              })),
+              activeLyricists: activeLyricists.map((l) => ({
+                name: l.name,
+                personality: l.personality,
+                voiceProfile: l.voiceProfile,
+                sampleLyrics: l.sampleLyrics,
+              })),
+            }}
             findReplaceOpen={findReplaceOpen}
             onSetFindReplaceOpen={setFindReplaceOpen}
             onOpenDashboard={(tab = 'recent') => {
@@ -7470,6 +7934,10 @@ export default function App() {
                             hideMarkers={true}
                             compactHeightPx={20}
                             onSeek={seekMainAudioTo}
+                            selection={mainSelection}
+                            enableRangeSelection={true}
+                            onSelectionChange={handleMainSelectionChange}
+                            onSelectionCommit={handleMainSelectionCommit}
                             onUpdateMarkerTime={() => {}}
                             onOpenMarkerModal={() => {}}
                           />
@@ -8662,9 +9130,11 @@ export default function App() {
                             } resize-none overflow-y-auto bg-transparent border border-transparent focus:border-zinc-800 focus:bg-[#111114] rounded-lg pl-2.5 pr-6 pt-2.5 pb-6 ${
                               fontSizeMode === 'compact'
                                 ? 'text-[13px] leading-[1.6]'
-                                : fontSizeMode === 'large'
-                                ? 'text-[17px] leading-[1.85]'
-                                : 'text-[15px] leading-[1.75]'
+                                : fontSizeMode === 'standard'
+                                ? 'text-[15px] leading-[1.75]'
+                                : fontSizeMode === 'xlarge'
+                                ? 'text-[22px] leading-[1.9]'
+                                : 'text-[17px] leading-[1.85]'
                             } text-zinc-200 placeholder-zinc-500 focus:outline-none`}
                           />
                           <button
@@ -9644,38 +10114,105 @@ export default function App() {
               ref={audioRef}
               src={audioUrl || undefined}
               preload="auto"
-              loop={loopActive}
+              loop={loopActive && !mainSelection}
               onLoadedMetadata={() => {
                 if (audioRef.current) {
                   audioRef.current.volume = volume;
                   applyBitTransparentAudio(audioRef.current);
-                  audioRef.current.loop = loopActive;
-                  setDuration(audioRef.current.duration || 0);
+                  const dur = audioRef.current.duration || 0;
+                  const liveSel = normalizeMainSelection(mainSelectionRef.current, dur);
+                  audioRef.current.loop = loopActiveRef.current && !liveSel;
+                  setDuration(dur);
                 }
+              }}
+              onSeeked={() => {
+                const a = audioRef.current;
+                if (!a || gaplessLoopRef.current.playing) return;
+                const dur = a.duration || durationRef.current || 0;
+                const evalRes = evaluateSelectionPlaybackBoundary({
+                  currentTimeSec: a.currentTime,
+                  durationSec: dur,
+                  selection: mainSelectionRef.current,
+                  loopActive: loopActiveRef.current,
+                  seeking: false,
+                  seekGuard: selectionSeekGuardRef.current,
+                });
+                selectionSeekGuardRef.current = evalRes.nextSeekGuard;
+                currentTimeRef.current = a.currentTime;
+                setCurrentTime(a.currentTime);
               }}
               onTimeUpdate={() => {
                 if (gaplessLoopRef.current.playing) return;
                 const a = audioRef.current;
                 if (!a) return;
+                const dur = a.duration || durationRef.current || 0;
+                const evalRes = evaluateSelectionPlaybackBoundary({
+                  currentTimeSec: a.currentTime,
+                  durationSec: dur,
+                  selection: mainSelectionRef.current,
+                  loopActive: loopActiveRef.current,
+                  seeking: a.seeking,
+                  seekGuard: selectionSeekGuardRef.current,
+                });
+                selectionSeekGuardRef.current = evalRes.nextSeekGuard;
+                if (evalRes.action === 'loop_to_start') {
+                  currentTimeRef.current = evalRes.targetSec;
+                  try {
+                    a.currentTime = evalRes.targetSec;
+                  } catch {}
+                  setCurrentTime(evalRes.targetSec);
+                  return;
+                }
+                if (evalRes.action === 'stop_at_end') {
+                  mainPlayRequestSeqRef.current += 1;
+                  currentTimeRef.current = evalRes.targetSec;
+                  a.pause();
+                  try {
+                    a.currentTime = evalRes.targetSec;
+                  } catch {}
+                  setCurrentTime(evalRes.targetSec);
+                  setIsPlaying(false);
+                  return;
+                }
+                if (a.seeking || evalRes.nextSeekGuard !== null) return;
                 const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
                 if (a.paused || now - lastUiTimeCommitMsRef.current >= 95) {
                   lastUiTimeCommitMsRef.current = now;
+                  currentTimeRef.current = a.currentTime;
                   setCurrentTime(a.currentTime);
                 }
               }}
               onPlay={() => setIsPlaying(true)}
               onPause={() => {
                 if (!gaplessLoopRef.current.playing) {
-                  if (audioRef.current) setCurrentTime(audioRef.current.currentTime || 0);
+                  if (audioRef.current) {
+                    const pos = Number.isFinite(audioRef.current.currentTime)
+                      ? audioRef.current.currentTime
+                      : currentTimeRef.current;
+                    currentTimeRef.current = pos;
+                    setCurrentTime(pos);
+                  }
                   setIsPlaying(false);
                 }
               }}
               onEnded={() => {
                 const a = audioRef.current;
-                if (a && loopActive) {
-                  a.currentTime = 0;
-                  a.play().catch(() => {});
+                const dur = a?.duration || durationRef.current || 0;
+                const sel = normalizeMainSelection(mainSelectionRef.current, dur);
+                if (a && loopActiveRef.current) {
+                  const targetSec = sel ? sel.startSec : 0;
+                  selectionSeekGuardRef.current = createSelectionSeekGuard(targetSec, sel, dur);
+                  currentTimeRef.current = targetSec;
+                  setCurrentTime(targetSec);
+                  try {
+                    a.currentTime = targetSec;
+                  } catch {}
+                  a.play().catch(() => {
+                    selectionSeekGuardRef.current = null;
+                    setIsPlaying(false);
+                  });
                 } else {
+                  selectionSeekGuardRef.current = null;
                   setIsPlaying(false);
                 }
               }}
@@ -9742,6 +10279,10 @@ export default function App() {
                 gridDivision={bpmGridDivision}
                 gridOriginSec={mainInstGridOriginSec}
                 onSeek={seekMainAudioTo}
+                selection={mainSelection}
+                enableRangeSelection={true}
+                onSelectionChange={handleMainSelectionChange}
+                onSelectionCommit={handleMainSelectionCommit}
                 onUpdateMarkerTime={(markerId, nextT) => {
                   scheduleMarkerGestureUndo();
                   setMainMarkers((prev) => prev.map((m) => (m.id === markerId ? { ...m, timeSec: nextT } : m)));
@@ -9829,31 +10370,10 @@ export default function App() {
                   e.stopPropagation();
                   footerPointerDownBlockedRef.current = true;
                 }}
-                onClick={async (e) => {
+                onClick={(e) => {
                   e.stopPropagation();
                   footerPointerDownBlockedRef.current = false;
-                  pushLyricsHistory();
-                  const next = !loopActive;
-                  setLoopActive(next);
-                  if (audioRef.current) {
-                    applyBitTransparentAudio(audioRef.current);
-                    audioRef.current.loop = next;
-                  }
-                  const g = gaplessLoopRef.current;
-                  if (next && audioRef.current && !audioRef.current.paused) {
-                    const curPos = audioRef.current.currentTime || 0;
-                    const ok = await startGaplessMainLoop(curPos);
-                    if (ok) audioRef.current.pause();
-                  } else if (!next && g.playing) {
-                    const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
-                    const curPos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
-                    stopGaplessMainLoop();
-                    if (audioRef.current) {
-                      audioRef.current.currentTime = curPos;
-                      applyBitTransparentAudio(audioRef.current);
-                      audioRef.current.play().catch(() => {});
-                    }
-                  }
+                  void handleToggleMainLoop();
                 }}
                 className={`px-2 sm:px-2.5 py-1 rounded border disabled:opacity-40 cursor-pointer whitespace-nowrap ${
                   loopActive
@@ -9952,6 +10472,10 @@ export default function App() {
             onClose={() => setMainInstFullscreenOpen(false)}
             onTogglePlay={toggleMainAudioPlay}
             onSeek={seekMainAudioTo}
+            selection={mainSelection}
+            onSelectionChange={handleMainSelectionChange}
+            onSelectionCommit={handleMainSelectionCommit}
+            modalContainerRef={mainInstModalContainerRef}
             onChangeVolume={(v) => {
               setVolume(v);
               if (audioRef.current) audioRef.current.volume = v;
@@ -9962,29 +10486,8 @@ export default function App() {
                 if (node) node.volume = v;
               }
             }}
-            onToggleLoop={async () => {
-              pushLyricsHistory();
-              const next = !loopActive;
-              setLoopActive(next);
-              if (audioRef.current) {
-                applyBitTransparentAudio(audioRef.current);
-                audioRef.current.loop = next;
-              }
-              const g = gaplessLoopRef.current;
-              if (next && audioRef.current && !audioRef.current.paused) {
-                const curPos = audioRef.current.currentTime || 0;
-                const ok = await startGaplessMainLoop(curPos);
-                if (ok) audioRef.current.pause();
-              } else if (!next && g.playing) {
-                const dur = Math.max(0.001, g.buffer?.duration || duration || 1);
-                const curPos = g.ctx ? (g.startOffset + Math.max(0, g.ctx.currentTime - g.startedAtCtxTime)) % dur : currentTime;
-                stopGaplessMainLoop();
-                if (audioRef.current) {
-                  audioRef.current.currentTime = curPos;
-                  applyBitTransparentAudio(audioRef.current);
-                  audioRef.current.play().catch(() => {});
-                }
-              }
+            onToggleLoop={() => {
+              void handleToggleMainLoop();
             }}
             onAddMarkerAtPlayhead={handleAddMarkerAtPlayhead}
             onSnapGridToPlayhead={handleSnapGridToWhiteLine}
@@ -11568,6 +12071,364 @@ export default function App() {
         />
       )}
 
+      {/* TAB 1C: SESSION-ISOLATED CHATGPT/GROK-STYLE AI WORKSPACE */}
+      {activeTab === 'ai' && (
+        <AiWorkspace
+          sessionSnapshot={{
+            sessionId: activeSessionRecord.sessionId,
+            sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled (Unsaved)',
+            isSaved: activeSessionRecord.mode === 'saved',
+            title: titleDraft || preview.title || '',
+            bpm: manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : ''),
+            musicalKey: manualKeyDraft || preview.manualKey || detectedKey || '',
+            subject: preview.subject || '',
+            perspective: preview.perspective || 'First person (I)',
+            emotionalDirection: preview.emotionalDirection || '',
+            emotionalIntensity: preview.emotionalIntensity || 'Medium',
+            syllableTarget: preview.syllableTarget || 8,
+            sheets: sheets.map((s) => ({
+              id: s.id,
+              sheetNumber: s.sheetNumber,
+              title: s.title ?? null,
+              lyricsText: s.lyricsText,
+              lockedLines: s.lockedLines,
+            })),
+            mainInstrumental: {
+              name: audioName || 'No instrumental loaded',
+              vibe: detectedInstVibe || '',
+              detectedLyrics: mainInstDetectedLyrics || '',
+            },
+            audioReferences: audioRefs.map((r) => ({
+              id: r.id,
+              name: r.name,
+              vibeSummary: r.vibeSummary || '',
+              estimatedBpm: r.estimatedBpm ?? null,
+              estimatedKey: r.estimatedKey || '',
+              lyricsText: r.lyricsText || '',
+            })),
+            imageReferences: imageRefs.map((im) => ({
+              id: im.id,
+              name: im.name,
+              description: im.description || '',
+              vibeSummary: im.vibeSummary || '',
+            })),
+            availablePlugins: [...BUILTIN_PRO_TOOLS_PLUGINS, ...osInstalledPlugins, ...browserLoadedPlugins].map((p) => ({
+              id: p.id,
+              name: p.name,
+              category: p.category,
+              format: p.format,
+            })),
+            dawSession: (dawStateSnapshotRef.current as unknown as AiSessionSnapshotInput['dawSession']) || null,
+          }}
+          threads={aiWorkspaceThreads}
+          activeThreadId={aiWorkspaceActiveThreadId}
+          libraryItems={aiWorkspaceLibraryItems}
+          bots={aiWorkspaceBots}
+          projects={aiWorkspaceProjects}
+          modelSettings={aiWorkspaceModelSettings}
+          onUpdateThreads={(nextThreads, nextActiveId) => {
+            setAiWorkspaceThreads(nextThreads);
+            setAiWorkspaceActiveThreadId(nextActiveId);
+          }}
+          onAddLibraryItems={(newItems) => {
+            setAiWorkspaceLibraryItems((prev) => [...newItems, ...prev]);
+          }}
+          onUpdateBots={(nextBots) => setAiWorkspaceBots(nextBots)}
+          onUpdateProjects={(nextProjects) => setAiWorkspaceProjects(nextProjects)}
+          onUpdateModelSettings={(nextSettings) => setAiWorkspaceModelSettings(nextSettings)}
+          onResolveMentionMedia={async (mention: AiMentionRef) => {
+            const blobToB64 = (blob: Blob) =>
+              new Promise<string>((resolve) => {
+                const rd = new FileReader();
+                rd.onload = () => {
+                  const res = String(rd.result || '');
+                  resolve(res.includes(',') ? res.split(',')[1] : res);
+                };
+                rd.readAsDataURL(blob);
+              });
+            if (mention.type === 'Main Instrumental' && mainAudioFile) {
+              if (mainAudioFile.size <= 18 * 1024 * 1024) {
+                return {
+                  name: mainAudioFile.name,
+                  mimeType: mainAudioFile.type || 'audio/wav',
+                  base64: await blobToB64(mainAudioFile),
+                };
+              }
+            }
+            if (mention.type === 'Audio Reference') {
+              const refId = mention.key.replace(/^audio_ref:/, '');
+              const found = audioRefs.find((r) => r.id === refId || r.name === mention.label);
+              if (found?.file && found.file.size <= 18 * 1024 * 1024) {
+                return {
+                  name: found.name,
+                  mimeType: found.file.type || 'audio/wav',
+                  base64: await blobToB64(found.file),
+                };
+              }
+            }
+            if (mention.type === 'Image Reference') {
+              const imgId = mention.key.replace(/^image_ref:/, '');
+              const found = imageRefs.find((im) => im.id === imgId || im.name === mention.label);
+              if (found?.file && found.file.size <= 12 * 1024 * 1024) {
+                return {
+                  name: found.name,
+                  mimeType: found.file.type || found.mimeType || 'image/png',
+                  base64: await blobToB64(found.file),
+                };
+              }
+            }
+            return null;
+          }}
+          onExecuteStudioActions={async (actions: AiStudioAction[]) => {
+            const results: AiExecutedActionSummary[] = [];
+            const allPlugins: AudioPluginDescriptor[] = [
+              ...BUILTIN_PRO_TOOLS_PLUGINS,
+              ...osInstalledPlugins,
+              ...browserLoadedPlugins,
+            ];
+            let dawWorking: DawSessionState | null = dawStateSnapshotRef.current
+              ? (JSON.parse(JSON.stringify(dawStateSnapshotRef.current)) as DawSessionState)
+              : null;
+            let dawChanged = false;
+
+            const ensureDawSession = (): DawSessionState => {
+              if (dawWorking) return dawWorking;
+              dawWorking = {
+                sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled',
+                bpm: Number(manualBpmDraft || preview.manualBpm || detectedBpm) || 120,
+                musicalKey: manualKeyDraft || preview.manualKey || detectedKey || 'C',
+                sampleRate: activeSessionRecord.manifest.sampleRate || 48000,
+                bitDepth: activeSessionRecord.manifest.bitDepth || 24,
+                bufferSize: 512,
+                theme: 'dark',
+                viewMode: 'edit',
+                narrowMix: false,
+                showInsertsAE: true,
+                showInsertsFJ: false,
+                showSendsAE: true,
+                showSendsFJ: false,
+                showIO: true,
+                buses: [{ id: 'bus-reverb', name: 'Bus 1-2 (Reverb)', width: 'stereo' }],
+                tracks: [],
+                memoryLocations: [],
+              };
+              return dawWorking;
+            };
+
+            const makeEmptyDawInserts = (): DawInsertSlot[] =>
+              ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((lbl, idx) => ({
+                slotIndex: idx,
+                slotLabel: lbl,
+                plugin: null,
+                format: 'stereo',
+                bypassed: false,
+                params: { ...DEFAULT_PLUGIN_PARAMS },
+              }));
+
+            for (const act of actions) {
+              try {
+                if (act.type === 'set_lyrics') {
+                  const targetNum = Number(act.sheetNumber) || 1;
+                  setSheets((prev) =>
+                    prev.map((s) => (s.sheetNumber === targetNum ? { ...s, lyricsText: String(act.text || '') } : s))
+                  );
+                  results.push({ type: act.type, summary: `Updated Sheet ${targetNum} lyrics`, ok: true });
+                } else if (act.type === 'append_lyrics') {
+                  const targetNum = Number(act.sheetNumber) || 1;
+                  const addText = String(act.text || '');
+                  setSheets((prev) =>
+                    prev.map((s) =>
+                      s.sheetNumber === targetNum
+                        ? { ...s, lyricsText: `${s.lyricsText}${s.lyricsText.trim() ? '\n\n' : ''}${addText}` }
+                        : s
+                    )
+                  );
+                  results.push({ type: act.type, summary: `Appended lyrics to Sheet ${targetNum}`, ok: true });
+                } else if (act.type === 'replace_lyrics') {
+                  const targetNum = Number(act.sheetNumber) || 1;
+                  setSheets((prev) =>
+                    prev.map((s) =>
+                      s.sheetNumber === targetNum
+                        ? { ...s, lyricsText: s.lyricsText.split(act.find).join(act.replace) }
+                        : s
+                    )
+                  );
+                  results.push({ type: act.type, summary: `Edited text on Sheet ${targetNum}`, ok: true });
+                } else if (act.type === 'update_brief') {
+                  if (typeof act.title === 'string') setTitleDraft(act.title);
+                  setPreview((prev) => ({
+                    ...prev,
+                    ...(typeof act.title === 'string' ? { title: act.title } : {}),
+                    ...(typeof act.subject === 'string' ? { subject: act.subject } : {}),
+                    ...(typeof act.perspective === 'string' ? { perspective: act.perspective } : {}),
+                    ...(typeof act.emotionalDirection === 'string' ? { emotionalDirection: act.emotionalDirection } : {}),
+                    ...(act.emotionalIntensity === 'Low' || act.emotionalIntensity === 'Medium' || act.emotionalIntensity === 'High'
+                      ? { emotionalIntensity: act.emotionalIntensity }
+                      : {}),
+                    ...(typeof act.syllableTarget === 'number' ? { syllableTarget: act.syllableTarget } : {}),
+                  }));
+                  results.push({ type: act.type, summary: 'Updated Song Setup brief', ok: true });
+                } else if (act.type === 'update_bpm_key') {
+                  if (act.bpm !== undefined && act.bpm !== '') {
+                    const bpmStr = String(act.bpm);
+                    setManualBpmDraft(bpmStr);
+                    setPreview((prev) => ({ ...prev, manualBpm: bpmStr }));
+                    const bpmNum = Number(bpmStr);
+                    if (Number.isFinite(bpmNum) && bpmNum > 0) {
+                      ensureDawSession().bpm = bpmNum;
+                      dawChanged = true;
+                    }
+                  }
+                  if (typeof act.musicalKey === 'string' && act.musicalKey.trim()) {
+                    setManualKeyDraft(act.musicalKey.trim());
+                    setPreview((prev) => ({ ...prev, manualKey: act.musicalKey!.trim() }));
+                    ensureDawSession().musicalKey = act.musicalKey.trim();
+                    dawChanged = true;
+                  }
+                  results.push({ type: act.type, summary: `Updated BPM/Key`, ok: true });
+                } else if (act.type === 'update_main_inst_notes') {
+                  if (typeof act.notes === 'string') setMainInstNotes(act.notes);
+                  if (typeof act.vibe === 'string') setDetectedInstVibe(act.vibe);
+                  results.push({ type: act.type, summary: 'Updated Main Instrumental notes', ok: true });
+                } else if (act.type === 'daw_create_track') {
+                  const daw = ensureDawSession();
+                  const existing = daw.tracks.find((t) => t.name.toLowerCase() === act.name.toLowerCase());
+                  if (!existing) {
+                    const newTrack: DawTrack = {
+                      id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                      name: act.name,
+                      type: act.trackType || 'audio',
+                      channelFormat: act.channelFormat || 'stereo',
+                      color: act.color || '#3b82f6',
+                      heightPx: 92,
+                      inputSource: act.trackType === 'instrument' ? 'midi:all' : 'mic:1',
+                      midiInputPort: 'all',
+                      instrumentPreset: 'piano',
+                      outputBusId: 'master',
+                      volumeDb: typeof act.volumeDb === 'number' ? act.volumeDb : 0,
+                      pan: typeof act.pan === 'number' ? act.pan : 0,
+                      panRight: 1,
+                      muted: false,
+                      solo: false,
+                      soloSafe: false,
+                      recordArm: false,
+                      recordSafe: false,
+                      inputMonitor: false,
+                      inserts: makeEmptyDawInserts(),
+                      sends: [],
+                      clips: [],
+                    };
+                    daw.tracks.push(newTrack);
+                    dawChanged = true;
+                    results.push({ type: act.type, summary: `Created DAW track "${act.name}"`, ok: true });
+                  } else {
+                    results.push({ type: act.type, summary: `Track "${act.name}" already exists`, ok: true });
+                  }
+                } else if (act.type === 'daw_add_plugin') {
+                  const daw = ensureDawSession();
+                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+                  if (!trk) {
+                    results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
+                    continue;
+                  }
+                  const query = act.pluginName.toLowerCase();
+                  const foundPlugin =
+                    allPlugins.find((p) => p.name.toLowerCase() === query) ||
+                    allPlugins.find((p) => p.name.toLowerCase().includes(query) || p.category.toLowerCase().includes(query));
+                  if (!foundPlugin) {
+                    results.push({ type: act.type, summary: `Plugin "${act.pluginName}" not found`, ok: false });
+                    continue;
+                  }
+                  if (!Array.isArray(trk.inserts) || trk.inserts.length === 0) trk.inserts = makeEmptyDawInserts();
+                  const targetSlot =
+                    typeof act.slotIndex === 'number' && act.slotIndex >= 0 && act.slotIndex < trk.inserts.length
+                      ? trk.inserts[act.slotIndex]
+                      : trk.inserts.find((sl) => !sl.plugin) || trk.inserts[0];
+                  targetSlot.plugin = foundPlugin;
+                  targetSlot.bypassed = Boolean(act.bypassed);
+                  targetSlot.params = { ...DEFAULT_PLUGIN_PARAMS, ...(targetSlot.params || {}), ...(act.params || {}) };
+                  dawChanged = true;
+                  results.push({
+                    type: act.type,
+                    summary: `Inserted ${foundPlugin.name} on "${trk.name}" (Slot ${targetSlot.slotLabel})`,
+                    ok: true,
+                  });
+                } else if (act.type === 'daw_update_plugin') {
+                  const daw = ensureDawSession();
+                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+                  const slot = trk?.inserts.find(
+                    (sl) =>
+                      (typeof act.slotIndex === 'number' && sl.slotIndex === act.slotIndex) ||
+                      (act.pluginName && sl.plugin?.name.toLowerCase().includes(act.pluginName.toLowerCase()))
+                  );
+                  if (!slot) {
+                    results.push({ type: act.type, summary: `Plugin slot not found on "${act.trackName}"`, ok: false });
+                    continue;
+                  }
+                  if (typeof act.bypassed === 'boolean') slot.bypassed = act.bypassed;
+                  if (act.params) slot.params = { ...slot.params, ...act.params };
+                  dawChanged = true;
+                  results.push({ type: act.type, summary: `Updated plugin on "${trk!.name}"`, ok: true });
+                } else if (act.type === 'daw_update_track') {
+                  const daw = ensureDawSession();
+                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+                  if (!trk) {
+                    results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
+                    continue;
+                  }
+                  if (typeof act.newName === 'string' && act.newName.trim()) trk.name = act.newName.trim();
+                  if (typeof act.volumeDb === 'number') trk.volumeDb = Math.max(-60, Math.min(12, act.volumeDb));
+                  if (typeof act.pan === 'number') trk.pan = Math.max(-1, Math.min(1, act.pan));
+                  if (typeof act.muted === 'boolean') trk.muted = act.muted;
+                  if (typeof act.solo === 'boolean') trk.solo = act.solo;
+                  dawChanged = true;
+                  results.push({ type: act.type, summary: `Updated track "${trk.name}"`, ok: true });
+                }
+              } catch (e) {
+                results.push({
+                  type: act.type,
+                  summary: `Failed ${act.type}: ${e instanceof Error ? e.message : String(e)}`,
+                  ok: false,
+                });
+              }
+            }
+
+            if (dawChanged && dawWorking) {
+              dawStateSnapshotRef.current = dawWorking;
+              setLoadedDawSession(dawWorking);
+              setSessionLoadToken((t) => t + 1);
+              setDawDirtyTick((t) => t + 1);
+            }
+            return results;
+          }}
+          onUseLibraryImageAsReference={async (item, blob) => {
+            const file = blob instanceof File
+              ? blob
+              : blob
+              ? new File([blob], item.filename, { type: item.mimeType || 'image/png' })
+              : undefined;
+            const url = file ? trackMediaBlobUrl(URL.createObjectURL(file)) || URL.createObjectURL(file) : item.url || '';
+            const nextImg: PreviewImageRef = {
+              id: `img-${Date.now().toString(36)}`,
+              name: item.filename,
+              url,
+              file,
+              mimeType: item.mimeType || 'image/png',
+              description: 'Added from session AI Library',
+              userLockedDescription: false,
+              dimensionsText: '',
+              width: 0,
+              height: 0,
+              regionNotes: {},
+              vibeSummary: '',
+              crop: { zoom: 1, panX: 0, panY: 0 },
+            };
+            setImageRefs((prev) => [...prev, nextImg].slice(0, MAX_IMAGE_REFERENCES));
+            showGlobalSaveToastMsg(`Added "${item.filename}" to Image References`);
+          }}
+        />
+      )}
+
       {/* TAB 2: SETUP & DOWNLOADS */}
       {activeTab === 'setup' && (
         <main className="max-w-6xl w-full mx-auto px-6 py-8 space-y-6">
@@ -11906,6 +12767,12 @@ export default function App() {
           if (activeSessionRecord.mode !== 'saved') return;
           const updated = await deleteAiDataInCloudSession(activeSessionRecord.sessionId);
           setActiveSessionRecord(updated);
+          setAiWorkspaceThreads([]);
+          setAiWorkspaceActiveThreadId(null);
+          setAiWorkspaceLibraryItems((prev) => prev.filter((item) => item.subfolder === 'Images'));
+          setAiWorkspaceBots([]);
+          setAiWorkspaceProjects([]);
+          setAiWorkspaceModelSettings({ ...DEFAULT_AI_SESSION_MODEL_SETTINGS });
           showGlobalSaveToastMsg('Deleted AI Data/ in virtual folder. Song Setup, Lyrics, and DAW preserved.');
         }}
         onDownloadAisong={() => {

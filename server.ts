@@ -820,6 +820,107 @@ function buildZipBuffer(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+export function resolveServerAiModelForTask(
+  task: string,
+  modelSettings?: Record<string, any> | null,
+  fallbackPrimary = getPrimaryGeminiModel()
+): string {
+  const mode =
+    modelSettings?.mode === 'fast' || modelSettings?.mode === 'expert' || modelSettings?.mode === 'auto'
+      ? modelSettings.mode
+      : 'auto';
+  const taskSlotKey: Record<string, string> = {
+    chat: 'llm',
+    fast: 'llm',
+    lyrics: 'lyrics',
+    rhymes: 'rhymes',
+    image: 'image',
+    audio_analysis: 'audioAnalysis',
+    daw_automation: 'dawAutomation',
+    expert: 'llm',
+  };
+  const slotKey = taskSlotKey[task] || 'llm';
+  const rawOverride = typeof modelSettings?.[slotKey] === 'string' ? modelSettings[slotKey].trim() : '';
+  if (
+    rawOverride &&
+    rawOverride !== 'auto' &&
+    !rawOverride.toLowerCase().includes('windows') &&
+    !rawOverride.toLowerCase().includes('reserved')
+  ) {
+    return rawOverride.split(' ')[0];
+  }
+  if (mode === 'fast' && task !== 'image') return 'gemini-helium';
+  if (mode === 'expert' && task !== 'image') return fallbackPrimary;
+  if (task === 'fast' || task === 'rhymes') return 'gemini-helium';
+  if (task === 'image') return 'gemini-3.1-flash-lite-image';
+  return fallbackPrimary;
+}
+
+const ALLOWED_STUDIO_ACTION_TYPES = new Set<string>([
+  'set_lyrics',
+  'append_lyrics',
+  'replace_lyrics',
+  'update_brief',
+  'update_bpm_key',
+  'update_main_inst_notes',
+  'daw_create_track',
+  'daw_add_plugin',
+  'daw_update_plugin',
+  'daw_update_track',
+  'generate_image',
+]);
+
+export function parseStudioActionsFromAssistantText(rawText: string): {
+  cleanText: string;
+  studioActions: Array<Record<string, any>>;
+} {
+  const source = String(rawText || '');
+  const fenceRegex = /```studio-actions\s*([\s\S]*?)```/gi;
+  const collected: Array<Record<string, any>> = [];
+  let match: RegExpExecArray | null = null;
+  while ((match = fenceRegex.exec(source)) !== null) {
+    const body = String(match[1] || '').trim();
+    if (!body) continue;
+    try {
+      const parsed = JSON.parse(body);
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.actions) ? parsed.actions : [];
+      for (const item of arr) {
+        if (item && typeof item === 'object' && typeof item.type === 'string' && ALLOWED_STUDIO_ACTION_TYPES.has(item.type)) {
+          collected.push(item as Record<string, any>);
+        }
+      }
+    } catch {
+      // Ignore malformed action JSON block safely while preserving prose
+    }
+  }
+  const cleanText = source.replace(fenceRegex, '').trim();
+  return { cleanText: cleanText || (collected.length > 0 ? 'Applied requested studio changes.' : ''), studioActions: collected };
+}
+
+function extractInteractionText(interaction: any): string {
+  if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
+  const fromOutputs = outputs
+    .filter((o: any) => typeof o?.text === 'string' && o.text.trim())
+    .map((o: any) => o.text.trim())
+    .join('\n')
+    .trim();
+  if (fromOutputs) return fromOutputs;
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  const fromSteps: string[] = [];
+  for (const step of steps) {
+    if (step?.type !== 'model_output' || !Array.isArray(step?.content)) continue;
+    for (const block of step.content) {
+      if (block?.type === 'text' && typeof block?.text === 'string' && block.text.trim()) {
+        fromSteps.push(block.text.trim());
+      }
+    }
+  }
+  return fromSteps.join('\n').trim();
+}
+
 export function createApiApp(options?: {
   getGeminiClientOverride?: () => GoogleGenAI | null;
 }): express.Express {
@@ -1644,43 +1745,45 @@ export function createApiApp(options?: {
       ].includes(mode);
       const isDirectMode = true;
       let taskPrompt = '';
+      const fullSessionTieInNote =
+        ' Draw authentically from ALL active session context provided above (all Lyrics Sheets written so far, Song Title & Brief, Main Instrumental vibe/BPM/Key/auto-detected vocals/notes/Markers, uploaded Audio References & their notes/detected vocals, Album Artwork / Image Reference(s), and any active Lyricist Persona(s)).';
       if (mode === 'next_line') {
         taskPrompt =
-          `ACTION: Generate Next Line — Write ONLY ONE single next lyric line directly following the cursor.${rhymeHint} Fit ${effBpm} BPM and ${effKey} Key.\n` +
+          `ACTION: Generate Next Line — Write ONLY ONE single next lyric line directly following the cursor.${rhymeHint} Fit ${effBpm} BPM and ${effKey} Key.${fullSessionTieInNote}\n` +
           (lyricsText.trim()
             ? 'Return JSON { applyMode: "append", lyrics } with ONLY that single line — no quotes, no section tags, no commentary.'
             : 'The lyrics sheet is currently empty: write a strong opening lyric line for the song. Return JSON { applyMode: "replace_all", lyrics }.');
       } else if (mode === 'continue') {
         taskPrompt =
-          `ACTION: Continue — Continue the lyrics directly following the cursor / last line written with 1 to 2 cohesive rhyming lines.${rhymeHint}\n` +
+          `ACTION: Continue — Continue the lyrics directly following the cursor / last line written with 1 to 2 cohesive rhyming lines.${rhymeHint}${fullSessionTieInNote}\n` +
           (lyricsText.trim()
             ? 'Return JSON { applyMode: "append", lyrics } with ONLY the newly generated continuation lines (do NOT repeat existing lyrics).'
             : 'The lyrics sheet is currently empty: write a fresh, catchy opening rhyming verse (2 to 4 lines) for the song. Return JSON { applyMode: "replace_all", lyrics }.');
       } else if (mode === 'rewrite' || mode === 'revise') {
         taskPrompt = selectedText.trim()
-          ? `ACTION: Rewrite Selection — Rewrite ONLY the SELECTED TEXT keeping ${effBpm} BPM and ${effKey} Key fit and keeping locked lines intact.\nReturn JSON { applyMode: "replace_selection", lyrics } with ONLY the clean rewritten replacement text.`
+          ? `ACTION: Rewrite Selection — Rewrite ONLY the SELECTED TEXT keeping ${effBpm} BPM and ${effKey} Key fit and keeping locked lines intact.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_selection", lyrics } with ONLY the clean rewritten replacement text.`
           : lyricsText.trim()
-          ? `ACTION: Rewrite Selection — No text is highlighted, so rewrite and polish the current song lyrics draft cleanly while keeping locked lines intact.\nReturn JSON { applyMode: "replace_all", lyrics } with the complete polished lyrics.`
-          : `ACTION: Rewrite Selection — The lyrics sheet is currently empty: write a fresh, creative 4-line rhyming verse for the song.\nReturn JSON { applyMode: "replace_all", lyrics } with the new lyrics.`;
+          ? `ACTION: Rewrite Selection — No text is highlighted, so rewrite and polish the current song lyrics draft cleanly while keeping locked lines intact.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_all", lyrics } with the complete polished lyrics.`
+          : `ACTION: Rewrite Selection — The lyrics sheet is currently empty: write a fresh, creative 4-line rhyming verse for the song.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_all", lyrics } with the new lyrics.`;
       } else if (mode === 'rhymes') {
         taskPrompt =
-          `ACTION: Suggest Rhymes — Write crisp, singable rhyming lines or rhyme pairs fitting${anchorWord ? ` "${anchorWord}"` : ' the lyrics'}, paced for ${effBpm} BPM in ${effKey}.\n` +
+          `ACTION: Suggest Rhymes — Write crisp, singable rhyming lines or rhyme pairs fitting${anchorWord ? ` "${anchorWord}"` : ' the lyrics'}, paced for ${effBpm} BPM in ${effKey}.${fullSessionTieInNote}\n` +
           (lyricsText.trim()
             ? 'Return JSON { applyMode: "append", lyrics } so they place cleanly directly under the last line written in the lyrics sheet (no commentary).'
             : 'The lyrics sheet is currently empty: write a catchy rhyming verse (2 to 4 lines) for the song. Return JSON { applyMode: "replace_all", lyrics }.');
       } else if (mode === 'hook') {
         taskPrompt =
-          `ACTION: Write Hook — Write a memorable, rhyming [Hook] or [Chorus] section (2-4 lines) fitting ${effBpm} BPM and ${effKey} Key.\n` +
+          `ACTION: Write Hook — Write a memorable, rhyming [Hook] or [Chorus] section (2-4 lines) fitting ${effBpm} BPM and ${effKey} Key.${fullSessionTieInNote}\n` +
           'Return JSON { applyMode: "append", lyrics } (or "replace_all" if lyrics sheet is completely empty) with ONLY the new hook lines.';
       } else if (mode === 'shorten') {
         taskPrompt = selectedText.trim()
-          ? `ACTION: Shorten — Write a tighter, shorter rhyming version of the SELECTED TEXT preserving core imagery and locked lines.\nReturn JSON { applyMode: "replace_selection", lyrics }.`
+          ? `ACTION: Shorten — Write a tighter, shorter rhyming version of the SELECTED TEXT preserving core imagery and locked lines.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_selection", lyrics }.`
           : lyricsText.trim()
-          ? `ACTION: Shorten — Write a tighter, shorter version of the current song draft preserving rhymes, core imagery, and locked lines.\nReturn JSON { applyMode: "replace_all", lyrics }.`
-          : `ACTION: Shorten — The lyrics sheet is currently empty: write a concise, punchy 2-line opening verse for the song.\nReturn JSON { applyMode: "replace_all", lyrics }.`;
+          ? `ACTION: Shorten — Write a tighter, shorter version of the current song draft preserving rhymes, core imagery, and locked lines.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_all", lyrics }.`
+          : `ACTION: Shorten — The lyrics sheet is currently empty: write a concise, punchy 2-line opening verse for the song.${fullSessionTieInNote}\nReturn JSON { applyMode: "replace_all", lyrics }.`;
       } else if (mode === 'emotion') {
         taskPrompt =
-          `ACTION: Adjust Emotion — Adjust the emotional intensity toward '${emotionalIntensity}' (${brief.emotionalDirection || 'deeper vivid emotion'}) on SELECTED TEXT (or current lyrics if none selected; or write new emotional lines if sheet is empty).\n` +
+          `ACTION: Adjust Emotion — Adjust the emotional intensity toward '${emotionalIntensity}' (${brief.emotionalDirection || 'deeper vivid emotion'}) on SELECTED TEXT (or current lyrics if none selected; or write new emotional lines if sheet is empty).${fullSessionTieInNote}\n` +
           'Return JSON { applyMode: "replace_selection", lyrics } when SELECTED TEXT is non-empty, "replace_all" when updating existing sheet lyrics, or "append" if sheet is empty.';
       } else if (mode === 'prompt') {
         const literalPrompt = userInstruction || 'Write creative lyrics matching the session context.';
@@ -2087,6 +2190,274 @@ export function createApiApp(options?: {
     }
   });
 
+  app.post('/api/preview/rhyme-helper', async (req, res) => {
+    const ai = resolveGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured. Check GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const started = Date.now();
+    try {
+      const body = req.body || {};
+      const targetText = String(body.targetText || '').trim().slice(0, 240);
+      if (!targetText) {
+        res.status(400).json({ error: 'targetText is required.' });
+        return;
+      }
+      const targetSyllables = Number.isFinite(Number(body.targetSyllables)) && Number(body.targetSyllables) > 0
+        ? Math.round(Number(body.targetSyllables))
+        : null;
+      const wordCount = targetText.split(/\s+/).filter(Boolean).length;
+      const isMultiWord = wordCount > 1;
+      const refreshCount = Math.max(0, Math.round(Number(body.refreshCount) || 0));
+      const excludeList: string[] = Array.isArray(body.excludeList)
+        ? Array.from(
+            new Set<string>(
+              body.excludeList
+                .map((x: unknown) => String(x || '').trim())
+                .filter((x: string) => Boolean(x))
+            )
+          ).slice(-180)
+        : [];
+      const ctx = (body.sessionContext && typeof body.sessionContext === 'object' ? body.sessionContext : {}) as Record<string, any>;
+      const brief = (ctx.brief && typeof ctx.brief === 'object' ? ctx.brief : {}) as Record<string, any>;
+      const inst = (ctx.instrumental && typeof ctx.instrumental === 'object' ? ctx.instrumental : {}) as Record<string, any>;
+      const sheets: Array<Record<string, any>> = Array.isArray(ctx.sheets) ? ctx.sheets.slice(0, 6) : [];
+      const audioRefs: Array<Record<string, any>> = Array.isArray(ctx.audioReferences) ? ctx.audioReferences.slice(0, 12) : [];
+      const imageRefs: Array<Record<string, any>> = Array.isArray(ctx.imageReferences) ? ctx.imageReferences.slice(0, 12) : [];
+      const activeLyricists: Array<Record<string, any>> = Array.isArray(ctx.activeLyricists) ? ctx.activeLyricists.slice(0, 6) : [];
+
+      const sheetsBlock = sheets
+        .map((s) => {
+          const text = String(s.lyricsText || '').trim().slice(0, 2200);
+          return `[Sheet ${s.sheetNumber || '?'}${s.title ? ` — ${s.title}` : ''}${s.isActive ? ' (ACTIVE)' : ''}]\n${text || '(empty)'}`;
+        })
+        .join('\n\n');
+
+      const markersArr: Array<Record<string, any>> = Array.isArray(inst.markers) ? inst.markers.slice(0, 12) : [];
+      const instBlock = [
+        `Instrumental: ${String(inst.displayName || 'None uploaded')}`,
+        inst.bpm ? `BPM: ${inst.bpm}` : '',
+        inst.musicalKey ? `Key: ${inst.musicalKey}` : '',
+        inst.vibeSummary ? `Vibe: ${String(inst.vibeSummary).slice(0, 600)}` : '',
+        inst.detectedLyrics ? `Detected Vocals/Lyrics in Instrumental: ${String(inst.detectedLyrics).slice(0, 600)}` : '',
+        inst.notes ? `Instrumental Notes: ${String(inst.notes).slice(0, 600)}` : '',
+        markersArr.length
+          ? `Markers: ${markersArr.map((m) => `${m.title || 'Marker'}${m.promptText ? ` (${String(m.promptText).slice(0, 120)})` : ''}`).join(' | ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const audioRefsBlock = audioRefs.length
+        ? audioRefs
+            .map((r, i) =>
+              [
+                `Audio Ref #${i + 1}: "${r.name || 'Reference'}"`,
+                r.bpm ? `${r.bpm} BPM` : '',
+                r.musicalKey || '',
+                r.vibeSummary ? `Vibe: ${String(r.vibeSummary).slice(0, 260)}` : '',
+                r.detectedLyrics ? `Vocals: ${String(r.detectedLyrics).slice(0, 260)}` : '',
+                r.notes ? `Notes: ${String(r.notes).slice(0, 260)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' | ')
+            )
+            .join('\n')
+        : '(none)';
+
+      const imageRefsBlock = imageRefs.length
+        ? imageRefs
+            .map((img, i) =>
+              [
+                `Image #${i + 1}${img.isCurrentlyDisplayed ? ' [CURRENTLY DISPLAYED]' : ''}: "${img.name || 'Image'}"`,
+                img.description ? `Description: ${String(img.description).slice(0, 300)}` : '',
+                img.vibeSummary ? `Vibe: ${String(img.vibeSummary).slice(0, 220)}` : '',
+                img.regionNotes ? `Region Notes: ${String(img.regionNotes).slice(0, 180)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' | ')
+            )
+            .join('\n')
+        : '(none)';
+
+      const lyricistsBlock = activeLyricists.length
+        ? activeLyricists
+            .map((l) =>
+              [
+                `Lyricist: ${l.name || 'Custom'}`,
+                l.personality ? `Personality/Rules: ${String(l.personality).slice(0, 400)}` : '',
+                l.voiceProfile ? `Voice: ${String(l.voiceProfile).slice(0, 240)}` : '',
+                l.sampleLyrics ? `Samples: ${String(l.sampleLyrics).slice(0, 260)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' | ')
+            )
+            .join('\n')
+        : '(none applied)';
+
+      const briefBlock = [
+        brief.title ? `Title: ${brief.title}` : '',
+        brief.subject ? `Subject: ${brief.subject}` : '',
+        brief.perspective ? `Perspective: ${brief.perspective}` : '',
+        brief.emotionalDirection ? `Emotional Direction: ${brief.emotionalDirection}` : '',
+        brief.emotionalIntensity ? `Intensity: ${brief.emotionalIntensity}` : '',
+        brief.syllableTarget ? `Line Syllable Target: ${brief.syllableTarget}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      const excludeSection = excludeList.length
+        ? `\nDO NOT REPEAT ANY OF THESE PREVIOUSLY SHOWN SUGGESTIONS (refresh #${refreshCount} — invent completely fresh, different rhymes & phrases!):\n${excludeList.join(', ')}`
+        : '';
+
+      const systemInstruction =
+        'You are the world\'s sharpest songwriting rhyme engine and phonetic specialist embedded inside AI Songwriter Studio. You hear exact American English pronunciation, stressed vowel sounds, multi-syllable rhyme chains, internal/mosaic rhymes (matching a single multi-syllable word with a multi-word phrase or vice versa), exact syllable counts, and slant/assonance rhymes. You connect every suggestion tightly to the open song session context (lyrics sheets, main instrumental vibe/BPM/Key/vocals/notes/markers, image references, audio references, song brief, and active Lyricist voice). Return strictly valid JSON matching the requested schema.';
+
+      const userPrompt = [
+        `TARGET TEXT TO RHYME WITH: "${targetText}"`,
+        `Word count: ${wordCount} (${isMultiWord ? 'MULTI-WORD PHRASE' : 'SINGLE WORD'}) | Estimated syllables: ${targetSyllables ?? 'compute accurately'}`,
+        `Refresh Batch #: ${refreshCount + 1}`,
+        briefBlock ? `SONG BRIEF:\n${briefBlock}` : '',
+        `ACTIVE LYRICIST(S):\n${lyricistsBlock}`,
+        `MAIN INSTRUMENTAL:\n${instBlock}`,
+        `AUDIO REFERENCES:\n${audioRefsBlock}`,
+        `IMAGE REFERENCES:\n${imageRefsBlock}`,
+        `LYRICS SHEETS IN SESSION:\n${sheetsBlock || '(empty)'}`,
+        excludeSection,
+        `TASK: Return 12 to 16 ASSORTED, singable, context-aware rhyme suggestions for "${targetText}".`,
+        `REQUIREMENTS:`,
+        `- Match the exact ending stressed vowel + consonant rhyme sounds of "${targetText}" accurately (especially for ${isMultiWord ? 'multi-word phrase ending sounds AND full multi-syllable cadence' : 'multi-syllable stress pattern AND ending sound'}).`,
+        `- Include a rich ASSORTED mix:`,
+        `  1. Several EXACT syllable-count matches (${targetSyllables ? `exactly ${targetSyllables} syllables` : 'matching the target syllable count'}) — including single words, compound/multi-syllable words, AND multi-word mosaic rhyme phrases!`,
+        `  2. Crisp perfect single-word rhymes (when natural).`,
+        `  3. Creative multi-word rhyming phrases / compound rhymes tailored directly to this song's story, imagery, vibe, artwork, audio refs, and active Lyricist voice.`,
+        `  4. A few tasteful slant / assonance rhymes that still sing smoothly over the beat.`,
+        `- Set "syllables" accurately to the integer syllable count of each suggested word or phrase.`,
+        `- Set "rhymeType" to one of: "exact-syllable", "perfect", "multi-syllable", "phrase", "slant".`,
+        `- Set "whyItFits" to a crisp 3-8 word note explaining how it connects to the session or rhyme pattern.`,
+        `- Never repeat the exact input "${targetText}" or anything listed in DO NOT REPEAT.`,
+        `- Make this batch clearly fresh and varied from earlier batches (refresh #${refreshCount + 1}).`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const rhymeModel = 'gemini-helium';
+      const rhymeCandidates = Array.from(
+        new Set([rhymeModel, getFallbackGeminiModel(), getPrimaryGeminiModel()])
+      ).filter(Boolean);
+
+      let rawText = '';
+      let usedModel = rhymeModel;
+      let lastErr: unknown = null;
+
+      for (const candidateModel of rhymeCandidates) {
+        try {
+          const payload: Record<string, any> = {
+            model: candidateModel,
+            input: userPrompt,
+            system_instruction: systemInstruction,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  targetSyllables: { type: 'number' },
+                  suggestions: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        text: { type: 'string' },
+                        syllables: { type: 'number' },
+                        rhymeType: { type: 'string' },
+                        whyItFits: { type: 'string' },
+                      },
+                      required: ['text', 'syllables', 'rhymeType', 'whyItFits'],
+                    },
+                  },
+                },
+                required: ['targetSyllables', 'suggestions'],
+              },
+            },
+          };
+          if (candidateModel === 'gemini-helium') {
+            payload.generation_config = { thinking_level: 'minimal' };
+          }
+          const interaction = await (ai as any).interactions.create(payload);
+          const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
+          const candidateText = String(
+            interaction?.output_text ||
+              outputs
+                .filter((o: any) => typeof o?.text === 'string' && o.text.trim())
+                .map((o: any) => o.text.trim())
+                .join('\n') ||
+              ''
+          ).trim();
+          if (candidateText) {
+            rawText = candidateText;
+            usedModel = candidateModel;
+            break;
+          }
+          lastErr = new Error(`Model "${candidateModel}" returned an empty rhyme suggestion response.`);
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isRetryable = /\b(429|503|502|504)\b|high demand|overloaded|unavailable|rate limit|quota|resource_exhausted/i.test(msg);
+          if (!isRetryable) throw err;
+        }
+      }
+
+      if (!rawText) {
+        throw lastErr || new Error('Gemini returned an empty rhyme suggestion response.');
+      }
+
+      const parsed = JSON.parse(rawText);
+      const excludeLower = new Set([
+        targetText.toLowerCase(),
+        ...excludeList.map((e) => e.toLowerCase()),
+      ]);
+      const seenOut = new Set<string>();
+      const cleanSuggestions = (Array.isArray(parsed?.suggestions) ? parsed.suggestions : [])
+        .map((item: any) => ({
+          text: String(item?.text || '').trim(),
+          syllables: Math.max(1, Math.round(Number(item?.syllables) || 1)),
+          rhymeType: String(item?.rhymeType || 'perfect').trim(),
+          whyItFits: String(item?.whyItFits || '').trim(),
+        }))
+        .filter((item: any) => {
+          if (!item.text) return false;
+          const k = item.text.toLowerCase();
+          if (excludeLower.has(k) || seenOut.has(k)) return false;
+          seenOut.add(k);
+          return true;
+        })
+        .slice(0, 18);
+
+      res.json({
+        ok: true,
+        targetText,
+        targetSyllables:
+          Number.isFinite(Number(parsed?.targetSyllables)) && Number(parsed.targetSyllables) > 0
+            ? Math.round(Number(parsed.targetSyllables))
+            : targetSyllables,
+        suggestions: cleanSuggestions,
+        refreshCount,
+        model: usedModel,
+        elapsedMs: Date.now() - started,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: `Rhyme Helper AI request failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
   app.post('/api/preview/daw-ai', async (req, res) => {
     const ai = resolveGeminiClient();
     if (!ai) {
@@ -2381,6 +2752,341 @@ export function createApiApp(options?: {
       });
     } catch (err) {
       res.status(400).json({ error: `PTX parse error: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  app.post('/api/ai/chat', async (req, res) => {
+    const ai = resolveGeminiClient();
+    const body = req.body || {};
+    const userMessage = String(body.message || '').trim();
+    const history = Array.isArray(body.history) ? body.history : [];
+    const sessionSnapshotText = String(body.sessionSnapshotText || '').trim();
+    const mentions = Array.isArray(body.mentions) ? body.mentions : [];
+    const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const activeSlots = body.activeSlots && typeof body.activeSlots === 'object' ? body.activeSlots : {};
+    const modelSettings = body.modelSettings && typeof body.modelSettings === 'object' ? body.modelSettings : null;
+    const taskHint = typeof body.taskHint === 'string' && body.taskHint.trim() ? body.taskHint.trim() : 'chat';
+    const activeBot = body.activeBot && typeof body.activeBot === 'object' ? body.activeBot : null;
+    const availablePlugins = Array.isArray(body.availablePlugins) ? body.availablePlugins : [];
+    const requestedModel =
+      typeof body.model === 'string' && body.model.trim() && body.model.trim() !== 'auto'
+        ? body.model.trim()
+        : resolveServerAiModelForTask(taskHint, modelSettings, getPrimaryGeminiModel());
+    const finalChatModel = requestedModel === 'gemini-3.1-flash-lite-image' ? getPrimaryGeminiModel() : requestedModel;
+
+    if (!userMessage && attachments.length === 0) {
+      res.status(400).json({ error: 'Message or attachment is required.' });
+      return;
+    }
+
+    const mentionLines = mentions.length
+      ? '\nEXPLICIT @ MENTIONED SESSION ASSETS (HIGH PRIORITY):\n' +
+        mentions
+          .map((m: any) => `  @[${String(m?.type || 'asset')}: ${String(m?.label || '')}] -> ${String(m?.contextText || '')}`)
+          .join('\n')
+      : '';
+
+    const botSection = activeBot
+      ? `\nACTIVE STUDIO BOT PERSONA:\n` +
+        `Name: ${String(activeBot.name || 'Studio Bot')}\n` +
+        `Role: ${String(activeBot.description || 'Session-integrated studio co-producer and engineer')}\n` +
+        `Instructions: ${String(activeBot.instructions || 'Follow user directions proactively and execute real studio actions when requested.')}\n` +
+        `Enabled Capabilities: ${JSON.stringify(activeBot.capabilities || {})}\n`
+      : '';
+
+    const pluginListLine =
+      availablePlugins.length > 0
+        ? `\nINSTALLED / AVAILABLE DAW PLUGINS (use exact or closest name for daw_add_plugin):\n${availablePlugins
+            .slice(0, 80)
+            .map((p: any) => `- ${String(p?.name || p)} (${String(p?.category || 'Effect')})`)
+            .join('\n')}\n`
+        : '';
+
+    const actionSpec =
+      '\nEXECUTABLE STUDIO ACTIONS:\n' +
+      'When the user asks you to ACTUALLY change the session (write/edit lyrics, update song brief/BPM/key, create/edit Studio DAW tracks, add or tweak plugins, or generate an image), emit a trailing fenced block using EXACTLY ```studio-actions followed by a valid JSON array of action objects and closing ```.\n' +
+      'Only emit actions the user asked for (or that your active Bot instructions require). Always describe in plain text what you are doing.\n' +
+      'Supported action schemas:\n' +
+      '- {"type":"set_lyrics","sheetNumber":1,"text":"..."}\n' +
+      '- {"type":"append_lyrics","sheetNumber":1,"text":"..."}\n' +
+      '- {"type":"replace_lyrics","sheetNumber":1,"find":"...","replace":"..."}\n' +
+      '- {"type":"update_brief","title":"...","subject":"...","perspective":"...","emotionalDirection":"...","emotionalIntensity":"Low|Medium|High","syllableTarget":8}\n' +
+      '- {"type":"update_bpm_key","bpm":120,"musicalKey":"Am"}\n' +
+      '- {"type":"update_main_inst_notes","notes":"...","vibe":"..."}\n' +
+      '- {"type":"daw_create_track","name":"Lead Vocal","trackType":"audio|aux|master|midi|instrument","channelFormat":"mono|stereo","volumeDb":0,"pan":0}\n' +
+      '- {"type":"daw_add_plugin","trackName":"Lead Vocal","pluginName":"EQ3 7-Band","slotIndex":0,"bypassed":false,"params":{"eqHighDb":2,"mix":100}}\n' +
+      '- {"type":"daw_update_plugin","trackName":"Lead Vocal","pluginName":"EQ3 7-Band","bypassed":false,"params":{"compThreshDb":-18,"compRatio":4}}\n' +
+      '- {"type":"daw_update_track","trackName":"Lead Vocal","volumeDb":-2,"pan":0.1,"muted":false,"solo":false}\n' +
+      '- {"type":"generate_image","prompt":"detailed visual prompt","aspectRatio":"1:1","addAsReference":true}\n';
+
+    const systemInstruction =
+      'You are the integrated AI Assistant inside AI Songwriter Studio.\n' +
+      'You have live cross-window visibility into the user\'s active session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, and Studio DAW tracks/buses/routing/plugins).\n' +
+      'BEHAVIOR RULES:\n' +
+      '1. Be direct, creative, concise, and helpful with ZERO artificial app-side filters or hidden blocks.\n' +
+      '2. When audio or image files are attached in this request, genuinely listen to / look at them and base your critique, BPM/key/vibe notes, and mixing/songwriting advice on their actual content.\n' +
+      '3. Be 100% transparent about capabilities: NEVER pretend a local offline engine (llama.cpp, faster-whisper/whisper.cpp, Kokoro/Piper, stable-diffusion.cpp, ACE-Step 1.5, or a native Windows VST3 binary) executed when running in Cloud Preview or when missing.\n' +
+      `   Configured Slots: LLM=${activeSlots?.llm || finalChatModel}, Task=${taskHint}, STT=${activeSlots?.stt || 'auto'}, TTS=${activeSlots?.tts || 'auto'}, Image=${activeSlots?.image || 'auto'}, Music=${activeSlots?.music || 'ACE-Step 1.5 (Reserved — Not Installed Yet)'}.\n` +
+      '4. If ANY requested action cannot be completed technically, state the EXACT technical reason AND give the exact step-by-step fix.\n' +
+      botSection +
+      actionSpec +
+      pluginListLine +
+      `\nLIVE SESSION SNAPSHOT:\n${sessionSnapshotText || '(no active session details)'}${mentionLines}`;
+
+    if (!ai) {
+      const fixSteps = [
+        '1. Set GEMINI_API_KEY in .env (server-side) for Cloud Preview, OR open the Windows desktop app on D:\\SongwriterAI.',
+        '2. On Windows, place any .gguf model (Inkling 2 Mini, MiniCPM5-15B-A2.5B, Gemma 4, Qwen3/4) into D:\\SongwriterAI\\models\\llm\\.',
+      ];
+      res.json({
+        ok: false,
+        assistantText:
+          'Cloud Preview Gemini API key is not configured, and local Windows llama.cpp server is not reachable from the browser sandbox.\n\n' +
+          'Exact fix:\n' +
+          fixSteps.join('\n'),
+        modelUsed: 'unconfigured',
+        studioActions: [],
+        diagnostics: { ok: false, reason: 'GEMINI_API_KEY missing in server environment', fixSteps },
+      });
+      return;
+    }
+
+    try {
+      const historyLines = history
+        .slice(-12)
+        .filter((h: any) => h && (h.role === 'user' || h.role === 'assistant'))
+        .map((h: any) => `${h.role === 'assistant' ? 'Assistant' : 'User'}: ${String(h.content || '').slice(0, 2000)}`)
+        .join('\n');
+
+      const attNotes: string[] = [];
+      const contentItems: any[] = [];
+      for (const att of attachments) {
+        if (!att || typeof att !== 'object') continue;
+        const name = String(att.name || 'attachment');
+        const mime = String(att.mimeType || '').toLowerCase().split(';')[0];
+        const textPreview = String(att.textContent || '').trim();
+        const b64 = String(att.base64 || '').trim();
+        if (textPreview) {
+          attNotes.push(`[Attached text file '${name}']:\n${textPreview.slice(0, 4000)}`);
+        } else if (b64 && mime.startsWith('image/')) {
+          contentItems.push({ type: 'image', data: b64, mime_type: mime });
+          attNotes.push(`[Attached image '${name}']`);
+        } else if (b64 && mime.startsWith('audio/')) {
+          contentItems.push({ type: 'audio', data: b64, mime_type: mime });
+          attNotes.push(`[Attached audio '${name}']`);
+        } else {
+          attNotes.push(`[Attached file '${name}' (${mime || 'binary'})]`);
+        }
+      }
+
+      const fullPromptText = [
+        historyLines ? `Conversation so far:\n${historyLines}\n` : '',
+        userMessage ? `User: ${userMessage}` : 'User sent attached file(s).',
+        attNotes.length ? `\n${attNotes.join('\n\n')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      contentItems.push({ type: 'text', text: fullPromptText });
+
+      const candidates = Array.from(
+        new Set([
+          finalChatModel,
+          finalChatModel === 'gemini-helium' ? getPrimaryGeminiModel() : 'gemini-helium',
+          getFallbackGeminiModel(),
+        ])
+      ).filter((m) => m && m !== 'gemini-3.1-flash-lite-image');
+
+      let rawAssistantText = '';
+      let usedModel = finalChatModel;
+      let lastErr: unknown = null;
+      for (const candidateModel of candidates) {
+        try {
+          const interactionPayload: Record<string, any> = {
+            model: candidateModel,
+            input: contentItems.length === 1 ? fullPromptText : contentItems,
+            system_instruction: systemInstruction,
+            store: false,
+          };
+          if (candidateModel === 'gemini-helium') {
+            interactionPayload.generation_config = { thinking_level: 'minimal' };
+          }
+          const interaction = await (ai as any).interactions.create(interactionPayload);
+          const extracted = extractInteractionText(interaction);
+          if (extracted) {
+            rawAssistantText = extracted;
+            usedModel = candidateModel;
+            break;
+          }
+          lastErr = new Error(`Model "${candidateModel}" returned an empty response.`);
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient = /\b(429|503|502|504)\b|high demand|overloaded|unavailable|quota|resource_exhausted/i.test(msg);
+          if (!isTransient) throw err;
+        }
+      }
+
+      if (!rawAssistantText) {
+        throw lastErr || new Error('Gemini Interactions API returned an empty response.');
+      }
+
+      const { cleanText, studioActions } = parseStudioActionsFromAssistantText(rawAssistantText);
+
+      res.json({
+        ok: true,
+        assistantText: cleanText,
+        modelUsed: usedModel,
+        taskRouted: taskHint,
+        studioActions,
+        diagnostics: null,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        studioActions: [],
+        error: `AI chat failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/ai/stt', async (req, res) => {
+    const ai = resolveGeminiClient();
+    const body = req.body || {};
+    const audioBase64 = String(body.audioBase64 || '').trim();
+    const rawMime = String(body.mimeType || 'audio/webm').trim().toLowerCase();
+    const mimeType = rawMime.startsWith('audio/') ? rawMime.split(';')[0] : 'audio/webm';
+    if (!audioBase64) {
+      res.status(400).json({ ok: false, error: 'audioBase64 is required.' });
+      return;
+    }
+    if (!ai) {
+      res.json({
+        ok: false,
+        text: '',
+        technicalReason: 'GEMINI_API_KEY is not configured and local whisper.cpp is unavailable in Cloud Preview.',
+        fixSteps: [
+          '1. Use your browser Web Speech API microphone dictation, OR set GEMINI_API_KEY for Cloud Preview server transcription.',
+          '2. On Windows offline setup, place whisper-cli.exe in D:\\SongwriterAI\\runtime\\whisper\\ and a GGML model in D:\\SongwriterAI\\models\\stt\\.',
+        ],
+      });
+      return;
+    }
+    try {
+      const interaction = await (ai as any).interactions.create({
+        model: getPrimaryGeminiModel(),
+        input: [
+          { type: 'audio', data: audioBase64, mime_type: mimeType },
+          { type: 'text', text: 'Transcribe the spoken words cleanly and accurately. Return ONLY the verbatim transcript text.' },
+        ],
+        store: false,
+      });
+      const text = extractInteractionText(interaction);
+      res.json({ ok: Boolean(text), text, model: getPrimaryGeminiModel() });
+    } catch (err) {
+      res.json({
+        ok: false,
+        text: '',
+        technicalReason: `Cloud STT failed: ${err instanceof Error ? err.message : String(err)}`,
+        fixSteps: [
+          '1. Check microphone permissions or use browser Web Speech dictation.',
+          '2. On Windows offline mode, place whisper-cli.exe in D:\\SongwriterAI\\runtime\\whisper\\ and a Whisper model in D:\\SongwriterAI\\models\\stt\\.',
+        ],
+      });
+    }
+  });
+
+  app.post('/api/ai/image', async (req, res) => {
+    const ai = resolveGeminiClient();
+    const body = req.body || {};
+    const prompt = String(body.prompt || '').trim();
+    const aspectRatio = typeof body.aspectRatio === 'string' && body.aspectRatio.trim() ? body.aspectRatio.trim() : '1:1';
+    const refB64 = typeof body.referenceImageBase64 === 'string' ? body.referenceImageBase64.trim() : '';
+    const refMime = typeof body.referenceImageMimeType === 'string' ? body.referenceImageMimeType.trim().toLowerCase() : 'image/png';
+    const requestedModel =
+      typeof body.model === 'string' && body.model.trim() && body.model.trim() !== 'auto'
+        ? body.model.trim().split(' ')[0]
+        : 'gemini-3.1-flash-lite-image';
+
+    if (!prompt) {
+      res.status(400).json({ ok: false, technicalReason: 'Image prompt is required.', fixSteps: [] });
+      return;
+    }
+    if (!ai) {
+      res.json({
+        ok: false,
+        technicalReason:
+          'Cloud Preview GEMINI_API_KEY is not configured, and local image generation engine (stable-diffusion.cpp) is unavailable inside the browser sandbox.',
+        fixSteps: [
+          '1. Set a paid GEMINI_API_KEY in Cloud Preview to generate/edit images via Gemini image models.',
+          '2. Or in the offline Windows app (D:\\SongwriterAI), place sd-cli.exe into D:\\SongwriterAI\\runtime\\sd\\ and a model into D:\\SongwriterAI\\models\\image\\.',
+        ],
+      });
+      return;
+    }
+
+    try {
+      const inputPayload: any =
+        refB64 && refMime.startsWith('image/')
+          ? [
+              { type: 'image', data: refB64, mime_type: refMime },
+              { type: 'text', text: prompt },
+            ]
+          : prompt;
+      const interaction = await (ai as any).interactions.create({
+        model: requestedModel,
+        input: inputPayload,
+        response_format: {
+          type: 'image',
+          aspect_ratio: aspectRatio,
+        },
+        store: false,
+      });
+
+      const img = interaction?.output_image;
+      let imageBase64 = typeof img?.data === 'string' ? img.data : '';
+      let mimeType = typeof img?.mime_type === 'string' ? img.mime_type : 'image/png';
+      if (!imageBase64 && Array.isArray(interaction?.steps)) {
+        for (const step of interaction.steps) {
+          if (step?.type !== 'model_output' || !Array.isArray(step?.content)) continue;
+          for (const block of step.content) {
+            if (block?.type === 'image' && block?.data) {
+              imageBase64 = block.data;
+              mimeType = block.mime_type || 'image/png';
+              break;
+            }
+          }
+          if (imageBase64) break;
+        }
+      }
+
+      if (!imageBase64) {
+        res.json({
+          ok: false,
+          technicalReason: `Model "${requestedModel}" completed without returning image bytes.`,
+          fixSteps: [
+            '1. Retry with a clearer visual description.',
+            '2. Ensure your API key supports Gemini image generation models (paid tier required for nano banana / flash-lite-image models).',
+          ],
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        imageBase64,
+        mimeType,
+        modelUsed: requestedModel,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        technicalReason: `Cloud image generation failed (${requestedModel}): ${err instanceof Error ? err.message : String(err)}`,
+        fixSteps: [
+          '1. Gemini image models (gemini-3.1-flash-lite-image / gemini-nano-banana-3) require a paid GEMINI_API_KEY with image quota enabled.',
+          '2. Or use the offline Windows app with stable-diffusion.cpp in D:\\SongwriterAI\\runtime\\sd\\.',
+        ],
+      });
     }
   });
 
