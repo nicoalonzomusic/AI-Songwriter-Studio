@@ -90,7 +90,7 @@ if /I not "%CONFIRM%"=="Y" (
 REM 3. Create D:\SongwriterAI folder structure
 echo.
 echo [1/5] Creating SongwriterAI folders on D:...
-for %%D in (app assets runtime runtime\python runtime\llama runtime\foobar2000 models env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+for %%D in (app assets bin runtime runtime\python runtime\llama runtime\foobar2000 models models\image models\image\flux2-klein-4b models\image\flux3-image-klein models\upscalers env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
     if not exist "%ROOT%\%%D" (
         mkdir "%ROOT%\%%D"
         if errorlevel 1 (
@@ -379,6 +379,53 @@ if exist "%ICON_PATH%" (
     )
 ) else (
     echo [WARN] app_icon.ico not found at "%ICON_PATH%". Run "%PY_EXE% -m app.icon_generator" once Python is ready.
+)
+
+REM 11. Optional Offline Local Image Engine (stable-diffusion.cpp + FLUX.2 [klein] 4B + FLUX.3 Image Klein + RealESRGAN 4K)
+echo.
+echo [Optional] Local Offline Image Generation ^& 4K Editing (D:\SongwriterAI only)
+echo   - Binary folder       : "%ROOT%\bin\" (sd-cli.exe CUDA/Vulkan Windows x64)
+echo   - Default model slot  : "%ROOT%\models\image\flux2-klein-4b\" (FLUX.2 [klein] 4B GGUF + Qwen3-4B + flux2_ae.safetensors)
+echo   - Optional high-detail: "%ROOT%\models\image\flux3-image-klein\" (FLUX.3 Image Klein GGUF + Qwen3-VL-4B)
+echo   - 4K Upscaler folder  : "%ROOT%\models\upscalers\" (RealESRGAN_x4plus.pth)
+set /p "INSTALL_SD=Set up / download stable-diffusion.cpp + FLUX.2 [klein] 4B + RealESRGAN 4K onto D:? [Y/N]: "
+if /I "%INSTALL_SD%"=="Y" (
+    set "SW_IMG_ROOT=%ROOT%"
+    echo.
+    echo [1/3] Checking stable-diffusion.cpp (sd-cli.exe) in "%ROOT%\bin\"...
+    if not exist "%ROOT%\bin\sd-cli.exe" (
+        echo Place the latest Windows x64 CUDA or Vulkan release zip of stable-diffusion.cpp inside "%ROOT%\downloads\"
+        echo Release page: https://github.com/leejet/stable-diffusion.cpp/releases
+        for %%Z in ("%ROOT%\downloads\sd-*-bin-win-*.zip") do (
+            echo Extracting "%%~fZ" to "%ROOT%\bin\"...
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '%%~fZ' -DestinationPath '%ROOT%\bin' -Force"
+        )
+        if not exist "%ROOT%\bin\sd-cli.exe" (
+            echo Attempting download of latest Windows Vulkan/CUDA release metadata from GitHub...
+            powershell -NoProfile -Command "try { $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest' -Headers @{ 'User-Agent'='SongwriterAI-Setup' }; $asset = $rel.assets | Where-Object { $_.name -match 'win.*(vulkan|cuda).*x64.*\.zip$' } | Select-Object -First 1; if ($asset) { $zip = Join-Path $env:SW_IMG_ROOT ('downloads\' + $asset.name); Write-Host ('Downloading ' + $asset.name + ' to D:...'); Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:SW_IMG_ROOT 'bin') -Force; Write-Host '[OK] Extracted sd-cli.exe to D:\SongwriterAI\bin\' } else { Write-Host '[INFO] Download manually from https://github.com/leejet/stable-diffusion.cpp/releases into D:\SongwriterAI\downloads\' } } catch { Write-Host ('[INFO] Offline or GitHub unreachable: ' + $_.Exception.Message) }"
+        )
+    ) else (
+        echo [OK] Found "%ROOT%\bin\sd-cli.exe".
+    )
+
+    echo.
+    echo [2/3] FLUX.2 [klein] 4B (Default Slot) + RealESRGAN 4x Upscaler on D:...
+    powershell -NoProfile -Command "try { $ups = Join-Path $env:SW_IMG_ROOT 'models\upscalers\RealESRGAN_x4plus.pth'; if (-not (Test-Path $ups)) { Write-Host 'Downloading RealESRGAN_x4plus.pth to D:\SongwriterAI\models\upscalers\...'; Invoke-WebRequest -Uri 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth' -OutFile $ups }; Write-Host '[OK] RealESRGAN_x4plus.pth ready.' } catch { Write-Host ('[INFO] Download RealESRGAN_x4plus.pth manually to models\upscalers\: ' + $_.Exception.Message) }"
+    powershell -NoProfile -Command "Write-Host 'Place FLUX.2 [klein] 4B GGUF files in D:\SongwriterAI\models\image\flux2-klein-4b\:'; Write-Host '  - flux2-klein-4b-Q4_K_M.gguf (or matching .gguf)'; Write-Host '  - Qwen3-4B-Q4_K_M.gguf (auto-reuses models\llm\Qwen3-4B*.gguf if present)'; Write-Host '  - flux2_ae.safetensors'"
+    set /p "DL_FLUX2=Attempt direct Hugging Face download for FLUX.2 [klein] 4B + VAE now? [Y/N]: "
+    if /I "!DL_FLUX2!"=="Y" (
+        powershell -NoProfile -Command "try { $d = Join-Path $env:SW_IMG_ROOT 'models\image\flux2-klein-4b'; Invoke-WebRequest -Uri 'https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_K_M.gguf' -OutFile (Join-Path $d 'flux2-klein-4b-Q4_K_M.gguf'); Invoke-WebRequest -Uri 'https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors' -OutFile (Join-Path $d 'flux2_ae.safetensors'); Write-Host '[OK] FLUX.2 [klein] 4B downloaded to D:.' } catch { Write-Host ('[INFO] Download failed or URL changed; place GGUF + flux2_ae.safetensors manually into models\image\flux2-klein-4b\: ' + $_.Exception.Message) }"
+    )
+
+    echo.
+    echo [3/3] Optional High-Detail Slot: FLUX.3 Image Klein (5.6B, Q4_K_M, up to 10 refs)
+    set /p "DL_FLUX3=Create/download FLUX.3 Image Klein GGUF instructions for D:\SongwriterAI\models\image\flux3-image-klein\? [Y/N]: "
+    if /I "!DL_FLUX3!"=="Y" (
+        echo Place these files in "%ROOT%\models\image\flux3-image-klein\":
+        echo   - flux3_image_klein-Q4_K_M.gguf
+        echo   - Qwen3-VL-4B-Q4_K_M.gguf
+        echo   - flux2_ae.safetensors ^(auto-shared from flux2-klein-4b\ if already present^)
+    )
 )
 
 echo.

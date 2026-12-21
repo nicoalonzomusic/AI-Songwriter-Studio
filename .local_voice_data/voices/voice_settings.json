@@ -1,0 +1,13 @@
+{
+  "voiceId": "af_heart",
+  "enginePreference": "kokoro_fp32",
+  "speed": 1.9,
+  "expressiveness": 0.8,
+  "volume": 1,
+  "personalityPreset": "natural",
+  "personalityInstructions": "Speak naturally, warmly, and conversationally with clear phrasing.",
+  "dictationRefinement": true,
+  "autoSpeakReplies": false,
+  "cpuThreads": 6,
+  "updatedAt": "2026-12-19T15:43:50.599Z"
+}

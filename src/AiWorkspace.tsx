@@ -17,6 +17,7 @@ import {
   Sliders,
   Square,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -33,15 +34,24 @@ import {
   AiSessionModelSettings,
   AiSessionSnapshotInput,
   AiStudioAction,
+  AiVoiceBehaviorSettings,
+  AiVoiceSystemState,
   DEFAULT_AI_SESSION_MODEL_SETTINGS,
+  DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS,
   buildAiMentionCandidates,
   buildAiSessionSnapshotText,
   detectAiTaskKindFromPrompt,
   normalizeAiSessionModelSettings,
+  normalizeAiVoiceBehaviorSettings,
   resolveOptimalAiModelForTask,
   searchAiThreadsInSession,
 } from './aiWorkspaceTypes';
+import { AiVoiceBehaviorSection } from './AiVoiceSettingsModal';
 import { persistCloudSessionBlob, readCloudSessionBlob, sanitizeMediaFilename } from './sessionFolderSimulator';
+import {
+  createVoiceSpeechQueueController,
+  refineDictatedTextClient,
+} from './voiceAudioUtils';
 
 export interface AiWorkspaceProps {
   sessionSnapshot: AiSessionSnapshotInput;
@@ -101,7 +111,7 @@ const MODEL_SLOT_DEFS: Array<{
   },
   {
     id: 'rhymes',
-    label: 'Rhyme Helper & Fast Edits',
+    label: 'Rhyme Zone & Fast Edits',
     task: 'rhymes',
     folder: 'D:\\SongwriterAI\\models\\llm\\',
     options: ['auto', 'gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
@@ -128,8 +138,8 @@ const MODEL_SLOT_DEFS: Array<{
     label: 'Image Gen & Edit',
     task: 'image',
     folder: 'D:\\SongwriterAI\\models\\image\\',
-    options: ['auto', 'gemini-3.1-flash-lite-image', 'gemini-nano-banana-3'],
-    note: 'Generates/edits artwork straight into <SessionName>\\Images\\ (requires paid Gemini key or local sd-cli.exe).',
+    options: ['auto', 'gemini-nano-banana-3', 'gemini-3-pro-image', 'gemini-3.1-flash-lite-image'],
+    note: 'Auto selects gemini-nano-banana-3 with multi-reference image creation/editing straight into <SessionName>\\Images\\ (paid Gemini key or local sd-cli.exe).',
   },
   {
     id: 'stt',
@@ -189,7 +199,15 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [settingsSectionTab, setSettingsSectionTab] = useState<'voice' | 'models'>('voice');
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+
+  // Voice & Behavior state
+  const [voiceState, setVoiceState] = useState<AiVoiceSystemState | null>(null);
+  const [voiceSettings, setVoiceSettings] = useState<AiVoiceBehaviorSettings>(DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS);
+  const [speakingActive, setSpeakingActive] = useState(false);
+  const speechQueueRef = useRef(createVoiceSpeechQueueController());
 
   // Bot & Project state
   const [activeBotId, setActiveBotId] = useState<string | null>(null);
@@ -213,6 +231,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
   const [mentionFilter, setMentionFilter] = useState('');
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [imageQuality4k, setImageQuality4k] = useState(false);
+  const [imagePreset, setImagePreset] = useState<'fast_512' | 'draft_768' | 'high_square' | 'high_wide' | '4k_square' | '4k_wide'>('high_square');
+  const [imageProgressMsg, setImageProgressMsg] = useState('');
+  const imageAbortRef = useRef<AbortController | null>(null);
   const [sending, setSending] = useState(false);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -238,6 +260,45 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   const voiceAnalyserRef = useRef<AnalyserNode | null>(null);
   const voiceAudioCtxRef = useRef<AudioContext | null>(null);
   const voiceStreamRef = useRef<MediaStream | null>(null);
+
+  const refreshVoiceState = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/voice/state');
+      const data = await resp.json().catch(() => null);
+      if (data && data.settings) {
+        setVoiceState(data as AiVoiceSystemState);
+        setVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+      }
+    } catch {}
+  }, []);
+
+  const updateVoiceSettings = useCallback(
+    async (patch: Partial<AiVoiceBehaviorSettings>) => {
+      const nextLocal = normalizeAiVoiceBehaviorSettings({ ...voiceSettings, ...patch });
+      setVoiceSettings(nextLocal);
+      try {
+        const resp = await fetch('/api/voice/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await resp.json().catch(() => null);
+        if (data && data.settings) {
+          setVoiceState(data as AiVoiceSystemState);
+          setVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+        }
+      } catch {}
+    },
+    [voiceSettings]
+  );
+
+  useEffect(() => {
+    void refreshVoiceState();
+    const speechCtrl = speechQueueRef.current;
+    return () => {
+      void speechCtrl.stop();
+    };
+  }, [refreshVoiceState]);
 
   // Drag-to-resize sidebar (drag left past 120px to hide completely)
   useEffect(() => {
@@ -278,6 +339,8 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
     setModeMenuOpen(false);
     setPreviewLibItem(null);
     setVoiceOpen(false);
+    setSpeakingActive(false);
+    void speechQueueRef.current.stop();
     setActiveBotId(null);
     setActiveProjectId(null);
   }, [sessionSnapshot.sessionId]);
@@ -358,9 +421,19 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   useEffect(() => {
     const el = composerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => resizeComposerTextarea());
+    let rafId: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        resizeComposerTextarea();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [resizeComposerTextarea, isCenteredEmpty]);
 
   useEffect(() => {
@@ -547,22 +620,73 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   const generateAndSaveImage = async (
     prompt: string,
-    opts?: { aspectRatio?: string; addAsReference?: boolean; refImage?: { base64: string; mimeType: string } }
+    opts?: {
+      aspectRatio?: string;
+      imageSize?: '1K' | '2K' | '4K';
+      addAsReference?: boolean;
+      refImage?: { base64: string; mimeType: string; name?: string };
+      refImages?: Array<{ base64: string; mimeType: string; name?: string }>;
+    }
   ): Promise<{ ok: boolean; text: string; url?: string; attachment?: AiMessageAttachment }> => {
     const imgModel = resolveOptimalAiModelForTask('image', effectiveSettings);
-    const imgResp = await fetch('/api/ai/image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sessionId: sessionSnapshot.sessionId,
-        prompt,
-        aspectRatio: opts?.aspectRatio || '1:1',
-        model: imgModel,
-        referenceImageBase64: opts?.refImage?.base64 || '',
-        referenceImageMimeType: opts?.refImage?.mimeType || 'image/png',
-        temporaryChat,
-      }),
-    });
+    const wants4k = imageQuality4k || imagePreset.startsWith('4k') || /\b(4k|4k\s+quality|4096\s*x\s*4096|3840\s*x\s*2160)\b/i.test(prompt);
+    const targetAspect =
+      opts?.aspectRatio ||
+      (imagePreset === 'high_wide' || imagePreset === '4k_wide' ? '16:9' : '1:1');
+    const targetSize: '1K' | '2K' | '4K' =
+      opts?.imageSize || (wants4k ? '4K' : imagePreset === 'fast_512' || imagePreset === 'draft_768' ? '1K' : '2K');
+
+    const allRefs: Array<{ base64: string; mimeType: string; name?: string }> = [];
+    if (Array.isArray(opts?.refImages)) {
+      for (const r of opts.refImages) {
+        if (r?.base64) allRefs.push({ base64: r.base64, mimeType: r.mimeType || 'image/png', name: r.name });
+      }
+    }
+    if (opts?.refImage?.base64) {
+      allRefs.push({
+        base64: opts.refImage.base64,
+        mimeType: opts.refImage.mimeType || 'image/png',
+        name: opts.refImage.name,
+      });
+    }
+    const ac = new AbortController();
+    imageAbortRef.current = ac;
+    setImageProgressMsg(
+      wants4k
+        ? `Generating${allRefs.length ? ' & editing' : ''} 4K image (${targetAspect})...`
+        : `Generating${allRefs.length ? ' & editing' : ''} image (${targetSize}, ${targetAspect})...`
+    );
+    let imgResp: Response;
+    try {
+      imgResp = await fetch('/api/ai/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ac.signal,
+        body: JSON.stringify({
+          sessionId: sessionSnapshot.sessionId,
+          prompt,
+          aspectRatio: targetAspect,
+          imageSize: targetSize,
+          quality4k: wants4k,
+          preset: imagePreset,
+          model: imgModel,
+          referenceImages: allRefs,
+          referenceImageBase64: allRefs[0]?.base64 || '',
+          referenceImageMimeType: allRefs[0]?.mimeType || 'image/png',
+          temporaryChat,
+        }),
+      });
+    } catch (err) {
+      imageAbortRef.current = null;
+      setImageProgressMsg('');
+      if (err instanceof Error && err.name === 'AbortError') {
+        return { ok: false, text: 'Image generation cancelled.' };
+      }
+      throw err;
+    } finally {
+      imageAbortRef.current = null;
+      setImageProgressMsg('');
+    }
     const imgData = await imgResp.json().catch(() => ({}));
     if (!imgData.ok || !imgData.imageBase64) {
       const fixes = Array.isArray(imgData.fixSteps) ? imgData.fixSteps.join('\n') : '';
@@ -623,7 +747,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
     };
   };
 
-  const sendMessage = async (overrideText?: string): Promise<string> => {
+  const sendMessage = async (overrideText?: string, opts?: { skipAutoSpeak?: boolean }): Promise<string> => {
     const text = (overrideText !== undefined ? overrideText : inputText).trim();
     if ((!text && pendingAttachments.length === 0) || sending) return '';
 
@@ -702,25 +826,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
     setSending(true);
     try {
-      // Explicit /imagine command executes image generation/edit directly
-      if (/^\/imagine\b/i.test(text)) {
-        const imgAtt = usedAtts.find((a) => a.isImage && a.base64);
-        const resImg = await generateAndSaveImage(text.replace(/^\/imagine\s*/i, '').trim(), {
-          refImage: imgAtt && imgAtt.base64 ? { base64: imgAtt.base64, mimeType: imgAtt.mimeType } : undefined,
-        });
-        pushAssistantMessage({
-          id: `a_${Date.now().toString(36)}`,
-          role: 'assistant',
-          content: resImg.text,
-          createdAt: new Date().toISOString(),
-          model: resolveOptimalAiModelForTask('image', effectiveSettings),
-          botId: activeBot?.id,
-          botName: activeBot?.name,
-          attachments: resImg.attachment ? [resImg.attachment] : undefined,
-        });
-        return resImg.text;
-      }
-
       // Attach real bytes for any @mentioned Main Instrumental / Audio Reference / Image Reference so the Bot actually listens & sees them
       const multimodalAtts: AiMessageAttachment[] = [...usedAtts];
       if (onResolveMentionMedia) {
@@ -738,6 +843,32 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             }
           }
         }
+      }
+
+      const allRefImages = multimodalAtts
+        .filter((a) => (a.isImage || a.mimeType.toLowerCase().startsWith('image/')) && a.base64)
+        .map((a) => ({
+          base64: a.base64 as string,
+          mimeType: a.mimeType || 'image/png',
+          name: a.name,
+        }));
+
+      // Explicit /imagine command executes image generation/edit directly using ALL uploaded & @mentioned reference images
+      if (/^\/imagine\b/i.test(text)) {
+        const resImg = await generateAndSaveImage(text.replace(/^\/imagine\s*/i, '').trim(), {
+          refImages: allRefImages,
+        });
+        pushAssistantMessage({
+          id: `a_${Date.now().toString(36)}`,
+          role: 'assistant',
+          content: resImg.text,
+          createdAt: new Date().toISOString(),
+          model: resolveOptimalAiModelForTask('image', effectiveSettings),
+          botId: activeBot?.id,
+          botName: activeBot?.name,
+          attachments: resImg.attachment ? [resImg.attachment] : undefined,
+        });
+        return resImg.text;
       }
 
       const hasAudio = multimodalAtts.some((a) => a.mimeType.toLowerCase().startsWith('audio/'));
@@ -762,6 +893,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           modelSettings: effectiveSettings,
           taskHint,
           model: resolvedModel,
+          voicePersonality: voiceSettings.personalityInstructions,
           activeBot: activeBot
             ? {
                 name: activeBot.name,
@@ -792,6 +924,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             const imgRes = await generateAndSaveImage(act.prompt, {
               aspectRatio: act.aspectRatio,
               addAsReference: act.addAsReference,
+              refImages: allRefImages,
             });
             executedSummaries.push({
               type: 'generate_image',
@@ -820,6 +953,9 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         executedActions: executedSummaries.length > 0 ? executedSummaries : undefined,
         attachments: generatedAtts.length > 0 ? generatedAtts : undefined,
       });
+      if (!opts?.skipAutoSpeak && voiceSettings.autoSpeakReplies && assistantText) {
+        void speakReplyOut(assistantText);
+      }
       return assistantText;
     } catch (err) {
       const errMsg = `AI request failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -852,6 +988,8 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       stopDictation();
       return;
     }
+    void speechQueueRef.current.stop();
+    setSpeakingActive(false);
     setRecordingMic(true);
     const w = window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any };
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
@@ -865,7 +1003,15 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             .map((r: any) => r[0]?.transcript || '')
             .join(' ')
             .trim();
-          if (transcript) setInputText(transcript);
+          const lastResult = ev.results?.[ev.results.length - 1];
+          const isFinal = Boolean(lastResult?.isFinal);
+          if (transcript) {
+            setInputText(
+              isFinal && voiceSettings.dictationRefinement
+                ? refineDictatedTextClient(transcript)
+                : transcript
+            );
+          }
         };
         rec.onerror = () => stopDictation();
         rec.onend = () => stopDictation();
@@ -897,10 +1043,19 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             const r = await fetch('/api/ai/stt', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audioBase64: b64, mimeType: 'audio/webm' }),
+              body: JSON.stringify({
+                audioBase64: b64,
+                mimeType: 'audio/webm',
+                dictationRefinement: voiceSettings.dictationRefinement,
+              }),
             });
             const d = await r.json().catch(() => ({}));
-            if (d.ok && d.text) setInputText((prev) => `${prev} ${d.text}`.trim());
+            if (d.ok && d.text) {
+              const textOut = voiceSettings.dictationRefinement
+                ? refineDictatedTextClient(d.text)
+                : d.text;
+              setInputText((prev) => `${prev} ${textOut}`.trim());
+            }
           };
           mr.start();
         })
@@ -946,30 +1101,42 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   }, [voiceOpen, voiceStatus]);
 
   const speakReplyOut = async (replyText: string) => {
-    if (!window.speechSynthesis) return;
-    setVoiceStatus('Speaking reply...');
-    await new Promise<void>((resolve) => {
-      try {
-        window.speechSynthesis.cancel();
-        const utt = new SpeechSynthesisUtterance(replyText);
-        utt.onend = () => resolve();
-        utt.onerror = () => resolve();
-        window.speechSynthesis.speak(utt);
-      } catch {
-        resolve();
-      }
-    });
+    setSpeakingActive(true);
+    setVoiceStatus(`Speaking via ${voiceSettings.voiceId}...`);
+    try {
+      await speechQueueRef.current.speakStreaming(replyText, voiceSettings, (info) => {
+        if (info.phase === 'synthesizing') {
+          setVoiceStatus(`Synthesizing ${info.voiceId || voiceSettings.voiceId} (${info.sentenceIndex + 1}/${info.total})...`);
+        } else if (info.phase === 'speaking') {
+          setVoiceStatus(
+            `Speaking ${info.voiceId || voiceSettings.voiceId} (${info.sentenceIndex + 1}/${info.total}, ${info.engine || 'Kokoro-82M'})...`
+          );
+        } else if (info.phase === 'error' && info.error) {
+          setVoiceStatus(info.error);
+        }
+      });
+    } catch (err) {
+      setVoiceStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSpeakingActive(false);
+    }
   };
 
   const handleVoiceTurn = async (spokenText: string) => {
-    if (!spokenText.trim()) return;
-    setVoiceStatus(`Thinking on "${spokenText.trim()}"...`);
-    const reply = await sendMessage(spokenText.trim());
+    const clean = voiceSettings.dictationRefinement
+      ? refineDictatedTextClient(spokenText.trim())
+      : spokenText.trim();
+    if (!clean) return;
+    await speechQueueRef.current.stop();
+    setSpeakingActive(false);
+    setVoiceStatus(`Thinking on "${clean}"...`);
+    const reply = await sendMessage(clean, { skipAutoSpeak: true });
     if (reply) await speakReplyOut(reply);
     setVoiceStatus('Listening...');
   };
 
   const handleStartVoice = () => {
+    void speechQueueRef.current.stop();
     setVoiceOpen(true);
     setVoiceStatus('Listening...');
     if (navigator.mediaDevices?.getUserMedia) {
@@ -1011,6 +1178,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   const handleStopVoice = () => {
     setVoiceOpen(false);
+    setSpeakingActive(false);
     cancelAnimationFrame(voiceAnimRef.current);
     if (speechRecRef.current) {
       try { speechRecRef.current.stop(); } catch {}
@@ -1025,9 +1193,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       voiceAudioCtxRef.current = null;
       voiceAnalyserRef.current = null;
     }
-    if (window.speechSynthesis) {
-      try { window.speechSynthesis.cancel(); } catch {}
-    }
+    void speechQueueRef.current.stop();
   };
 
   const openLibraryItemPreview = async (item: AiLibraryItem) => {
@@ -1119,6 +1285,43 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           >
             Generate / Edit Image (/imagine)
           </button>
+          <div className="border-t border-zinc-800 mt-1 pt-1.5 px-2 pb-1 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Image Resolution</span>
+              <button
+                type="button"
+                onClick={() => setImageQuality4k((v) => !v)}
+                aria-pressed={imageQuality4k}
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                  imageQuality4k
+                    ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                    : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                }`}
+              >
+                4K {imageQuality4k ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <select
+              value={imagePreset}
+              onChange={(e) => {
+                const next = e.target.value as typeof imagePreset;
+                setImagePreset(next);
+                if (next.startsWith('4k')) setImageQuality4k(true);
+              }}
+              aria-label="Image resolution preset"
+              className="w-full bg-[#101013] border border-zinc-700 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+            >
+              <option value="fast_512">Standard Fast (512×512)</option>
+              <option value="draft_768">Draft (768×768)</option>
+              <option value="high_square">High Detail (1024×1024)</option>
+              <option value="high_wide">High Detail 16:9 (1024×576)</option>
+              <option value="4k_square">4K Quality (4096×4096)</option>
+              <option value="4k_wide">4K Quality 16:9 (3840×2160)</option>
+            </select>
+            <div className="text-[10px] text-zinc-500 leading-tight">
+              Cloud Preview uses Gemini fallback. Offline <code className="text-zinc-400">stable-diffusion.cpp</code> (FLUX.2 [klein] 4B / FLUX.3 Klein) runs free &amp; unlimited in <code className="text-zinc-400">windows_app/</code>.
+            </div>
+          </div>
         </div>
       )}
 
@@ -1152,8 +1355,21 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         </div>
       )}
 
+      {imageProgressMsg && (
+        <div className="mb-2 px-3 py-1.5 rounded-lg border border-zinc-700 bg-[#18181c] flex items-center justify-between gap-2 text-xs text-zinc-200">
+          <span>{imageProgressMsg}</span>
+          <button
+            type="button"
+            onClick={() => imageAbortRef.current?.abort()}
+            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-red-900/70 border border-zinc-600 text-[11px] font-semibold text-zinc-100 cursor-pointer"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
       <div
-        className={`bg-[#141417] border border-zinc-700/90 rounded-[24px] ${
+        className={`ai-composer-glow bg-[#141417] border border-zinc-700/90 rounded-[24px] ${
           centered ? '' : 'max-h-[55vh] overflow-y-auto'
         } ${
           selectedMentions.length > 0 || pendingAttachments.length > 0 ? 'py-2.5' : 'py-1.5'
@@ -1194,7 +1410,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           </div>
         )}
 
-        <div className="flex items-end gap-2">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => {
@@ -1257,7 +1473,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               setPlusMenuOpen(false);
               setModeMenuOpen((v) => !v);
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:bg-zinc-800 text-xs font-semibold text-zinc-200 shrink-0 cursor-pointer"
+            className="h-8 self-center inline-flex items-center justify-center gap-1 px-2.5 rounded-full hover:bg-zinc-800 text-xs font-semibold leading-none text-zinc-200 shrink-0 cursor-pointer"
             title="Select session AI routing mode"
           >
             <span>{modeLabel[effectiveSettings.mode]}</span>
@@ -1654,7 +1870,23 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 relative">
+            {speakingActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  void speechQueueRef.current.stop();
+                  setSpeakingActive(false);
+                }}
+                aria-label="Stop Speaking"
+                title="Stop active voice playback immediately"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-red-950/70 border border-red-700 text-red-200 hover:bg-red-900/70 cursor-pointer"
+              >
+                <Square className="w-3 h-3" />
+                <span>Stop Speaking</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -1666,10 +1898,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   ? 'bg-[#202024] border-zinc-600 text-zinc-100'
                   : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-[#141417]'
               }`}
-              title="Create or edit a session-integrated Studio Bot"
+              title="Create or edit a session-integrated Bot"
             >
               <Bot className="w-3.5 h-3.5" />
-              <span>{activeBot ? activeBot.name : 'Studio Bot'}</span>
+              <span>{activeBot ? activeBot.name : 'Bot'}</span>
             </button>
 
             <button
@@ -1708,13 +1940,48 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
             <button
               type="button"
-              onClick={() => setModelsModalOpen(true)}
-              title="Settings → AI Models (Auto per-session routing)"
-              aria-label="Settings AI Models"
+              onClick={() => setSettingsMenuOpen((v) => !v)}
+              title="Settings — Voice & AI Models"
+              aria-label="Settings"
               className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-[#141417] cursor-pointer"
             >
               <Settings2 className="w-4 h-4" />
             </button>
+
+            {settingsMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-52 bg-[#18181c] border border-zinc-700 rounded-xl shadow-2xl p-1.5 z-50 space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    setSettingsSectionTab('voice');
+                    setModelsModalOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
+                >
+                  <AudioWaveform className="w-3.5 h-3.5 text-zinc-300" />
+                  <div>
+                    <div className="font-semibold">Voice</div>
+                    <div className="text-[10px] text-zinc-400">Speed, Personality, Create Voice</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    setSettingsSectionTab('models');
+                    setModelsModalOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-zinc-300" />
+                  <div>
+                    <div className="font-semibold">AI Models</div>
+                    <div className="text-[10px] text-zinc-400">Per-task model routing</div>
+                  </div>
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1836,7 +2103,40 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                           ))}
                         </div>
                       )}
-                      {msg.model && <div className="text-[10px] font-mono text-zinc-500">{msg.model}</div>}
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        {msg.model ? (
+                          <span className="text-[10px] font-mono text-zinc-500">{msg.model}</span>
+                        ) : (
+                          <span />
+                        )}
+                        {msg.role === 'assistant' && msg.content && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (speakingActive) {
+                                void speechQueueRef.current.stop();
+                                setSpeakingActive(false);
+                              } else {
+                                void speakReplyOut(msg.content);
+                              }
+                            }}
+                            title={speakingActive ? 'Stop Speaking' : 'Read reply aloud'}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800/80 hover:bg-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                          >
+                            {speakingActive ? (
+                              <>
+                                <Square className="w-2.5 h-2.5" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-2.5 h-2.5" />
+                                <span>Speak</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -2098,25 +2398,46 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Settings -> AI Models (Auto Per-Task Defaults, Session-Isolated Overrides) */}
+      {/* Settings -> Voice (Behavior) & AI Models */}
       {modelsModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6">
-          <div className="w-full max-w-2xl bg-[#141417] border border-zinc-700 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-bold text-zinc-100">Settings → AI Models</h2>
-                <p className="text-[11px] text-zinc-400">
-                  Every setting defaults to Auto (optimal per task). Manual changes stay locked to this session only.
-                </p>
+          <div className="w-full max-w-2xl bg-[#141417] border border-zinc-700 rounded-xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-3">
+                <h2 className="text-sm font-bold text-zinc-100">Settings</h2>
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#0e0e10] border border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsSectionTab('voice')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                      settingsSectionTab === 'voice'
+                        ? 'bg-[#202024] text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Voice
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsSectionTab('models')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                      settingsSectionTab === 'models'
+                        ? 'bg-[#202024] text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    AI Models
+                  </button>
+                </div>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onUpdateModelSettings({ ...DEFAULT_AI_SESSION_MODEL_SETTINGS })}
-                  className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
-                >
-                  Reset to Default
-                </button>
+                {settingsSectionTab === 'models' && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateModelSettings({ ...DEFAULT_AI_SESSION_MODEL_SETTINGS })}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                  >Reset to Default</button>
+                )}
                 <button
                   type="button"
                   onClick={() => setModelsModalOpen(false)}
@@ -2126,59 +2447,76 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                 </button>
               </div>
             </div>
-            <div className="p-4 space-y-2.5 max-h-[65vh] overflow-y-auto">
-              {MODEL_SLOT_DEFS.map((slot) => {
-                const currentVal = effectiveSettings[slot.id] || 'auto';
-                const autoResolved =
-                  slot.id === 'stt'
-                    ? 'Browser SpeechRecognition / Gemini Audio'
-                    : slot.id === 'tts'
-                    ? 'Browser SpeechSynthesis'
-                    : slot.reserved
-                    ? 'Reserved Future Slot'
-                    : resolveOptimalAiModelForTask(slot.task, { ...effectiveSettings, [slot.id]: 'auto' });
-                return (
-                  <div key={slot.id} className="p-3 rounded-lg bg-[#0e0e10] border border-zinc-800 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-zinc-100">{slot.label}</span>
-                      <span
-                        className={`text-[10px] px-2 py-0.5 rounded font-mono ${
-                          slot.reserved
-                            ? 'bg-zinc-900 text-zinc-500'
-                            : currentVal === 'auto'
-                            ? 'bg-emerald-950/60 text-emerald-300'
-                            : 'bg-zinc-800 text-zinc-200'
-                        }`}
-                      >
-                        {slot.reserved
-                          ? 'Reserved'
-                          : currentVal === 'auto'
-                          ? `Auto → ${autoResolved}`
-                          : `Manual: ${currentVal}`}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-zinc-400">{slot.note}</div>
-                    {slot.options.length > 1 && (
-                      <select
-                        value={currentVal}
-                        onChange={(e) => {
-                          onUpdateModelSettings({
-                            ...effectiveSettings,
-                            [slot.id]: e.target.value,
-                          });
-                        }}
-                        className="w-full mt-1 bg-[#141417] border border-zinc-700 rounded px-2.5 py-1 text-xs text-zinc-100"
-                      >
-                        {slot.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt === 'auto' ? `Auto (Best for Task → ${autoResolved})` : opt}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="p-4 space-y-2.5 overflow-y-auto min-h-0">
+              {settingsSectionTab === 'voice' ? (
+                <AiVoiceBehaviorSection
+                  voiceState={voiceState}
+                  settings={voiceSettings}
+                  speakingActive={speakingActive}
+                  speechQueue={speechQueueRef.current}
+                  onUpdateSettings={updateVoiceSettings}
+                  onRefreshVoiceState={refreshVoiceState}
+                  onSpeakingChange={setSpeakingActive}
+                />
+              ) : (
+                <>
+                  <p className="text-[11px] text-zinc-400 pb-1">
+                    Every setting defaults to Auto (optimal per task). Manual changes stay locked to this session only.
+                  </p>
+                  {MODEL_SLOT_DEFS.map((slot) => {
+                    const currentVal = effectiveSettings[slot.id] || 'auto';
+                    const autoResolved =
+                      slot.id === 'stt'
+                        ? 'Browser SpeechRecognition / Gemini Audio'
+                        : slot.id === 'tts'
+                        ? 'Chatterbox Nano / Kokoro 82M (or Browser SpeechSynthesis in Cloud)'
+                        : slot.reserved
+                        ? 'Reserved Future Slot'
+                        : resolveOptimalAiModelForTask(slot.task, { ...effectiveSettings, [slot.id]: 'auto' });
+                    return (
+                      <div key={slot.id} className="p-3 rounded-lg bg-[#0e0e10] border border-zinc-800 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-zinc-100">{slot.label}</span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded font-mono ${
+                              slot.reserved
+                                ? 'bg-zinc-900 text-zinc-500'
+                                : currentVal === 'auto'
+                                ? 'bg-emerald-950/60 text-emerald-300'
+                                : 'bg-zinc-800 text-zinc-200'
+                            }`}
+                          >
+                            {slot.reserved
+                              ? 'Reserved'
+                              : currentVal === 'auto'
+                              ? `Auto → ${autoResolved}`
+                              : `Manual: ${currentVal}`}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400">{slot.note}</div>
+                        {slot.options.length > 1 && (
+                          <select
+                            value={currentVal}
+                            onChange={(e) => {
+                              onUpdateModelSettings({
+                                ...effectiveSettings,
+                                [slot.id]: e.target.value,
+                              });
+                            }}
+                            className="w-full mt-1 bg-[#141417] border border-zinc-700 rounded px-2.5 py-1 text-xs text-zinc-100"
+                          >
+                            {slot.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt === 'auto' ? `Auto (Best for Task → ${autoResolved})` : opt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
             </div>
           </div>
         </div>

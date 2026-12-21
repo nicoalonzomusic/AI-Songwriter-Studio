@@ -5974,17 +5974,38 @@
     });
 
     async function writeClipboardText(txt, edOverride = null) {
-      state.internalClipboard = txt;
+      const str = typeof txt === "string" ? txt : String(txt ?? "");
+      state.internalClipboard = str;
       try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(txt);
-          return;
+        if (window.songwriterDesktop && typeof window.songwriterDesktop.writeClipboardText === "function") {
+          const ok = await window.songwriterDesktop.writeClipboardText(str);
+          if (ok !== false) return true;
         }
       } catch {}
       try {
-        (edOverride || getActiveEditor())?.focus();
-        document.execCommand("copy");
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(str);
+          return true;
+        }
       } catch {}
+      try {
+        const helper = document.createElement("textarea");
+        helper.value = str;
+        helper.setAttribute("readonly", "true");
+        helper.style.position = "fixed";
+        helper.style.left = "-9999px";
+        helper.style.top = "-9999px";
+        document.body.appendChild(helper);
+        helper.focus();
+        helper.select();
+        helper.setSelectionRange(0, str.length);
+        const copied = document.execCommand("copy");
+        document.body.removeChild(helper);
+        (edOverride || getActiveEditor())?.focus();
+        return copied;
+      } catch {
+        return false;
+      }
     }
 
     const getCtxTarget = () => {
@@ -6036,14 +6057,31 @@
       let pasteText = "";
       let readFromBrowser = false;
       try {
-        if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-          pasteText = await navigator.clipboard.readText();
-          readFromBrowser = true;
+        if (window.songwriterDesktop && typeof window.songwriterDesktop.readClipboardText === "function") {
+          const deskTxt = await window.songwriterDesktop.readClipboardText();
+          if (typeof deskTxt === "string") {
+            pasteText = deskTxt;
+            readFromBrowser = true;
+          }
         }
-      } catch {
-        readFromBrowser = false;
+      } catch {}
+      if (!readFromBrowser) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+            pasteText = await navigator.clipboard.readText();
+            readFromBrowser = true;
+          }
+        } catch {
+          readFromBrowser = false;
+        }
       }
-      if ((!readFromBrowser || !pasteText) && state.internalClipboard) {
+      if (readFromBrowser) {
+        if (!pasteText) {
+          targetEd.focus();
+          targetEd.setSelectionRange(anchor.selStart, anchor.selEnd);
+          return;
+        }
+      } else if (state.internalClipboard) {
         pasteText = state.internalClipboard;
       }
       if (!pasteText) {
@@ -6696,7 +6734,7 @@
     el("btnUndo").addEventListener("click", performUndo);
     el("btnRedo").addEventListener("click", performRedo);
     el("btnSave").addEventListener("click", () => saveCurrentProject(false));
-    el("btnLockSelection").addEventListener("click", () => lockSelectedLines());
+    el("btnLockSelection")?.addEventListener("click", () => lockSelectedLines());
     el("btnLyricsPreview")?.addEventListener("click", () => {
       setLyricsPreviewFullscreen(!state.lyricsPreviewFullscreen);
     });

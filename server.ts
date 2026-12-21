@@ -5,6 +5,13 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import zlib from 'zlib';
+import {
+  KOKORO_VOICES_CATALOG,
+  LocalNodeVoiceStore,
+  refineDictatedTextNode,
+  splitTextIntoSentencesNode,
+} from './voiceNodeStore';
+import { kokoroNodeEngine } from './kokoroNodeEngine';
 
 const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
 function getPrimaryGeminiModel(): string {
@@ -852,7 +859,7 @@ export function resolveServerAiModelForTask(
   if (mode === 'fast' && task !== 'image') return 'gemini-helium';
   if (mode === 'expert' && task !== 'image') return fallbackPrimary;
   if (task === 'fast' || task === 'rhymes') return 'gemini-helium';
-  if (task === 'image') return 'gemini-3.1-flash-lite-image';
+  if (task === 'image') return 'gemini-nano-banana-3';
   return fallbackPrimary;
 }
 
@@ -923,15 +930,44 @@ function extractInteractionText(interaction: any): string {
 
 export function createApiApp(options?: {
   getGeminiClientOverride?: () => GoogleGenAI | null;
+  voiceDataDir?: string;
 }): express.Express {
   const resolveGeminiClient = (): GoogleGenAI | null =>
     options?.getGeminiClientOverride ? options.getGeminiClientOverride() : getGeminiClient();
+  const voiceStore = new LocalNodeVoiceStore(options?.voiceDataDir);
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({ limit: '150mb' }));
   app.use((_req, res, next) => {
-    res.setHeader('Permissions-Policy', 'microphone=*, display-capture=*, autoplay=*');
+    res.setHeader(
+      'Permissions-Policy',
+      'microphone=*, display-capture=*, autoplay=*, clipboard-read=*, clipboard-write=*'
+    );
     next();
   });
+  const transformersDistDir = path.resolve(process.cwd(), 'node_modules', '@huggingface', 'transformers', 'dist');
+  if (fs.existsSync(transformersDistDir)) {
+    app.use('/kokoro-wasm', express.static(transformersDistDir, { maxAge: '7d' }));
+  }
+
+  const tryVoiceSidecar = async (
+    routePath: string,
+    method: string,
+    body?: any
+  ): Promise<{ status: number; payload: any } | null> => {
+    const base = (process.env.LOCAL_VOICE_SERVER_URL || '').trim().replace(/\/+$/, '');
+    if (!base) return null;
+    try {
+      const resp = await fetch(`${base}${routePath}`, {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15000),
+      });
+      const payload = await resp.json().catch(() => null);
+      if (payload !== null) return { status: resp.status, payload };
+    } catch {}
+    return null;
+  };
 
   app.get('/api/status', (_req, res) => {
     const geminiConfigured = Boolean(resolveGeminiClient());
@@ -2766,13 +2802,19 @@ export function createApiApp(options?: {
     const activeSlots = body.activeSlots && typeof body.activeSlots === 'object' ? body.activeSlots : {};
     const modelSettings = body.modelSettings && typeof body.modelSettings === 'object' ? body.modelSettings : null;
     const taskHint = typeof body.taskHint === 'string' && body.taskHint.trim() ? body.taskHint.trim() : 'chat';
+    const voicePersonality =
+      typeof body.voicePersonality === 'string' && body.voicePersonality.trim()
+        ? body.voicePersonality.trim().slice(0, 500)
+        : '';
     const activeBot = body.activeBot && typeof body.activeBot === 'object' ? body.activeBot : null;
     const availablePlugins = Array.isArray(body.availablePlugins) ? body.availablePlugins : [];
     const requestedModel =
       typeof body.model === 'string' && body.model.trim() && body.model.trim() !== 'auto'
         ? body.model.trim()
         : resolveServerAiModelForTask(taskHint, modelSettings, getPrimaryGeminiModel());
-    const finalChatModel = requestedModel === 'gemini-3.1-flash-lite-image' ? getPrimaryGeminiModel() : requestedModel;
+    const isImageOnlyModel = (m: string) =>
+      m === 'gemini-nano-banana-3' || m === 'gemini-3.1-flash-lite-image' || m === 'gemini-3-pro-image';
+    const finalChatModel = isImageOnlyModel(requestedModel) ? getPrimaryGeminiModel() : requestedModel;
 
     if (!userMessage && attachments.length === 0) {
       res.status(400).json({ error: 'Message or attachment is required.' });
@@ -2792,6 +2834,10 @@ export function createApiApp(options?: {
         `Role: ${String(activeBot.description || 'Session-integrated studio co-producer and engineer')}\n` +
         `Instructions: ${String(activeBot.instructions || 'Follow user directions proactively and execute real studio actions when requested.')}\n` +
         `Enabled Capabilities: ${JSON.stringify(activeBot.capabilities || {})}\n`
+      : '';
+
+    const personalitySection = voicePersonality
+      ? `\nVOICE & DELIVERY PERSONALITY SETTING:\nAdopt this response style/personality: ${voicePersonality}\n`
       : '';
 
     const pluginListLine =
@@ -2828,6 +2874,7 @@ export function createApiApp(options?: {
       '3. Be 100% transparent about capabilities: NEVER pretend a local offline engine (llama.cpp, faster-whisper/whisper.cpp, Kokoro/Piper, stable-diffusion.cpp, ACE-Step 1.5, or a native Windows VST3 binary) executed when running in Cloud Preview or when missing.\n' +
       `   Configured Slots: LLM=${activeSlots?.llm || finalChatModel}, Task=${taskHint}, STT=${activeSlots?.stt || 'auto'}, TTS=${activeSlots?.tts || 'auto'}, Image=${activeSlots?.image || 'auto'}, Music=${activeSlots?.music || 'ACE-Step 1.5 (Reserved — Not Installed Yet)'}.\n` +
       '4. If ANY requested action cannot be completed technically, state the EXACT technical reason AND give the exact step-by-step fix.\n' +
+      personalitySection +
       botSection +
       actionSpec +
       pluginListLine +
@@ -2895,7 +2942,7 @@ export function createApiApp(options?: {
           finalChatModel === 'gemini-helium' ? getPrimaryGeminiModel() : 'gemini-helium',
           getFallbackGeminiModel(),
         ])
-      ).filter((m) => m && m !== 'gemini-3.1-flash-lite-image');
+      ).filter((m) => m && !isImageOnlyModel(m));
 
       let rawAssistantText = '';
       let usedModel = finalChatModel;
@@ -3001,12 +3048,43 @@ export function createApiApp(options?: {
     const body = req.body || {};
     const prompt = String(body.prompt || '').trim();
     const aspectRatio = typeof body.aspectRatio === 'string' && body.aspectRatio.trim() ? body.aspectRatio.trim() : '1:1';
-    const refB64 = typeof body.referenceImageBase64 === 'string' ? body.referenceImageBase64.trim() : '';
-    const refMime = typeof body.referenceImageMimeType === 'string' ? body.referenceImageMimeType.trim().toLowerCase() : 'image/png';
+    const allowedImageSizes = new Set(['1K', '2K', '4K']);
+    const rawSize = typeof body.imageSize === 'string' ? body.imageSize.trim().toUpperCase() : '2K';
+    const imageSize = allowedImageSizes.has(rawSize) ? rawSize : '2K';
+
+    // Accept unlimited reference images via referenceImages array plus legacy single-image fields
+    const collectedRefs: Array<{ base64: string; mimeType: string; name?: string }> = [];
+    const seenBase64 = new Set<string>();
+    const pushRef = (rawB64: unknown, rawMime: unknown, rawName?: unknown) => {
+      if (typeof rawB64 !== 'string') return;
+      const trimmed = rawB64.trim();
+      const cleanB64 = trimmed.includes(',') ? trimmed.split(',')[1] : trimmed;
+      if (!cleanB64) return;
+      const mimeCandidate =
+        typeof rawMime === 'string' && rawMime.trim().toLowerCase().startsWith('image/')
+          ? rawMime.trim().toLowerCase().split(';')[0]
+          : 'image/png';
+      if (seenBase64.has(cleanB64)) return;
+      seenBase64.add(cleanB64);
+      collectedRefs.push({
+        base64: cleanB64,
+        mimeType: mimeCandidate,
+        name: typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined,
+      });
+    };
+
+    if (Array.isArray(body.referenceImages)) {
+      for (const item of body.referenceImages) {
+        if (!item || typeof item !== 'object') continue;
+        pushRef(item.base64 ?? item.data, item.mimeType ?? item.mime_type, item.name);
+      }
+    }
+    pushRef(body.referenceImageBase64, body.referenceImageMimeType, body.referenceImageName);
+
     const requestedModel =
       typeof body.model === 'string' && body.model.trim() && body.model.trim() !== 'auto'
         ? body.model.trim().split(' ')[0]
-        : 'gemini-3.1-flash-lite-image';
+        : 'gemini-nano-banana-3';
 
     if (!prompt) {
       res.status(400).json({ ok: false, technicalReason: 'Image prompt is required.', fixSteps: [] });
@@ -3018,31 +3096,14 @@ export function createApiApp(options?: {
         technicalReason:
           'Cloud Preview GEMINI_API_KEY is not configured, and local image generation engine (stable-diffusion.cpp) is unavailable inside the browser sandbox.',
         fixSteps: [
-          '1. Set a paid GEMINI_API_KEY in Cloud Preview to generate/edit images via Gemini image models.',
+          '1. Set a paid GEMINI_API_KEY in Cloud Preview to generate/edit images via Gemini image models (gemini-nano-banana-3 / gemini-3.1-flash-lite-image).',
           '2. Or in the offline Windows app (D:\\SongwriterAI), place sd-cli.exe into D:\\SongwriterAI\\runtime\\sd\\ and a model into D:\\SongwriterAI\\models\\image\\.',
         ],
       });
       return;
     }
 
-    try {
-      const inputPayload: any =
-        refB64 && refMime.startsWith('image/')
-          ? [
-              { type: 'image', data: refB64, mime_type: refMime },
-              { type: 'text', text: prompt },
-            ]
-          : prompt;
-      const interaction = await (ai as any).interactions.create({
-        model: requestedModel,
-        input: inputPayload,
-        response_format: {
-          type: 'image',
-          aspect_ratio: aspectRatio,
-        },
-        store: false,
-      });
-
+    const extractImageFromInteraction = (interaction: any): { imageBase64: string; mimeType: string } => {
       const img = interaction?.output_image;
       let imageBase64 = typeof img?.data === 'string' ? img.data : '';
       let mimeType = typeof img?.mime_type === 'string' ? img.mime_type : 'image/png';
@@ -3059,35 +3120,301 @@ export function createApiApp(options?: {
           if (imageBase64) break;
         }
       }
+      return { imageBase64, mimeType };
+    };
 
-      if (!imageBase64) {
+    const buildInputPayload = (): any => {
+      if (collectedRefs.length === 0) return prompt;
+      const items: any[] = [];
+      for (const ref of collectedRefs) {
+        items.push({ type: 'image', data: ref.base64, mime_type: ref.mimeType });
+      }
+      const refManifest =
+        collectedRefs.length > 1
+          ? `Reference images provided (${collectedRefs.length}): ${collectedRefs
+              .map((r, i) => `Image ${i + 1}${r.name ? ` (${r.name})` : ''}`)
+              .join(', ')}. Carefully examine and respect every detail from ALL uploaded reference images.\n\n`
+          : `Reference image provided${collectedRefs[0].name ? ` (${collectedRefs[0].name})` : ''}. Carefully examine and respect its details.\n\n`;
+      items.push({ type: 'text', text: `${refManifest}${prompt}` });
+      return items;
+    };
+
+    const candidates = Array.from(
+      new Set([requestedModel, 'gemini-nano-banana-3', 'gemini-3.1-flash-lite-image'])
+    );
+    const inputPayload = buildInputPayload();
+    let lastErr: unknown = null;
+
+    for (const candidateModel of candidates) {
+      try {
+        const requestPayload: Record<string, any> = {
+          model: candidateModel,
+          input: inputPayload,
+          response_format: {
+            type: 'image',
+            aspect_ratio: aspectRatio,
+            ...(candidateModel === 'gemini-nano-banana-3' || candidateModel === 'gemini-3-pro-image'
+              ? { image_size: imageSize }
+              : {}),
+          },
+          store: false,
+        };
+        if (candidateModel === 'gemini-nano-banana-3') {
+          requestPayload.generation_config = { thinking_level: 'high' };
+        }
+        const interaction = await (ai as any).interactions.create(requestPayload);
+        const { imageBase64, mimeType } = extractImageFromInteraction(interaction);
+        if (!imageBase64) {
+          lastErr = new Error(`Model "${candidateModel}" completed without returning image bytes.`);
+          continue;
+        }
         res.json({
-          ok: false,
-          technicalReason: `Model "${requestedModel}" completed without returning image bytes.`,
-          fixSteps: [
-            '1. Retry with a clearer visual description.',
-            '2. Ensure your API key supports Gemini image generation models (paid tier required for nano banana / flash-lite-image models).',
-          ],
+          ok: true,
+          imageBase64,
+          mimeType,
+          modelUsed: candidateModel,
+          referenceCount: collectedRefs.length,
+          imageSize,
         });
         return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Stop immediately on auth/billing/key errors so user gets the exact cause
+        if (/api[_\s-]?key|billing|quota|permission|unauthorized|403|401|paid/i.test(msg)) {
+          break;
+        }
       }
+    }
 
+    res.json({
+      ok: false,
+      technicalReason: `Cloud image generation failed (${requestedModel}): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+      fixSteps: [
+        '1. Gemini image models (gemini-nano-banana-3 / gemini-3.1-flash-lite-image / gemini-3-pro-image) require a paid GEMINI_API_KEY with image quota enabled.',
+        '2. Or use the offline Windows app with stable-diffusion.cpp in D:\\SongwriterAI\\runtime\\sd\\.',
+      ],
+    });
+  });
+
+  app.get('/api/voice/state', async (_req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/state', 'GET');
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json(voiceStore.getStatePayload());
+  });
+
+  app.get('/api/voice/custom/:voiceId/reference.wav', async (req, res) => {
+    const base = (process.env.LOCAL_VOICE_SERVER_URL || '').trim().replace(/\/+$/, '');
+    if (base) {
+      try {
+        const up = await fetch(`${base}/api/voice/custom/${encodeURIComponent(req.params.voiceId)}/reference.wav`);
+        if (up.ok) {
+          const buf = Buffer.from(await up.arrayBuffer());
+          res.setHeader('Content-Type', 'audio/wav');
+          res.send(buf);
+          return;
+        }
+      } catch {}
+    }
+    try {
+      const profile = voiceStore.getCustomVoice(req.params.voiceId);
+      if (!profile || !profile.referenceWavPath || !fs.existsSync(profile.referenceWavPath)) {
+        res.status(404).json({ error: 'Custom voice reference WAV not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'audio/wav');
+      res.sendFile(path.resolve(profile.referenceWavPath));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/voice/settings', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/settings', 'POST', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    try {
+      voiceStore.updateSettings(req.body || {});
+      res.json(voiceStore.getStatePayload());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/voice/custom', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/custom', 'POST', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    try {
+      const body = req.body || {};
+      let rawB64 = String(body.wavBase64 || '').trim();
+      if (rawB64.includes(',')) rawB64 = rawB64.split(',', 2)[1];
+      if (!rawB64) {
+        res.status(400).json({ ok: false, error: 'wavBase64 recording is required.' });
+        return;
+      }
+      const wavBuffer = Buffer.from(rawB64, 'base64');
+      const created = voiceStore.createCustomVoice({
+        name: String(body.name || 'Custom Voice'),
+        wavBuffer,
+        permissionConfirmed: Boolean(body.permissionConfirmed),
+        sourceType: String(body.sourceType || 'imported'),
+        speed: body.speed !== undefined ? Number(body.speed) : undefined,
+        expressiveness: body.expressiveness !== undefined ? Number(body.expressiveness) : undefined,
+        volume: body.volume !== undefined ? Number(body.volume) : undefined,
+      });
+      res.status(201).json({ ok: true, voice: created, state: voiceStore.getStatePayload() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/voice/custom/:voiceId', async (req, res) => {
+    const proxied = await tryVoiceSidecar(`/api/voice/custom/${encodeURIComponent(req.params.voiceId)}`, 'PATCH', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    try {
+      const body = req.body || {};
+      let wavBuffer: Buffer | undefined;
+      if (body.wavBase64) {
+        let rawB64 = String(body.wavBase64).trim();
+        if (rawB64.includes(',')) rawB64 = rawB64.split(',', 2)[1];
+        wavBuffer = Buffer.from(rawB64, 'base64');
+      }
+      const updated = voiceStore.updateCustomVoice(req.params.voiceId, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        wavBuffer,
+        permissionConfirmed: body.permissionConfirmed !== undefined ? Boolean(body.permissionConfirmed) : true,
+        sourceType: typeof body.sourceType === 'string' ? body.sourceType : undefined,
+        speed: body.speed !== undefined ? Number(body.speed) : undefined,
+        expressiveness: body.expressiveness !== undefined ? Number(body.expressiveness) : undefined,
+        volume: body.volume !== undefined ? Number(body.volume) : undefined,
+      });
+      res.json({ ok: true, voice: updated, state: voiceStore.getStatePayload() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/voice/custom/:voiceId', async (req, res) => {
+    const proxied = await tryVoiceSidecar(`/api/voice/custom/${encodeURIComponent(req.params.voiceId)}`, 'DELETE');
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    try {
+      const del = voiceStore.deleteCustomVoice(req.params.voiceId);
+      res.json({ ok: true, ...del, state: voiceStore.getStatePayload() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/voice/kokoro-verify', (_req, res) => {
+    try {
+      const verification = kokoroNodeEngine.verifyAll11VoiceAssets();
+      res.json({ ok: true, ...verification });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/voice/synthesize', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/synthesize', 'POST', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+
+    const body = req.body || {};
+    const voiceId = String(body.voiceId || voiceStore.getSettings().voiceId || 'af_heart').trim();
+    const text = String(body.text || '').trim();
+    const speed = Number(body.speed ?? 1.0);
+    const volume = Number(body.volume ?? 1.0);
+    const enginePreference = String(body.enginePreference || 'auto').trim();
+    const bypassCache = Boolean(body.bypassCache);
+
+    const isKokoroVoice = KOKORO_VOICES_CATALOG.some((v) => v.id === voiceId);
+    if (!isKokoroVoice) {
+      const state = voiceStore.getStatePayload();
+      res.status(400).json({
+        ok: false,
+        sidecarUnavailable: true,
+        voiceId,
+        error: `Voice "${voiceId}" requires the local Windows Chatterbox Nano backend and cannot be synthesized in Cloud Preview. Select any of the 11 Kokoro-82M voices instead. The application has not substituted another speaker.`,
+        modelStatus: state.modelStatus,
+      });
+      return;
+    }
+
+    try {
+      const variant = enginePreference === 'kokoro_fp32' ? 'fp32' : 'q8';
+      const result = await kokoroNodeEngine.synthesize({
+        text,
+        voiceId,
+        speed,
+        volume,
+        variant,
+        bypassCache,
+      });
       res.json({
         ok: true,
-        imageBase64,
-        mimeType,
-        modelUsed: requestedModel,
+        mimeType: result.mimeType,
+        audioBase64: result.wavBuffer.toString('base64'),
+        metrics: result.metrics,
       });
     } catch (err) {
-      res.json({
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({
         ok: false,
-        technicalReason: `Cloud image generation failed (${requestedModel}): ${err instanceof Error ? err.message : String(err)}`,
-        fixSteps: [
-          '1. Gemini image models (gemini-3.1-flash-lite-image / gemini-nano-banana-3) require a paid GEMINI_API_KEY with image quota enabled.',
-          '2. Or use the offline Windows app with stable-diffusion.cpp in D:\\SongwriterAI\\runtime\\sd\\.',
-        ],
+        voiceId,
+        error: `Voice ${voiceId} failed to synthesize: ${msg}. The application has not substituted another speaker.`,
       });
     }
+  });
+
+  app.post('/api/voice/stream-sentences', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/stream-sentences', 'POST', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    const text = String(req.body?.text || '');
+    res.json({ ok: true, sentences: splitTextIntoSentencesNode(text) });
+  });
+
+  app.post('/api/voice/stop', async (_req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/stop', 'POST', {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json(kokoroNodeEngine.cancelActive());
+  });
+
+  app.post('/api/voice/dictation-refine', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/voice/dictation-refine', 'POST', req.body || {});
+    if (proxied) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    const raw = String(req.body?.text || '');
+    const enabled = req.body?.enabled !== false;
+    res.json({
+      ok: true,
+      rawText: raw,
+      refinedText: enabled ? refineDictatedTextNode(raw) : raw,
+      enabled,
+    });
   });
 
   app.get('/api/bundle-manifest', (_req, res) => {

@@ -599,9 +599,19 @@ export const BeatStarsWaveformBar: React.FC<BeatStarsWaveformBarProps> = ({
     };
     measure();
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(measure);
+      let rafId: number | null = null;
+      const ro = new ResizeObserver(() => {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          measure();
+        });
+      });
       ro.observe(el);
-      return () => ro.disconnect();
+      return () => {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        ro.disconnect();
+      };
     }
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);

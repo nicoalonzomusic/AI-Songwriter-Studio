@@ -175,7 +175,7 @@ export function resolveOptimalAiModelForTask(
     case 'rhymes':
       return 'gemini-helium';
     case 'image':
-      return 'gemini-3.1-flash-lite-image';
+      return 'gemini-nano-banana-3';
     case 'lyrics':
     case 'audio_analysis':
     case 'daw_automation':
@@ -193,7 +193,7 @@ export function detectAiTaskKindFromPrompt(
   const low = String(prompt || '').toLowerCase();
   if (opts?.mode === 'fast') return 'fast';
   if (opts?.mode === 'expert') return 'expert';
-  if (/^\/imagine\b/.test(low) || /\b(generate|create|make|draw|edit|render)\s+(an?\s+)?(image|cover|artwork|photo|picture|visual)\b/.test(low)) {
+  if (/^\/imagine\b/.test(low) || /\b(generate|create|make|draw|edit|render|combine|merge|blend|restyle|transform|modify|swap)\s+(?:all\s+)?(?:an?\s+|these\s+|those\s+|this\s+|that\s+|the\s+|my\s+|our\s+)?(?:reference\s+)?(images?|cover|artwork|photo|picture|visual|references?)\b/.test(low)) {
     return 'image';
   }
   if (opts?.hasAudio || /\b(listen|hear|analyze audio|mix feedback|bpm|key|tempo|melody|vocal take|waveform|instrumental)\b/.test(low)) {
@@ -453,3 +453,167 @@ export function searchAiThreadsInSession(
   }
   return hits;
 }
+
+export type AiVoiceEnginePreference = 'auto' | 'chatterbox_nano' | 'kokoro_q8' | 'kokoro_fp32';
+
+export interface AiBuiltinVoiceDef {
+  id: string;
+  name: string;
+  accent: string;
+  gender: string;
+  engine: 'chatterbox_nano' | 'kokoro_onnx';
+  styleTag: string;
+}
+
+export interface AiCustomVoiceProfile {
+  id: string;
+  name: string;
+  engine: 'chatterbox_nano';
+  isCustom: true;
+  sourceType: 'recorded' | 'imported';
+  permissionConfirmed: boolean;
+  speed: number;
+  expressiveness: number;
+  volume: number;
+  referenceUrl?: string;
+  hasCachedConditioning?: boolean;
+  validation?: {
+    valid: boolean;
+    durationSec: number;
+    sampleRate: number;
+    channels: number;
+    bitDepth: number;
+    rmsDbfs: number;
+    qualityTier: 'optimal' | 'good' | 'fair';
+    warnings: string[];
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiVoiceBehaviorSettings {
+  voiceId: string;
+  enginePreference: AiVoiceEnginePreference;
+  speed: number;
+  expressiveness: number;
+  volume: number;
+  personalityPreset: string;
+  personalityInstructions: string;
+  dictationRefinement: boolean;
+  autoSpeakReplies: boolean;
+  cpuThreads: 4 | 6 | 8;
+}
+
+export interface AiVoiceSystemState {
+  voicesDir?: string;
+  chatterboxVoices: AiBuiltinVoiceDef[];
+  kokoroVoices: AiBuiltinVoiceDef[];
+  customVoices: AiCustomVoiceProfile[];
+  supportedTags: string[];
+  settings: AiVoiceBehaviorSettings;
+  modelStatus?: Record<string, any>;
+}
+
+export const CHATTERBOX_BUILTIN_VOICES: AiBuiltinVoiceDef[] = [
+  {
+    id: 'chatterbox_default',
+    name: 'Nano Studio Voice (Chatterbox Built-in)',
+    accent: 'Natural English',
+    gender: 'Default',
+    engine: 'chatterbox_nano',
+    styleTag: 'Expressive Chatterbox Nano default',
+  },
+];
+
+export const KOKORO_BUILTIN_VOICES: AiBuiltinVoiceDef[] = [
+  { id: 'af_heart', name: 'Heart (US Female)', accent: 'American English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Warm, expressive' },
+  { id: 'af_bella', name: 'Bella (US Female)', accent: 'American English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Clear, bright' },
+  { id: 'af_nicole', name: 'Nicole (US Female)', accent: 'American English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Smooth, intimate' },
+  { id: 'af_sarah', name: 'Sarah (US Female)', accent: 'American English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Studio conversational' },
+  { id: 'af_sky', name: 'Sky (US Female)', accent: 'American English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Airy, upbeat' },
+  { id: 'am_adam', name: 'Adam (US Male)', accent: 'American English', gender: 'Male', engine: 'kokoro_onnx', styleTag: 'Grounded narrator' },
+  { id: 'am_michael', name: 'Michael (US Male)', accent: 'American English', gender: 'Male', engine: 'kokoro_onnx', styleTag: 'Deep, steady' },
+  { id: 'am_echo', name: 'Echo (US Male)', accent: 'American English', gender: 'Male', engine: 'kokoro_onnx', styleTag: 'Crisp, modern' },
+  { id: 'bf_emma', name: 'Emma (UK Female)', accent: 'British English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Refined British' },
+  { id: 'bf_isabella', name: 'Isabella (UK Female)', accent: 'British English', gender: 'Female', engine: 'kokoro_onnx', styleTag: 'Soft British' },
+  { id: 'bm_george', name: 'George (UK Male)', accent: 'British English', gender: 'Male', engine: 'kokoro_onnx', styleTag: 'Classic British' },
+];
+
+export const VOICE_PERSONALITY_PRESETS: Array<{ id: string; label: string; instructions: string }> = [
+  {
+    id: 'natural',
+    label: 'Natural',
+    instructions: 'Speak naturally, warmly, and conversationally with clear phrasing.',
+  },
+  {
+    id: 'cowriter',
+    label: 'Songwriting Co-Writer',
+    instructions: 'Collaborate like an intuitive studio lyricist—rhythmic, vivid, encouraging, and focused on hooks and imagery.',
+  },
+  {
+    id: 'producer',
+    label: 'Producer & Mix Mentor',
+    instructions: 'Speak concisely with studio authority about arrangement, pocket, dynamics, and practical mix moves.',
+  },
+  {
+    id: 'concise',
+    label: 'Direct & Concise',
+    instructions: 'Keep spoken answers tight, crisp, and straight to the point without filler.',
+  },
+  {
+    id: 'custom',
+    label: 'Custom',
+    instructions: '',
+  },
+];
+
+export const DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS: AiVoiceBehaviorSettings = {
+  voiceId: 'af_heart',
+  enginePreference: 'auto',
+  speed: 1.0,
+  expressiveness: 0.8,
+  volume: 1.0,
+  personalityPreset: 'natural',
+  personalityInstructions: VOICE_PERSONALITY_PRESETS[0].instructions,
+  dictationRefinement: true,
+  autoSpeakReplies: false,
+  cpuThreads: 6,
+};
+
+export function normalizeAiVoiceBehaviorSettings(
+  raw?: Partial<AiVoiceBehaviorSettings> | null
+): AiVoiceBehaviorSettings {
+  const d = DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS;
+  const eng =
+    raw?.enginePreference === 'chatterbox_nano' ||
+    raw?.enginePreference === 'kokoro_q8' ||
+    raw?.enginePreference === 'kokoro_fp32' ||
+    raw?.enginePreference === 'auto'
+      ? raw.enginePreference
+      : d.enginePreference;
+  const spdNum = Number(raw?.speed);
+  const expNum = Number(raw?.expressiveness);
+  const volNum = Number(raw?.volume);
+  const threads = raw?.cpuThreads === 4 || raw?.cpuThreads === 6 || raw?.cpuThreads === 8 ? raw.cpuThreads : d.cpuThreads;
+  return {
+    voiceId: typeof raw?.voiceId === 'string' && raw.voiceId.trim() ? raw.voiceId.trim() : d.voiceId,
+    enginePreference: eng,
+    speed: Number.isFinite(spdNum) ? Math.max(0.5, Math.min(2.0, spdNum)) : d.speed,
+    expressiveness: Number.isFinite(expNum) ? Math.max(0.4, Math.min(1.2, expNum)) : d.expressiveness,
+    volume: Number.isFinite(volNum) ? Math.max(0.0, Math.min(1.5, volNum)) : d.volume,
+    personalityPreset:
+      typeof raw?.personalityPreset === 'string' && raw.personalityPreset.trim()
+        ? raw.personalityPreset.trim()
+        : d.personalityPreset,
+    personalityInstructions:
+      typeof raw?.personalityInstructions === 'string'
+        ? raw.personalityInstructions
+        : d.personalityInstructions,
+    dictationRefinement:
+      raw?.dictationRefinement !== undefined ? Boolean(raw.dictationRefinement) : d.dictationRefinement,
+    autoSpeakReplies:
+      raw?.autoSpeakReplies !== undefined ? Boolean(raw.autoSpeakReplies) : d.autoSpeakReplies,
+    cpuThreads: threads,
+  };
+}
+

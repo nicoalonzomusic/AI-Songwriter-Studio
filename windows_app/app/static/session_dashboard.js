@@ -953,8 +953,14 @@
       return;
     }
     if (cmd === "copy") {
-      if (selected && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(selected).catch(() => {});
+      if (selected) {
+        if (window.songwriterDesktop?.writeClipboardText) {
+          window.songwriterDesktop.writeClipboardText(selected).catch(() => {});
+        } else if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(selected).catch(() => {});
+        } else {
+          try { document.execCommand("copy"); } catch {}
+        }
       } else {
         try { document.execCommand("copy"); } catch {}
       }
@@ -962,7 +968,11 @@
     }
     if (cmd === "cut") {
       if (selected) {
-        if (navigator.clipboard?.writeText) navigator.clipboard.writeText(selected).catch(() => {});
+        if (window.songwriterDesktop?.writeClipboardText) {
+          window.songwriterDesktop.writeClipboardText(selected).catch(() => {});
+        } else if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(selected).catch(() => {});
+        }
         ed.value = ed.value.slice(0, s) + ed.value.slice(e);
         ed.setSelectionRange(s, s);
         ed.dispatchEvent(new Event("input", { bubbles: true }));
@@ -970,14 +980,18 @@
       return;
     }
     if (cmd === "paste") {
-      if (navigator.clipboard?.readText) {
-        navigator.clipboard.readText().then((txt) => {
-          const cs = ed.selectionStart || 0;
-          const ce = ed.selectionEnd || 0;
-          ed.value = ed.value.slice(0, cs) + txt + ed.value.slice(ce);
-          ed.setSelectionRange(cs + txt.length, cs + txt.length);
-          ed.dispatchEvent(new Event("input", { bubbles: true }));
-        }).catch(() => {});
+      const applyPaste = (txt) => {
+        if (typeof txt !== "string" || !txt.length) return;
+        const cs = ed.selectionStart || 0;
+        const ce = ed.selectionEnd || 0;
+        ed.value = ed.value.slice(0, cs) + txt + ed.value.slice(ce);
+        ed.setSelectionRange(cs + txt.length, cs + txt.length);
+        ed.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      if (window.songwriterDesktop?.readClipboardText) {
+        window.songwriterDesktop.readClipboardText().then(applyPaste).catch(() => {});
+      } else if (navigator.clipboard?.readText) {
+        navigator.clipboard.readText().then(applyPaste).catch(() => {});
       }
     }
   }
@@ -999,7 +1013,25 @@
           { label: "Save As / Save Copy In...", k: "", action: () => openSaveModal("save-as") },
           { label: "Close / Switch Session", k: "", action: () => openDashboard("recent") },
           { sep: true },
-          { label: "Export Lyrics (.txt / Custom Formats)...", k: "", action: () => window.SongwriterApp?.openExportModal?.() },
+          {
+            label: "Folder",
+            k: "",
+            action: async () => {
+              const sid = sessState.activeSessionId || window.SongwriterApp?.getProjectId?.();
+              try {
+                const res = await apiJson("/api/sessions/open-folder", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ sessionId: sid }),
+                });
+                showToast(`Folder: ${res.folderPath}`);
+              } catch (err) {
+                showToast(err.message || "Folder not saved yet.", 3000);
+              }
+            },
+          },
+          { label: "Dashboard", k: "", action: () => openDashboard("recent") },
+          { label: "Export Lyrics (.txt/Custom)", k: "", action: () => window.SongwriterApp?.openExportModal?.() },
           { label: "Export Lyrics (.pdf)...", k: "", action: () => exportLyricsPdf() },
         ],
       },
@@ -1052,7 +1084,7 @@
             },
           },
           {
-            label: `${sessState.rhymeHelper ? "✓ " : ""}Rhyme Helper`,
+            label: `${sessState.rhymeHelper ? "✓ " : ""}Rhyme Zone`,
             k: "",
             action: () => {
               sessState.rhymeHelper = !sessState.rhymeHelper;
@@ -1405,6 +1437,21 @@
           refreshRhymeSylVisibility();
         })
       );
+      const sep = document.createElement("div");
+      sep.style.cssText = "height:1px;background:#3d3d42;margin:4px 0;";
+      menu.appendChild(sep);
+      const hideBtn = document.createElement("button");
+      hideBtn.type = "button";
+      hideBtn.style.cssText = "width:100%;padding:6px 12px;text-align:left;background:transparent;border:0;color:#e6e7eb;display:flex;justify-content:space-between;gap:12px;cursor:pointer;";
+      hideBtn.textContent = "Hide Rhyme Zone";
+      hideBtn.addEventListener("click", () => {
+        sessState.rhymeHelper = false;
+        writeBoolPref(RHYME_STORAGE_KEY, false);
+        updateSyllableCounterUi();
+        buildLyricsMenuBar();
+        closeRhymeCtxMenu();
+      });
+      menu.appendChild(hideBtn);
       document.body.appendChild(menu);
       setTimeout(() => {
         document.addEventListener("mousedown", (ev) => {
@@ -1412,6 +1459,24 @@
         }, { once: true });
       }, 0);
     });
+    const alignRhymeInputRightEdge = () => {
+      const wrap = $("rhymeInputWrap");
+      const setupPanel = $("panelSetup");
+      if (!wrap || !setupPanel || document.body?.classList?.contains("is-lyrics-fullscreen") || setupPanel.offsetParent === null) {
+        if (wrap) wrap.style.minWidth = "";
+        return;
+      }
+      const pRect = setupPanel.getBoundingClientRect();
+      const wRect = wrap.getBoundingClientRect();
+      const targetRight = pRect.right - 11;
+      const minW = Math.floor(targetRight - wRect.left);
+      wrap.style.minWidth = minW >= 132 ? `${minW}px` : "132px";
+    };
+    window.addEventListener("resize", alignRhymeInputRightEdge);
+    if (typeof ResizeObserver !== "undefined" && $("panelSetup")) {
+      new ResizeObserver(alignRhymeInputRightEdge).observe($("panelSetup"));
+    }
+    setTimeout(alignRhymeInputRightEdge, 0);
     document.addEventListener("input", (e) => {
       if (e.target && e.target.classList?.contains("lyrics-textarea") && sessState.syllableCounter) {
         updateSyllableCounterUi();

@@ -1,10 +1,30 @@
-# SongwriterAI Windows 11 Studio DAW Audio, MIDI & VST3 Dependencies
-# Installed strictly onto D:\SongwriterAI via PIP_CACHE_DIR on D:
+# SongwriterAI Windows 11 Studio DAW & Offline AI Voice Dependencies
+# Installed strictly onto D: via PIP_CACHE_DIR / target runtime (zero C: writes)
+
+# Studio DAW & Audio / MIDI
 pedalboard>=0.9.10
 sounddevice>=0.4.7
 soundfile>=0.12.1
-numpy>=1.26.4
-onnxruntime>=1.18.0
+numpy>=1.26.4,<2.3.0
 mido>=1.3.2
 python-rtmidi>=1.5.8
 
+# Offline CPU Speech Synthesis (Chatterbox Nano + Kokoro 82M ONNX)
+# Install torch/torchaudio CPU wheels first via:
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
+torch==2.6.0
+torchaudio==2.6.0
+onnxruntime>=1.18.0
+librosa==0.11.0
+safetensors==0.5.3
+transformers==5.2.0
+conformer==0.3.2
+pyloudnorm>=0.1.1
+resemble-perth>=1.0.1
+s3tokenizer>=0.1.7
+diffusers>=0.32.0
+accelerate>=1.3.0
+omegaconf>=2.3.0
+scipy>=1.13.0
+huggingface_hub>=0.28.0
+git+https://github.com/resemble-ai/chatterbox.git@ab55923c27757c90cfcc407baa57dc25a7d25217

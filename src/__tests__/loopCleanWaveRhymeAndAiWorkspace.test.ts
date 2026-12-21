@@ -91,7 +91,7 @@ async function run() {
   assert.equal(resolveOptimalAiModelForTask('lyrics', DEFAULT_AI_SESSION_MODEL_SETTINGS), 'gemini-4-hydrogen');
   assert.equal(resolveOptimalAiModelForTask('daw_automation', DEFAULT_AI_SESSION_MODEL_SETTINGS), 'gemini-4-hydrogen');
   assert.equal(resolveOptimalAiModelForTask('audio_analysis', DEFAULT_AI_SESSION_MODEL_SETTINGS), 'gemini-4-hydrogen');
-  assert.equal(resolveOptimalAiModelForTask('image', DEFAULT_AI_SESSION_MODEL_SETTINGS), 'gemini-3.1-flash-lite-image');
+  assert.equal(resolveOptimalAiModelForTask('image', DEFAULT_AI_SESSION_MODEL_SETTINGS), 'gemini-nano-banana-3');
 
   const manual = normalizeAiSessionModelSettings({ lyrics: 'gemini-helium', mode: 'auto' });
   assert.equal(resolveOptimalAiModelForTask('lyrics', manual), 'gemini-helium', 'Manual override must win for that session');
@@ -162,7 +162,17 @@ async function run() {
     aiWsSrc.includes("centered ? 'max-w-[680px]' : 'max-w-3xl mx-auto px-6 pb-5 pt-2 shrink-0'"),
     'Composer outer relative wrapper must not clip @mention / + / mode popups'
   );
-  console.log('✓ 7. Enter-only Rhyme Helper, Grok expanding textarea, placeholder & Reset to Default verified');
+  assert.ok(
+    aiWsSrc.includes('<div className="flex items-center gap-2">') &&
+      !aiWsSrc.includes('<div className="flex items-end gap-2">'),
+    'Composer control row must use flex items-center so buttons stay vertically centered at all textarea heights'
+  );
+  assert.match(
+    aiWsSrc,
+    /className="h-8 self-center inline-flex items-center justify-center gap-1 px-2\.5 rounded-full hover:bg-zinc-800 text-xs font-semibold leading-none text-zinc-200 shrink-0 cursor-pointer"[\s\S]*title="Select session AI routing mode"/,
+    'Mode selector button (button:nth-of-type(2)) must match 32px (h-8) control height and stay vertically centered at all times'
+  );
+  console.log('✓ 7. Enter-only Rhyme Helper, Grok expanding textarea, placeholder, Reset to Default & centered button verified');
 
   console.log('\nALL loopCleanWaveRhymeAndAiWorkspace CHECKS PASSED');
 }

@@ -54,6 +54,34 @@ class AppPaths:
     def assets_dir(self) -> Path:
         return self.root / "assets"
 
+    @property
+    def data_dir(self) -> Path:
+        return self.root / "data"
+
+    @property
+    def voices_dir(self) -> Path:
+        return self.data_dir / "voices"
+
+    @property
+    def resources_models_dir(self) -> Path:
+        return self.root / "resources" / "models"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.root / "bin"
+
+    @property
+    def upscalers_dir(self) -> Path:
+        return self.models_dir / "upscalers"
+
+    @property
+    def flux2_dir(self) -> Path:
+        return self.model_slot_dir("image") / "flux2-klein-4b"
+
+    @property
+    def flux3_dir(self) -> Path:
+        return self.model_slot_dir("image") / "flux3-image-klein"
+
     @classmethod
     def from_root(cls, root: Path | None = None) -> "AppPaths":
         if root is None:
@@ -100,7 +128,11 @@ class AppPaths:
             self.model_slot_dir("stt"),
             self.model_slot_dir("tts"),
             self.model_slot_dir("image"),
+            self.flux2_dir,
+            self.flux3_dir,
+            self.upscalers_dir,
             self.model_slot_dir("music"),
+            self.bin_dir,
             self.env_dir,
             self.cache_dir,
             self.cache_dir / "pip",
@@ -112,6 +144,10 @@ class AppPaths:
             self.projects_dir,
             self.logs_dir,
             self.downloads_dir,
+            self.data_dir,
+            self.voices_dir,
+            self.resources_models_dir,
+            self.resources_models_dir / "tts",
             self.lyricist_media_dir(),
         ):
             directory.mkdir(parents=True, exist_ok=True)
@@ -331,9 +367,13 @@ def apply_process_cache_env(paths: AppPaths) -> dict[str, str]:
         "TMP": str(paths.temp_dir),
         "PIP_CACHE_DIR": str(paths.cache_dir / "pip"),
         "HF_HOME": str(paths.cache_dir / "huggingface"),
+        "TRANSFORMERS_CACHE": str(paths.cache_dir / "huggingface"),
         "TORCH_HOME": str(paths.cache_dir / "torch"),
         "LLAMA_CACHE": str(paths.cache_dir / "llama"),
         "PYTHONPYCACHEPREFIX": str(paths.cache_dir / "pycache"),
+        "NUMBA_CACHE_DIR": str(paths.cache_dir / "numba"),
+        "ORT_CACHE_DIR": str(paths.cache_dir / "onnxruntime"),
+        "XDG_CACHE_HOME": str(paths.cache_dir / "xdg"),
     }
     for key, value in overrides.items():
         os.environ[key] = value

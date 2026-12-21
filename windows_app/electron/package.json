@@ -1,0 +1,65 @@
+{
+  "name": "ai-songwriter-studio-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI Songwriter Studio & Offline Voice System (Chatterbox Nano + Kokoro 82M CPU)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.aisongwriter.studio",
+    "productName": "AI Songwriter Studio",
+    "directories": {
+      "output": "../dist_installer"
+    },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../app",
+        "to": "app"
+      },
+      {
+        "from": "../manifests",
+        "to": "manifests"
+      },
+      {
+        "from": "../resources",
+        "to": "resources"
+      },
+      {
+        "from": "../runtime",
+        "to": "runtime"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AI Songwriter Studio",
+      "include": "installer.nsh"
+    }
+  }
+}

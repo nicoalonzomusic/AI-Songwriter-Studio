@@ -1183,21 +1183,32 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
   useEffect(() => {
     const updateSizes = () => {
       if (timelineContainerRef.current) {
-        setEditViewportWidth(Math.max(240, timelineContainerRef.current.clientWidth || 920));
-        setEditViewportHeight(Math.max(200, timelineContainerRef.current.clientHeight || 460));
+        const nextW = Math.max(240, timelineContainerRef.current.clientWidth || 920);
+        const nextH = Math.max(200, timelineContainerRef.current.clientHeight || 460);
+        setEditViewportWidth((prev) => (prev === nextW ? prev : nextW));
+        setEditViewportHeight((prev) => (prev === nextH ? prev : nextH));
       }
       if (mixScrollRef.current) {
-        setMixViewportWidth(mixScrollRef.current.clientWidth || 1000);
+        const nextMixW = mixScrollRef.current.clientWidth || 1000;
+        setMixViewportWidth((prev) => (prev === nextMixW ? prev : nextMixW));
       }
     };
     updateSizes();
+    let roRaf: number | null = null;
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && timelineContainerRef.current) {
-      ro = new ResizeObserver(updateSizes);
+      ro = new ResizeObserver(() => {
+        if (roRaf !== null) cancelAnimationFrame(roRaf);
+        roRaf = requestAnimationFrame(() => {
+          roRaf = null;
+          updateSizes();
+        });
+      });
       ro.observe(timelineContainerRef.current);
     }
     window.addEventListener('resize', updateSizes);
     return () => {
+      if (roRaf !== null) cancelAnimationFrame(roRaf);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', updateSizes);
     };

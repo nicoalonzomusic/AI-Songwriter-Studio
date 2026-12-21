@@ -44,6 +44,9 @@ from .spellcheck import (
     fast_fallback_spellcheck,
     parse_spellcheck_json,
 )
+from .voice_benchmark import run_cpu_thread_benchmark, verify_voice_manifest_checksums
+from .voice_engine import OfflineVoiceEngine, refine_dictated_text, split_into_sentences
+from .voice_library import VoiceLibraryManager
 
 
 def build_source_review_text(root: Path) -> str:
@@ -112,7 +115,9 @@ class SongwriterAppContext:
         self.llama = llama_mgr or LlamaServerManager(self.paths)
         self.foobar = foobar_engine or FoobarPlaybackEngine(self.paths)
         self.daw = DawEngine(self.paths, session_manager=self.sessions)
-        self.ai_router = AiRouter(self.paths, self.sessions, self.llama)
+        self.voice_library = VoiceLibraryManager(self.paths)
+        self.voice_engine = OfflineVoiceEngine(self.paths, library=self.voice_library)
+        self.ai_router = AiRouter(self.paths, self.sessions, self.llama, voice_engine=self.voice_engine)
 
     def flush_active_on_shutdown(self) -> None:
         try:
@@ -534,7 +539,44 @@ def create_handler(ctx: SongwriterAppContext):
                 return
 
             if path == "/api/ai/slots":
-                self._send_json(200, ctx.ai_router.slots.discover_all_slots())
+                payload = ctx.ai_router.slots.discover_all_slots()
+                payload["imageEngine"] = ctx.ai_router.get_image_engine_status()
+                self._send_json(200, payload)
+                return
+
+            if path == "/api/ai/image/status":
+                self._send_json(200, ctx.ai_router.get_image_engine_status())
+                return
+
+            m_img_prog = re.fullmatch(r"/api/ai/image/progress/([A-Za-z0-9_-]+)", path)
+            if m_img_prog:
+                st = ctx.ai_router.get_image_job_status(m_img_prog.group(1))
+                if st is None:
+                    self._send_json(404, {"ok": False, "error": "Image job not found."})
+                else:
+                    self._send_json(200, {"ok": True, **st})
+                return
+
+            if path == "/api/voice/state":
+                payload = ctx.voice_library.list_all_voices_payload()
+                payload["modelStatus"] = ctx.voice_engine.get_model_status()
+                self._send_json(200, payload)
+                return
+
+            m_voice_ref = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)/reference\.wav", path)
+            if m_voice_ref:
+                try:
+                    profile = ctx.voice_library.get_custom_voice(m_voice_ref.group(1))
+                    if not profile or not profile.get("referenceWavPath"):
+                        self._send_json(404, {"error": "Custom voice reference WAV not found."})
+                        return
+                    wav_path = Path(profile["referenceWavPath"])
+                    if not wav_path.is_file():
+                        self._send_json(404, {"error": "Custom voice reference WAV missing on disk."})
+                        return
+                    self._serve_audio_with_range(wav_path)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             m_ai_ws = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/workspace", path)
@@ -1826,6 +1868,8 @@ def create_handler(ctx: SongwriterAppContext):
                         mentions=body.get("mentions") if isinstance(body.get("mentions"), list) else [],
                         attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else [],
                         temporary_chat=bool(body.get("temporaryChat")),
+                        voice_personality=body.get("voicePersonality")
+                        or ctx.voice_library.get_settings().get("personalityInstructions"),
                     )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
@@ -1840,7 +1884,14 @@ def create_handler(ctx: SongwriterAppContext):
                     if not audio_b64:
                         raise ValueError("audioBase64 is required.")
                     raw = _b64.b64decode(audio_b64)
-                    res = ctx.ai_router.transcribe_audio_stt(raw, filename=str(body.get("filename") or "dictation.wav"))
+                    refine_flag = body.get("dictationRefinement")
+                    if refine_flag is None:
+                        refine_flag = bool(ctx.voice_library.get_settings().get("dictationRefinement", True))
+                    res = ctx.ai_router.transcribe_audio_stt(
+                        raw,
+                        filename=str(body.get("filename") or "dictation.wav"),
+                        dictation_refinement=bool(refine_flag),
+                    )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -1849,27 +1900,278 @@ def create_handler(ctx: SongwriterAppContext):
             if path == "/api/ai/tts":
                 try:
                     body = self._read_json_body()
-                    res = ctx.ai_router.synthesize_speech_tts(str(body.get("text") or ""))
-                    self._send_json(200, res)
-                except (ProjectError, ValueError) as exc:
-                    self._send_json(400, {"error": str(exc)})
-                return
-
-            if path == "/api/ai/image":
-                try:
-                    body = self._read_json_body()
-                    sid = str(body.get("sessionId") or "").strip() or "default"
-                    res = ctx.ai_router.generate_or_edit_image(
-                        sid,
-                        str(body.get("prompt") or ""),
-                        temporary_chat=bool(body.get("temporaryChat")),
-                        source_image_path=body.get("sourceImagePath"),
+                    res = ctx.ai_router.synthesize_speech_tts(
+                        str(body.get("text") or ""),
+                        voice_id=body.get("voiceId"),
+                        engine_preference=body.get("enginePreference"),
+                        speed=body.get("speed"),
+                        expressiveness=body.get("expressiveness"),
+                        volume=body.get("volume"),
                     )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/voice/settings":
+                try:
+                    body = self._read_json_body()
+                    ctx.voice_library.update_settings(body)
+                    payload = ctx.voice_library.list_all_voices_payload()
+                    payload["modelStatus"] = ctx.voice_engine.get_model_status()
+                    self._send_json(200, payload)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/voice/custom":
+                try:
+                    import base64 as _b64
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "audio/" in ctype or "application/octet-stream" in ctype:
+                        length = int(self.headers.get("Content-Length") or "0")
+                        if length <= 0 or length > 64 * 1024 * 1024:
+                            raise ValueError("Invalid WAV upload size.")
+                        wav_bytes = self.rfile.read(length)
+                        vname = unquote(self.headers.get("X-Voice-Name") or "Custom Voice")
+                        perm = (self.headers.get("X-Permission-Confirmed") or "true").lower() != "false"
+                        src_type = self.headers.get("X-Source-Type") or "imported"
+                        spd = float(self.headers.get("X-Voice-Speed") or 1.0)
+                        expr = float(self.headers.get("X-Voice-Expressiveness") or 0.8)
+                        vol = float(self.headers.get("X-Voice-Volume") or 1.0)
+                    else:
+                        body = self._read_json_body(max_bytes=64 * 1024 * 1024)
+                        raw_b64 = str(body.get("wavBase64") or "").strip()
+                        if "," in raw_b64:
+                            raw_b64 = raw_b64.split(",", 1)[1]
+                        if not raw_b64:
+                            raise ValueError("wavBase64 recording is required.")
+                        wav_bytes = _b64.b64decode(raw_b64)
+                        vname = str(body.get("name") or "Custom Voice")
+                        perm = bool(body.get("permissionConfirmed", False))
+                        src_type = str(body.get("sourceType") or "imported")
+                        spd = float(body.get("speed") or 1.0)
+                        expr = float(body.get("expressiveness") or 0.8)
+                        vol = float(body.get("volume") or 1.0)
+
+                    profile = ctx.voice_library.create_custom_voice(
+                        name=vname,
+                        wav_bytes=wav_bytes,
+                        permission_confirmed=perm,
+                        speed=spd,
+                        expressiveness=expr,
+                        volume=vol,
+                        source_type=src_type,
+                    )
+                    payload = ctx.voice_library.list_all_voices_payload()
+                    payload["modelStatus"] = ctx.voice_engine.get_model_status()
+                    self._send_json(201, {"ok": True, "voice": profile, "state": payload})
+                except (ProjectError, ValueError, FileExistsError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            m_voice_patch = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)", path)
+            if m_voice_patch:
+                try:
+                    self._handle_update_custom_voice(ctx, m_voice_patch.group(1))
+                except (ProjectError, ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/voice/synthesize":
+                try:
+                    import base64 as _b64
+                    body = self._read_json_body()
+                    text = str(body.get("text") or "")
+                    wav_bytes, metrics = ctx.voice_engine.synthesize_sentence(
+                        text,
+                        voice_id=body.get("voiceId"),
+                        engine_preference=body.get("enginePreference"),
+                        speed=body.get("speed"),
+                        expressiveness=body.get("expressiveness"),
+                        volume=body.get("volume"),
+                        cpu_threads=body.get("cpuThreads"),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "mimeType": "audio/wav",
+                            "audioBase64": _b64.b64encode(wav_bytes).decode("ascii"),
+                            "metrics": metrics,
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": False,
+                            "error": str(exc),
+                            "modelStatus": ctx.voice_engine.get_model_status(),
+                        },
+                    )
+                return
+
+            if path == "/api/voice/stream-sentences":
+                try:
+                    import base64 as _b64
+                    body = self._read_json_body()
+                    text = str(body.get("text") or "")
+                    sentences = split_into_sentences(text)
+                    if body.get("splitOnly"):
+                        self._send_json(200, {"ok": True, "sentences": sentences})
+                        return
+                    if body.get("ndjson"):
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        for chunk in ctx.voice_engine.iter_sentence_audio_chunks(
+                            text,
+                            voice_id=body.get("voiceId"),
+                            engine_preference=body.get("enginePreference"),
+                            speed=body.get("speed"),
+                            expressiveness=body.get("expressiveness"),
+                            volume=body.get("volume"),
+                        ):
+                            line = json.dumps(
+                                {
+                                    "index": chunk["index"],
+                                    "total": chunk["total"],
+                                    "sentence": chunk["sentence"],
+                                    "mimeType": "audio/wav",
+                                    "audioBase64": _b64.b64encode(chunk["wavBytes"]).decode("ascii"),
+                                    "meta": chunk["meta"],
+                                }
+                            ) + "\n"
+                            self.wfile.write(line.encode("utf-8"))
+                            self.wfile.flush()
+                        return
+                    self._send_json(200, {"ok": True, "sentences": sentences})
+                except Exception as exc:
+                    self._send_json(200, {"ok": False, "error": str(exc), "modelStatus": ctx.voice_engine.get_model_status()})
+                return
+
+            if path == "/api/voice/stop":
+                try:
+                    self._read_json_body()
+                except Exception:
+                    pass
+                self._send_json(200, ctx.voice_engine.cancel_active_speech())
+                return
+
+            if path == "/api/voice/dictation-refine":
+                try:
+                    body = self._read_json_body()
+                    raw = str(body.get("text") or "")
+                    enabled = bool(body.get("enabled", True))
+                    refined = refine_dictated_text(raw) if enabled else raw
+                    self._send_json(200, {"ok": True, "rawText": raw, "refinedText": refined, "enabled": enabled})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/voice/benchmark":
+                try:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    checksums = verify_voice_manifest_checksums(ctx.paths)
+                    res: dict[str, Any] = {"ok": True, "checksumVerification": checksums}
+                    if body.get("runSweep"):
+                        res["benchmark"] = run_cpu_thread_benchmark(ctx.paths)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            m_img_cancel = re.fullmatch(r"/api/ai/image/cancel/([A-Za-z0-9_-]+)", path)
+            if m_img_cancel:
+                cancelled = ctx.ai_router.cancel_image_job(m_img_cancel.group(1))
+                self._send_json(200, {"ok": True, "cancelled": cancelled})
+                return
+
+            if path == "/api/ai/image/upscale":
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    rel = str(body.get("relativePath") or "").strip()
+                    res = ctx.ai_router.upscale_image_to_4k(
+                        sid,
+                        rel,
+                        temporary_chat=bool(body.get("temporaryChat")),
+                        job_id=body.get("jobId"),
+                    )
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/ai/image":
+                try:
+                    body = self._read_json_body(max_bytes=150 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    res = ctx.ai_router.generate_or_edit_image(
+                        sid,
+                        str(body.get("prompt") or ""),
+                        temporary_chat=bool(body.get("temporaryChat")),
+                        source_image_path=body.get("sourceImagePath"),
+                        reference_images=body.get("referenceImages") if isinstance(body.get("referenceImages"), list) else None,
+                        model_slot=body.get("modelSlot") or body.get("model"),
+                        preset=body.get("preset"),
+                        aspect_ratio=str(body.get("aspectRatio") or "1:1"),
+                        quality_4k=bool(body.get("quality4k")),
+                        steps=body.get("steps"),
+                        cfg_scale=body.get("cfgScale"),
+                        job_id=body.get("jobId"),
+                    )
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def _handle_update_custom_voice(self, app_ctx: SongwriterAppContext, voice_id: str) -> None:
+            import base64 as _b64
+
+            body = self._read_json_body(max_bytes=64 * 1024 * 1024)
+            updated = None
+            if body.get("wavBase64"):
+                raw_b64 = str(body.get("wavBase64") or "").strip()
+                if "," in raw_b64:
+                    raw_b64 = raw_b64.split(",", 1)[1]
+                wav_bytes = _b64.b64decode(raw_b64)
+                updated = app_ctx.voice_library.replace_custom_voice_recording(
+                    voice_id,
+                    wav_bytes=wav_bytes,
+                    permission_confirmed=bool(body.get("permissionConfirmed", True)),
+                    source_type=str(body.get("sourceType") or "imported"),
+                )
+            if isinstance(body.get("name"), str) and body.get("name").strip():
+                updated = app_ctx.voice_library.rename_custom_voice(voice_id, body["name"])
+            if any(k in body for k in ("speed", "expressiveness", "volume")):
+                updated = app_ctx.voice_library.update_custom_voice_settings(
+                    voice_id,
+                    speed=body.get("speed"),
+                    expressiveness=body.get("expressiveness"),
+                    volume=body.get("volume"),
+                )
+            if updated is None:
+                updated = app_ctx.voice_library.get_custom_voice(voice_id)
+                if updated is None:
+                    raise FileNotFoundError(f"Custom voice '{voice_id}' not found.")
+            payload = app_ctx.voice_library.list_all_voices_payload()
+            payload["modelStatus"] = app_ctx.voice_engine.get_model_status()
+            self._send_json(200, {"ok": True, "voice": updated, "state": payload})
+
+        def do_PATCH(self) -> None:
+            parsed = urlparse(self.path)
+            m_voice_patch = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)", parsed.path)
+            if m_voice_patch:
+                try:
+                    self._handle_update_custom_voice(ctx, m_voice_patch.group(1))
+                except (ProjectError, ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_PUT(self) -> None:
@@ -2084,6 +2386,16 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(200, {"buttons": remaining})
                 except ProjectError as exc:
                     self._send_json(400, {"error": str(exc)})
+                return
+            m_voice_del = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)", parsed.path)
+            if m_voice_del:
+                try:
+                    res = ctx.voice_library.delete_custom_voice(m_voice_del.group(1))
+                    payload = ctx.voice_library.list_all_voices_payload()
+                    payload["modelStatus"] = ctx.voice_engine.get_model_status()
+                    self._send_json(200, {"ok": True, **res, "state": payload})
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 

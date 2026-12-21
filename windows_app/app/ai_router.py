@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppPaths
+from .image_engine import LocalImageEngine
 from .llama_manager import LlamaError, LlamaServerManager
 from .session_manager import (
     SessionFolderManager,
@@ -257,20 +258,38 @@ class ModelSlotRouter:
             stt_active = stt_items[0]["filename"] if stt_items else None
         whisper_exe = self._find_binary("whisper", ("whisper-cli.exe", "whisper-cli", "main.exe", "whisper.exe"))
 
-        # 3. TTS slot (models/tts/)
+        # 3. TTS slot (resources/models/tts/ & models/tts/)
         tts_dir = self.paths.model_slot_dir("tts")
+        res_tts_dir = self.paths.root / "resources" / "models" / "tts"
         tts_items: list[dict[str, Any]] = []
-        if tts_dir.is_dir():
-            for p in sorted(tts_dir.iterdir(), key=lambda x: x.name.lower()):
-                if p.name.startswith("."):
+        seen_tts: set[str] = set()
+        for folder in (res_tts_dir, tts_dir):
+            if not folder.is_dir():
+                continue
+            for p in sorted(folder.iterdir(), key=lambda x: x.name.lower()):
+                if p.name.startswith(".") or p.name in seen_tts:
                     continue
-                if p.is_file() and p.suffix.lower() in (".onnx", ".pth", ".pt", ".bin", ".safetensors"):
-                    tts_items.append({"filename": p.name, "path": str(p), "bytes": p.stat().st_size})
+                if (
+                    p.is_file()
+                    and p.suffix.lower() in (".onnx", ".pth", ".pt", ".bin", ".safetensors")
+                ) or (
+                    p.is_dir()
+                    and p.name.lower() in ("chatterbox-nano", "kokoro-82m")
+                ):
+                    sz = p.stat().st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+                    tts_items.append({"filename": p.name, "path": str(p), "bytes": sz})
+                    seen_tts.add(p.name)
         tts_active = saved_slots.get("tts")
         if tts_active not in [x["filename"] for x in tts_items]:
-            tts_active = tts_items[0]["filename"] if tts_items else None
+            if "chatterbox-nano" in seen_tts:
+                tts_active = "chatterbox-nano"
+            elif "kokoro-82m" in seen_tts:
+                tts_active = "kokoro-82m"
+            else:
+                tts_active = tts_items[0]["filename"] if tts_items else None
         piper_exe = self._find_binary("piper", ("piper.exe", "piper"))
         kokoro_exe = self._find_binary("kokoro", ("kokoro-tts.exe", "kokoro.exe", "kokoro"))
+        inprocess_tts_ready = bool("chatterbox-nano" in seen_tts or "kokoro-82m" in seen_tts)
 
         # 4. Image Gen & Edit slot (models/image/ + stable-diffusion.cpp)
         img_dir = self.paths.model_slot_dir("image")
@@ -320,13 +339,13 @@ class ModelSlotRouter:
                 },
                 "tts": {
                     "id": "tts",
-                    "label": "TTS Voice (Kokoro-82M / Piper)",
-                    "folder": str(tts_dir),
-                    "engineBinary": str(kokoro_exe or piper_exe) if (kokoro_exe or piper_exe) else None,
-                    "engineInstalled": bool(kokoro_exe or piper_exe),
+                    "label": "Offline AI Voice (Chatterbox Nano + Kokoro-82M ONNX)",
+                    "folder": str(res_tts_dir if res_tts_dir.is_dir() else tts_dir),
+                    "engineBinary": str(kokoro_exe or piper_exe) if (kokoro_exe or piper_exe) else ("in-process-cpu" if inprocess_tts_ready else None),
+                    "engineInstalled": bool(inprocess_tts_ready or kokoro_exe or piper_exe),
                     "active": tts_active,
                     "models": tts_items,
-                    "status": "ready" if ((kokoro_exe or piper_exe) and tts_active) else "not_installed",
+                    "status": "ready" if (inprocess_tts_ready or ((kokoro_exe or piper_exe) and tts_active)) else "not_installed",
                 },
                 "image": {
                     "id": "image",
@@ -736,6 +755,7 @@ def build_ai_workspace_messages(
     session_snapshot_text: str,
     slots_info: dict[str, Any],
     attachments: list[dict[str, Any]] | None = None,
+    voice_personality: str | None = None,
 ) -> list[dict[str, Any]]:
     slots = slots_info.get("slots") or {}
     llm_slot = slots.get("llm") or {}
@@ -743,6 +763,12 @@ def build_ai_workspace_messages(
     tts_slot = slots.get("tts") or {}
     img_slot = slots.get("image") or {}
     music_slot = slots.get("music") or {}
+
+    personality_line = (
+        f"\n4. VOICE & DELIVERY PERSONALITY SETTING: Adopt this tone/style: {str(voice_personality).strip()[:500]}\n"
+        if isinstance(voice_personality, str) and voice_personality.strip()
+        else "\n"
+    )
 
     system_prompt = (
         "You are the integrated AI Assistant inside AI Songwriter Studio.\n"
@@ -756,7 +782,8 @@ def build_ai_workspace_messages(
         f"   - TTS (Voice): {tts_slot.get('active') or 'None'} (status={tts_slot.get('status')})\n"
         f"   - Image Gen/Edit (stable-diffusion.cpp): {img_slot.get('active') or 'None'} (status={img_slot.get('status')})\n"
         f"   - Music Gen (ACE-Step 1.5): {music_slot.get('status')}\n"
-        "3. If ANY requested action cannot be completed technically (missing .gguf model, stable-diffusion.cpp not installed, missing Whisper/Kokoro/Piper binary, missing VST3 plugin, or GTX 1060 3 GB VRAM limit), state the EXACT technical reason AND give the exact step-by-step fix to enable it.\n\n"
+        "3. If ANY requested action cannot be completed technically (missing .gguf model, stable-diffusion.cpp not installed, missing Whisper/Kokoro/Piper binary, missing VST3 plugin, or GTX 1060 3 GB VRAM limit), state the EXACT technical reason AND give the exact step-by-step fix to enable it."
+        f"{personality_line}\n"
         f"LIVE SESSION SNAPSHOT:\n{session_snapshot_text}"
     )
 
@@ -791,12 +818,15 @@ class AiRouter:
         paths: AppPaths,
         sessions: SessionFolderManager,
         llama_mgr: LlamaServerManager,
+        voice_engine: Any | None = None,
     ) -> None:
         self.paths = paths
         self.sessions = sessions
         self.llama_mgr = llama_mgr
+        self.voice_engine = voice_engine
         self.slots = ModelSlotRouter(paths, llama_mgr=llama_mgr)
         self.store = AiWorkspaceStore(paths, sessions)
+        self.image_engine = LocalImageEngine(paths)
 
     def handle_chat(
         self,
@@ -810,6 +840,7 @@ class AiRouter:
         mentions: list[dict[str, Any]] | None = None,
         attachments: list[dict[str, Any]] | None = None,
         temporary_chat: bool = False,
+        voice_personality: str | None = None,
     ) -> dict[str, Any]:
         slots_info = self.slots.discover_all_slots()
         snapshot_text = build_session_snapshot_text(project, daw_session, mentions=mentions)
@@ -819,6 +850,7 @@ class AiRouter:
             session_snapshot_text=snapshot_text,
             slots_info=slots_info,
             attachments=attachments,
+            voice_personality=voice_personality,
         )
 
         diagnostics_payload: dict[str, Any] | None = None
@@ -897,7 +929,15 @@ class AiRouter:
             "library": self.store.list_library(session_id),
         }
 
-    def transcribe_audio_stt(self, audio_bytes: bytes, filename: str = "dictation.wav") -> dict[str, Any]:
+    def transcribe_audio_stt(
+        self,
+        audio_bytes: bytes,
+        filename: str = "dictation.wav",
+        *,
+        dictation_refinement: bool = True,
+    ) -> dict[str, Any]:
+        from .voice_engine import refine_dictated_text
+
         slots_info = self.slots.discover_all_slots()
         stt = slots_info["slots"]["stt"]
         exe = stt.get("engineBinary")
@@ -934,7 +974,9 @@ class AiRouter:
                         "technicalReason": f"whisper-cli exited with code {proc.returncode}: {(proc.stderr or '').strip()[:240]}",
                         "fixSteps": ["Verify the audio format is 16kHz WAV or verify the Whisper model file integrity."],
                     }
-                return {"ok": True, "text": (proc.stdout or "").strip(), "model": model}
+                raw_text = (proc.stdout or "").strip()
+                final_text = refine_dictated_text(raw_text) if dictation_refinement else raw_text
+                return {"ok": True, "text": final_text, "rawText": raw_text, "refined": dictation_refinement, "model": model}
             except Exception as exc:
                 return {
                     "ok": False,
@@ -943,22 +985,59 @@ class AiRouter:
                     "fixSteps": [f"Check {exe} and {model_path} permissions."],
                 }
 
-    def synthesize_speech_tts(self, text: str) -> dict[str, Any]:
+    def synthesize_speech_tts(
+        self,
+        text: str,
+        *,
+        voice_id: str | None = None,
+        engine_preference: str | None = None,
+        speed: float | None = None,
+        expressiveness: float | None = None,
+        volume: float | None = None,
+    ) -> dict[str, Any]:
+        if self.voice_engine is not None:
+            try:
+                wav_bytes, metrics = self.voice_engine.synthesize_sentence(
+                    text,
+                    voice_id=voice_id,
+                    engine_preference=engine_preference,
+                    speed=speed,
+                    expressiveness=expressiveness,
+                    volume=volume,
+                )
+                wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                return {
+                    "ok": True,
+                    "mimeType": "audio/wav",
+                    "audioBase64": wav_b64,
+                    "model": metrics.get("engine"),
+                    "voiceId": metrics.get("voiceId"),
+                    "metrics": metrics,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "technicalReason": str(exc),
+                    "fixSteps": [
+                        f"1. Ensure Chatterbox Nano weights are in {self.paths.root / 'resources' / 'models' / 'tts' / 'chatterbox-nano'}.",
+                        f"2. Ensure Kokoro-82M ONNX files are in {self.paths.root / 'resources' / 'models' / 'tts' / 'kokoro-82m'}.",
+                    ],
+                }
+
         slots_info = self.slots.discover_all_slots()
         tts = slots_info["slots"]["tts"]
         exe = tts.get("engineBinary")
         model = tts.get("active")
-        if not exe or not model:
+        if not exe or not model or exe == "in-process-cpu":
             return {
                 "ok": False,
                 "technicalReason": (
-                    "Local Kokoro-82M / Piper TTS voice engine or model is not installed "
-                    f"(binary={'found' if exe else 'missing'}, voice={model or 'missing'})."
+                    "Local Chatterbox Nano / Kokoro-82M / Piper TTS engine or model is not installed "
+                    f"(engine={'found' if exe else 'missing'}, voice={model or 'missing'})."
                 ),
                 "fixSteps": [
-                    f"1. Place piper.exe (or kokoro-tts.exe) into {self.paths.runtime_dir / 'piper'} or {self.paths.runtime_dir / 'kokoro'}.",
-                    f"2. Place voice model files (.onnx + .onnx.json) into {self.paths.model_slot_dir('tts')}.",
-                    "3. Until installed, Start Voice automatically uses your OS/browser SpeechSynthesis voice.",
+                    f"1. Place Chatterbox Nano weights in {self.paths.root / 'resources' / 'models' / 'tts' / 'chatterbox-nano'} or Kokoro ONNX in {self.paths.root / 'resources' / 'models' / 'tts' / 'kokoro-82m'}.",
+                    "2. Or use browser SpeechSynthesis fallback in Cloud Preview.",
                 ],
             }
         model_path = self.paths.model_slot_dir("tts") / model
@@ -987,6 +1066,28 @@ class AiRouter:
                     "fixSteps": ["Verify Piper/Kokoro binary compatibility on Windows x64."],
                 }
 
+    def resolve_session_image_path(self, session_id: str, relative_path: str) -> Path | None:
+        """Safely resolve a session image inside `<SessionDir>/Images/` or `<SessionDir>/Image References/`."""
+        rel = str(relative_path or "").strip().replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel:
+            return None
+        sdir = self.store._session_dir(session_id).resolve()
+        candidate = (sdir / rel).resolve()
+        try:
+            candidate.relative_to(sdir)
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def get_image_engine_status(self) -> dict[str, Any]:
+        return self.image_engine.discover_models()
+
+    def get_image_job_status(self, job_id: str) -> dict[str, Any] | None:
+        return self.image_engine.get_job_status(job_id)
+
+    def cancel_image_job(self, job_id: str) -> bool:
+        return self.image_engine.cancel_job(job_id)
+
     def generate_or_edit_image(
         self,
         session_id: str,
@@ -994,52 +1095,67 @@ class AiRouter:
         *,
         temporary_chat: bool = False,
         source_image_path: str | None = None,
+        reference_images: list[dict[str, Any]] | None = None,
+        model_slot: str | None = None,
+        preset: str | None = None,
+        aspect_ratio: str = "1:1",
+        quality_4k: bool = False,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
-        slots_info = self.slots.discover_all_slots()
-        img_slot = slots_info["slots"]["image"]
-        exe = img_slot.get("engineBinary")
-        model = img_slot.get("active")
-        if not exe or not model:
+        """Generate or multi-reference edit strictly offline via `stable-diffusion.cpp`.
+
+        ZERO cloud/paid API calls (never calls `gemini-nano-banana-3`) and ZERO
+        app-side prompt filters or keyword blocks.
+        """
+        file_refs: list[Path] = []
+        if source_image_path:
+            sp = Path(source_image_path)
+            if sp.is_file():
+                file_refs.append(sp)
+        for item in reference_images or []:
+            if not isinstance(item, dict):
+                continue
+            rel = str(item.get("relativePath") or "").strip()
+            if rel and not item.get("base64"):
+                resolved = self.resolve_session_image_path(session_id, rel)
+                if resolved is not None:
+                    file_refs.append(resolved)
+
+        return self.image_engine.generate_or_edit(
+            prompt,
+            slot_id=model_slot,
+            preset=preset,
+            aspect_ratio=aspect_ratio,
+            quality_4k=quality_4k,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            reference_images=reference_images,
+            reference_file_paths=file_refs,
+            temporary_chat=temporary_chat,
+            save_callback=lambda fname, png_bytes: self.store.save_generated_image(session_id, fname, png_bytes),
+            job_id=job_id,
+        )
+
+    def upscale_image_to_4k(
+        self,
+        session_id: str,
+        relative_path: str,
+        *,
+        temporary_chat: bool = False,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        src = self.resolve_session_image_path(session_id, relative_path)
+        if src is None:
             return {
                 "ok": False,
-                "technicalReason": (
-                    "Local Image Generation engine (stable-diffusion.cpp) or image model is not installed yet "
-                    f"(sd-cli={'found' if exe else 'missing'}, model={model or 'missing'})."
-                ),
-                "fixSteps": [
-                    f"1. Download stable-diffusion.cpp Windows x64 release and place sd.exe / sd-cli.exe inside {self.paths.runtime_dir / 'sd'}.",
-                    f"2. Place a local image model (.safetensors or .gguf, e.g. SD 1.5 or FLUX quantized fitting 3 GB VRAM / 32 GB RAM) inside {self.paths.model_slot_dir('image')}.",
-                    "3. Select the model in Settings -> AI Models -> Image Gen & Edit, then retry.",
-                ],
+                "technicalReason": f"Image not found inside session folder: {relative_path}",
+                "fixSteps": ["Verify the image exists inside <SessionName>\\Images\\ or <SessionName>\\Image References\\."],
             }
-        model_path = self.paths.model_slot_dir("image") / model
-        with tempfile.TemporaryDirectory(dir=str(self.paths.temp_dir)) as td:
-            out_png = Path(td) / f"gen_{uuid.uuid4().hex[:8]}.png"
-            cmd = [exe, "-m", str(model_path), "-p", prompt, "-o", str(out_png), "-W", "512", "-H", "512"]
-            if source_image_path:
-                cmd.extend(["-i", source_image_path])
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-                if proc.returncode != 0 or not out_png.is_file():
-                    return {
-                        "ok": False,
-                        "technicalReason": f"stable-diffusion.cpp exited with code {proc.returncode}: {(proc.stderr or '').strip()[:240]}",
-                        "fixSteps": ["Verify the model fits in RAM/VRAM (GTX 1060 3 GB recommends --clip-on-cpu / CPU offload or 512x512 resolution)."],
-                    }
-                png_bytes = out_png.read_bytes()
-                if temporary_chat:
-                    return {
-                        "ok": True,
-                        "temporaryChat": True,
-                        "imageBase64": base64.b64encode(png_bytes).decode("ascii"),
-                        "mimeType": "image/png",
-                        "model": model,
-                    }
-                saved = self.store.save_generated_image(session_id, out_png.name, png_bytes)
-                return {"ok": True, "temporaryChat": False, "image": saved, "model": model}
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "technicalReason": f"stable-diffusion.cpp execution error: {exc}",
-                    "fixSteps": [f"Check {exe} and {model_path}."],
-                }
+        return self.image_engine.upscale_to_4k(
+            src,
+            temporary_chat=temporary_chat,
+            save_callback=lambda fname, png_bytes: self.store.save_generated_image(session_id, fname, png_bytes),
+            job_id=job_id,
+        )

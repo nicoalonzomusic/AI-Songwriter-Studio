@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-19T00:00:00Z",
+  "target_hardware": {
+    "pc_model": "HP OMEN by HP Obelisk Desktop 875-0xxx",
+    "cpu": "Intel Core i7-8700 (6 physical cores / 12 logical processors @ 3.20 GHz)",
+    "gpu": "NVIDIA GTX 1060 3 GB VRAM (intentionally NOT required; CPU-only primary)",
+    "ram": "32 GB DDR4 @ 2666 MT/s",
+    "os": "Windows 11 64-bit",
+    "default_install_root": "D:\\MyAIApplication",
+    "models_dir": "D:\\MyAIApplication\\resources\\models",
+    "voices_dir": "D:\\MyAIApplication\\data\\voices",
+    "recommended_cpu_threads": [4, 6, 8],
+    "default_cpu_threads": 6
+  },
+  "primary_voice_engine": {
+    "id": "chatterbox_nano",
+    "display_name": "Chatterbox Nano (ChatterboxTurboTTS, nano=True)",
+    "repo_id": "ResembleAI/chatterbox-nano",
+    "repo_url": "https://huggingface.co/ResembleAI/chatterbox-nano",
+    "pinned_hf_commit": "71ccd1d0081b430592cea481f4307e764e07bc64",
+    "upstream_code_repo": "https://github.com/resemble-ai/chatterbox",
+    "pinned_github_commit": "ab55923c27757c90cfcc407baa57dc25a7d25217",
+    "python_class": "chatterbox.tts_turbo.ChatterboxTurboTTS",
+    "load_call": "ChatterboxTurboTTS.from_local(ckpt_dir, device='cpu', nano=True)",
+    "license": "MIT",
+    "parameters": "110M",
+    "sample_rate_hz": 24000,
+    "reported_cpu_speed": "~3x faster than real-time on 8-core CPU (official README)",
+    "approx_payload_bytes": 1942108236,
+    "approx_payload_gb": 1.94,
+    "supported_controls": [
+      "audio_prompt_path (5s+ clean WAV reference, 10-30s recommended)",
+      "conds.pt (reusable T3Cond + S3Gen ref_dict speaker conditioning)",
+      "temperature (sampling expressiveness, default 0.8)",
+      "top_p (default 0.95)",
+      "top_k (default 1000)",
+      "repetition_penalty (default 1.2)",
+      "norm_loudness (default True, -27 LUFS)",
+      "paralinguistic_tags ([laugh], [chuckle], [sigh], [gasp], [cough], [clear throat], [groan], [sniff], [shush])"
+    ],
+    "unsupported_upstream_controls_note": "ChatterboxTurboTTS (nano=True) logs a warning and ignores cfg_weight, exaggeration, and min_p; speaking speed and output volume are implemented cleanly via local DSP post-processing.",
+    "excluded_unused_files": [
+      {
+        "filename": "s3gen.safetensors",
+        "bytes": 1056484620,
+        "sha256": "2b78103c654207393955e4900aac14a12de8ef25f4b09424f1ef91941f161d4e",
+        "reason": "Unused when nano=True because ChatterboxTurboTTS instantiates S3Gen(meanflow=True) and loads s3gen_meanflow.safetensors strictly."
+      }
+    ],
+    "required_files": [
+      {
+        "filename": "t3_nano_v1.safetensors",
+        "bytes": 869899204,
+        "sha256": "72b110185087d945dbdf54dee4e333848e1811bdd5fd6cb16ceb8da50006f0c9"
+      },
+      {
+        "filename": "s3gen_meanflow.safetensors",
+        "bytes": 1064875036,
+        "sha256": "d65cb687a2ed581ee6cc297e919ffefa63386944f42364ae13b78a594945514f"
+      },
+      {
+        "filename": "ve.safetensors",
+        "bytes": 5695784,
+        "sha256": "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c"
+      },
+      {
+        "filename": "conds.pt",
+        "bytes": 169454,
+        "sha256": "b1852099306fd6a7814eb9d0bd10186caba7249596cc23868f78a0eefbfa5033"
+      },
+      {
+        "filename": "t3_nano_v1.yaml",
+        "bytes": 8488,
+        "sha256": null
+      },
+      {
+        "filename": "vocab.json",
+        "bytes": 999186,
+        "sha256": null
+      },
+      {
+        "filename": "merges.txt",
+        "bytes": 456318,
+        "sha256": null
+      },
+      {
+        "filename": "tokenizer_config.json",
+        "bytes": 3878,
+        "sha256": null
+      },
+      {
+        "filename": "special_tokens_map.json",
+        "bytes": 470,
+        "sha256": null
+      },
+      {
+        "filename": "added_tokens.json",
+        "bytes": 418,
+        "sha256": null
+      }
+    ]
+  },
+  "secondary_voice_engine": {
+    "id": "kokoro_onnx",
+    "display_name": "Kokoro 82M v1.0 ONNX (CPU)",
+    "repo_id": "onnx-community/Kokoro-82M-v1.0-ONNX",
+    "repo_url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX",
+    "pinned_hf_commit": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+    "runtime": "onnxruntime CPUExecutionProvider",
+    "license": "Apache-2.0",
+    "parameters": "82M",
+    "sample_rate_hz": 24000,
+    "preferred_checkpoint": "onnx/model_quantized.onnx",
+    "supported_controls": [
+      "style (522 KB per-voice .bin embedding indexed by phoneme token length)",
+      "speed (native float32 tensor in ONNX graph)"
+    ],
+    "model_files": [
+      {
+        "filename": "onnx/model_quantized.onnx",
+        "variant": "q8",
+        "bytes": 92361116,
+        "sha256": "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+        "default": true
+      },
+      {
+        "filename": "onnx/model.onnx",
+        "variant": "fp32",
+        "bytes": 325532232,
+        "sha256": "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb",
+        "default": false
+      },
+      {
+        "filename": "tokenizer.json",
+        "variant": "tokenizer",
+        "bytes": 3497,
+        "sha256": null,
+        "default": true
+      },
+      {
+        "filename": "config.json",
+        "variant": "config",
+        "bytes": 44,
+        "sha256": null,
+        "default": true
+      }
+    ],
+    "builtin_voices": [
+      {
+        "id": "af_heart",
+        "name": "Heart (US Female)",
+        "accent": "American English",
+        "gender": "Female",
+        "file": "voices/af_heart.bin",
+        "bytes": 522240,
+        "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"
+      },
+      {
+        "id": "af_bella",
+        "name": "Bella (US Female)",
+        "accent": "American English",
+        "gender": "Female",
+        "file": "voices/af_bella.bin",
+        "bytes": 522240,
+        "sha256": "f69d836209b78eb8c66e785e3cda491e26ea838a3674257e9d4e5703cbaf55c8b"
+      },
+      {
+        "id": "af_nicole",
+        "name": "Nicole (US Female)",
+        "accent": "American English",
+        "gender": "Female",
+        "file": "voices/af_nicole.bin",
+        "bytes": 522240,
+        "sha256": "cd2191ab31b914ed7b318416b0e4440fdf392ddad9106a060819aa600a64f59a"
+      },
+      {
+        "id": "af_sarah",
+        "name": "Sarah (US Female)",
+        "accent": "American English",
+        "gender": "Female",
+        "file": "voices/af_sarah.bin",
+        "bytes": 522240,
+        "sha256": "4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a"
+      },
+      {
+        "id": "af_sky",
+        "name": "Sky (US Female)",
+        "accent": "American English",
+        "gender": "Female",
+        "file": "voices/af_sky.bin",
+        "bytes": 522240,
+        "sha256": "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9"
+      },
+      {
+        "id": "am_adam",
+        "name": "Adam (US Male)",
+        "accent": "American English",
+        "gender": "Male",
+        "file": "voices/am_adam.bin",
+        "bytes": 522240,
+        "sha256": "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716"
+      },
+      {
+        "id": "am_michael",
+        "name": "Michael (US Male)",
+        "accent": "American English",
+        "gender": "Male",
+        "file": "voices/am_michael.bin",
+        "bytes": 522240,
+        "sha256": "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1"
+      },
+      {
+        "id": "am_echo",
+        "name": "Echo (US Male)",
+        "accent": "American English",
+        "gender": "Male",
+        "file": "voices/am_echo.bin",
+        "bytes": 522240,
+        "sha256": "3968b92c3c4cd1c4416dbded36c13eaa388a90d5788d02a13e4d781f5f8cf3c3"
+      },
+      {
+        "id": "bf_emma",
+        "name": "Emma (UK Female)",
+        "accent": "British English",
+        "gender": "Female",
+        "file": "voices/bf_emma.bin",
+        "bytes": 522240,
+        "sha256": "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73"
+      },
+      {
+        "id": "bf_isabella",
+        "name": "Isabella (UK Female)",
+        "accent": "British English",
+        "gender": "Female",
+        "file": "voices/bf_isabella.bin",
+        "bytes": 522240,
+        "sha256": "3754352c4aaa46d17f27654ab7518d65b62ad6163a0f55a5f4330c2da2c4e94f"
+      },
+      {
+        "id": "bm_george",
+        "name": "George (UK Male)",
+        "accent": "British English",
+        "gender": "Male",
+        "file": "voices/bm_george.bin",
+        "bytes": 522240,
+        "sha256": "c4b235a4c1f2cd3b939fed08b899ce9385638b763f7b73a59616c4fc9bd6c9bc"
+      }
+    ]
+  }
+}

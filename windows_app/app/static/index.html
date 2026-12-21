@@ -32,17 +32,16 @@
     <div id="lyricsMenuBar" class="lyrics-menubar" role="menubar" aria-label="Lyrics Studio menu bar">
       <div id="lyricsMenuItems" class="lyrics-menus-left"></div>
       <div class="lyrics-menubar-right">
-        <button id="btnOpenSessionDashboard" class="lyrics-session-switch-btn" type="button" title="Open Startup Dashboard (Sessions)">Sessions</button>
         <span id="lyricsSessionStatus" class="lyrics-session-status tabular-nums">Untitled (Unsaved)</span>
       </div>
     </div>
-    <div id="syllableRhymeStrip" class="syllable-rhyme-strip hidden" aria-label="Syllable Counter and Rhyme Helper">
+    <div id="syllableRhymeStrip" class="syllable-rhyme-strip hidden" aria-label="Syllable Counter and Rhyme Zone">
       <div id="syllableStripBox" class="syllable-strip-box hidden">
         <span class="strip-label">Syllables/Line</span>
         <span id="syllableCountsInline" class="syllable-counts-inline tabular-nums"></span>
       </div>
       <div id="rhymeStripBox" class="rhyme-strip-box hidden">
-        <span class="strip-label">Rhyme Helper</span>
+        <span class="strip-label">Rhyme Zone:</span>
         <div id="rhymeInputWrap" class="rhyme-input-wrap">
           <span id="rhymeInputMirror" class="rhyme-input-mirror" aria-hidden="true">word or phrase...</span>
           <input id="rhymeQueryInput" class="rhyme-query-input" type="text" placeholder="word or phrase..." aria-label="Word or phrase to find contextual rhymes for" />
@@ -293,11 +292,10 @@
               </div>
 
               <div class="lyric-header-right">
-                <button id="btnLockSelection" class="btn btn-ghost btn-compact" type="button"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right: 4px;"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Lock Selection</span></button>
                 <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Preview displayed lyrics sheets fullscreen">Preview</button>
                 <span id="saveStatus" class="meta-text">Saved locally</span>
                 <button id="btnSave" class="btn btn-done" type="button">Save</button>
-                <button id="btnExportTxt" class="btn btn-player-gray btn-compact" type="button">Export</button>
+                <button id="btnExportTxt" class="btn btn-ghost btn-compact lyric-export-btn" type="button">Export</button>
               </div>
             </div>
           </div>
@@ -542,7 +540,18 @@
           <span id="aiActiveThreadTitle" class="ai-thread-heading">AI Workspace</span>
         </div>
         <div class="ai-topbar-right">
-          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button">Settings &rarr; AI Models</button>
+          <button id="btnAiStopSpeaking" class="btn btn-compact ai-stop-speaking-btn hidden" type="button" title="Stop Voice playback">Stop Speaking</button>
+          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button" aria-haspopup="menu" aria-expanded="false">Settings &darr;</button>
+          <div id="aiSettingsPopover" class="ai-settings-popover hidden" role="menu" aria-label="AI Workspace Settings">
+            <button id="btnAiOpenVoiceSettings" class="ai-settings-pop-item" type="button" role="menuitem">
+              <strong>Voice</strong>
+              <span>Speed, Personality, Create Voice</span>
+            </button>
+            <button id="btnAiOpenModelsSettings" class="ai-settings-pop-item" type="button" role="menuitem">
+              <strong>AI Models</strong>
+              <span>Model-Agnostic Router (D:\SongwriterAI\models)</span>
+            </button>
+          </div>
           <button id="btnAiTempToggle" class="ai-temp-toggle-btn" type="button" title="Temporary Chat (RAM only, never saved to AI Data)" aria-label="Temporary Chat" aria-pressed="false">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
@@ -563,11 +572,34 @@
           <button id="btnAiAddFileItem" class="ai-plus-item" type="button">Add files (Image, Audio, PDF, Text)</button>
           <button id="btnAiOpenMentionItem" class="ai-plus-item" type="button">Mention session asset (@)</button>
           <button id="btnAiGenImageItem" class="ai-plus-item" type="button">Generate / Edit Image (/imagine)</button>
+          <div class="ai-image-controls" style="border-top:1px solid #2e2e36;margin-top:6px;padding:8px 8px 4px;display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span style="font-size:10px;font-weight:700;text-transform:uppercase;color:#a1a1aa;">Local Image (sd-cli)</span>
+              <button id="btnAi4kToggle" class="btn btn-compact btn-secondary" type="button" aria-pressed="false" style="padding:2px 8px;font-size:10px;">4K OFF</button>
+            </div>
+            <select id="aiImageModelSlot" class="control" aria-label="Local image model slot" style="font-size:11px;padding:4px 6px;">
+              <option value="flux2-klein-4b">FLUX.2 [klein] 4B (Default · 4-step)</option>
+              <option value="flux3-image-klein">FLUX.3 Image Klein (5.6B · 16-step)</option>
+            </select>
+            <select id="aiImagePreset" class="control" aria-label="Image resolution preset" style="font-size:11px;padding:4px 6px;">
+              <option value="fast_512">Standard Fast (512×512)</option>
+              <option value="draft_768">Draft (768×768)</option>
+              <option value="high_square" selected>High Detail (1024×1024)</option>
+              <option value="high_wide">High Detail 16:9 (1024×576)</option>
+              <option value="4k_square">4K Quality (4096×4096)</option>
+              <option value="4k_wide">4K Quality 16:9 (3840×2160)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="aiImageProgressBar" class="hidden" style="margin-bottom:8px;padding:6px 12px;border-radius:8px;border:1px solid #3f3f46;background:#18181c;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;">
+          <span id="aiImageProgressText">Loading model into RAM...</span>
+          <button id="btnAiImageCancel" class="btn btn-compact btn-secondary" type="button">Cancel</button>
         </div>
 
         <div class="ai-composer-box">
           <div id="aiComposerChips" class="ai-composer-chips hidden"></div>
-          <textarea id="aiComposerInput" class="ai-composer-input" rows="2" placeholder="Ask anything about your song, @mention any Lyrics sheet, DAW track, or upload files..."></textarea>
+          <textarea id="aiComposerInput" class="ai-composer-input" rows="1" placeholder="Ask, create images, or make anything..."></textarea>
           <input id="aiFileInput" type="file" multiple accept="image/*,audio/*,.pdf,.txt,.md,.json,.lrc,.srt" class="hidden" />
           <div class="ai-composer-toolbar">
             <div class="ai-composer-left">
@@ -612,23 +644,186 @@
           <img id="aiLibPreviewImg" class="ai-lib-preview-img" alt="Preview" />
           <div class="pt-dash-panel-actions">
             <a id="aiLibDownloadBtn" class="pt-dash-btn pt-dash-btn-secondary" href="#" download>Download</a>
+            <button id="btnAiUpscale4k" class="pt-dash-btn pt-dash-btn-secondary" type="button">Upscale to 4K</button>
             <button id="btnAiUseAsImageRef" class="pt-dash-btn pt-dash-btn-primary" type="button">Use as Image Reference</button>
           </div>
+          <div id="aiLibPreviewStatus" class="ai-voice-banner hidden" role="status" style="margin-top:8px;white-space:pre-line;"></div>
         </div>
       </div>
     </div>
 
-    <!-- SETTINGS -> AI MODELS HOT-SWAP MODAL -->
-    <div id="aiModelsModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="AI Models Router Settings">
-      <div class="pt-dash-card">
+    <!-- SETTINGS -> VOICE (BEHAVIOR) & AI MODELS MODAL -->
+    <div id="aiModelsModal" class="pt-dash-backdrop hidden" role="dialog" aria-modal="true" aria-label="Settings Voice and AI Models">
+      <div class="pt-dash-card ai-settings-card">
         <div class="pt-dash-header">
-          <div>
-            <h2 class="pt-dash-title">Settings &rarr; AI Models (Model-Agnostic Router)</h2>
-            <p class="pt-dash-subtitle">Drop any .gguf, Whisper STT, Kokoro/Piper TTS, or stable-diffusion.cpp model into D:\SongwriterAI\models\ and hot-swap anytime.</p>
+          <div class="ai-settings-header-tabs">
+            <h2 class="pt-dash-title">Settings</h2>
+            <div class="ai-settings-tabs" role="tablist" aria-label="Settings sections">
+              <button id="btnAiTabVoice" class="ai-settings-tab active" type="button" role="tab" aria-selected="true">Voice</button>
+              <button id="btnAiTabModels" class="ai-settings-tab" type="button" role="tab" aria-selected="false">AI Models</button>
+            </div>
           </div>
-          <button id="btnCloseAiModelsModal" class="pt-dash-close-btn" type="button" aria-label="Close AI Models">&times;</button>
+          <button id="btnCloseAiModelsModal" class="pt-dash-close-btn" type="button" aria-label="Close Settings">&times;</button>
         </div>
-        <div class="pt-dash-panel">
+
+        <!-- PANEL A: GROK BEHAVIOR VOICE SETTINGS + CREATE VOICE -->
+        <div id="aiVoiceSettingsPanel" class="pt-dash-panel ai-voice-settings-scroll">
+          <div class="ai-voice-head-row">
+            <div>
+              <h3 class="ai-voice-section-title">Voice</h3>
+              <p class="meta-text">Offline Chatterbox Nano (custom cloning) + Kokoro 82M (11 voices) on CPU.</p>
+            </div>
+            <div class="ai-voice-head-actions">
+              <button id="btnAiVoiceStopModal" class="btn btn-compact ai-stop-speaking-btn hidden" type="button">Stop Speaking</button>
+              <button id="btnAiOpenCreateVoice" class="btn btn-primary btn-compact" type="button">+ Create Voice</button>
+            </div>
+          </div>
+
+          <div id="aiVoiceFeedbackBanner" class="ai-voice-banner hidden"></div>
+
+          <!-- CREATE VOICE PANEL -->
+          <div id="aiCreateVoicePanel" class="ai-create-voice-card hidden">
+            <div class="ai-voice-head-row">
+              <div>
+                <strong>Create Voice (Chatterbox Nano Cloning)</strong>
+                <div class="meta-text">Uncompressed WAV &gt; 5.0s (10–30s clean speech recommended). 100% local on D:.</div>
+              </div>
+              <button id="btnAiCloseCreateVoice" class="btn btn-ghost btn-compact" type="button">&times;</button>
+            </div>
+
+            <div class="field">
+              <label for="inputNewVoiceName" class="field-label">Voice Name</label>
+              <input id="inputNewVoiceName" class="control" type="text" placeholder="e.g., Studio Producer Warm" />
+            </div>
+
+            <div class="ai-create-voice-capture-row">
+              <button id="btnNewVoiceRecord" class="btn btn-secondary btn-compact" type="button">Record Voice</button>
+              <button id="btnNewVoiceImportBtn" class="btn btn-secondary btn-compact" type="button">Import WAV</button>
+              <input id="inputNewVoiceWavFile" type="file" accept=".wav,audio/wav" class="hidden" />
+              <span id="newVoiceRecordTimer" class="mono meta-text"></span>
+            </div>
+
+            <div id="newVoiceMeterWrap" class="ai-voice-meter-wrap hidden">
+              <div id="newVoiceMeterFill" class="ai-voice-meter-fill"></div>
+            </div>
+
+            <audio id="newVoicePreviewAudio" controls class="ai-voice-audio-preview hidden"></audio>
+
+            <label class="pt-dash-checkbox-label">
+              <input id="chkNewVoicePermission" type="checkbox" />
+              <span>I own or have explicit permission to clone this voice recording.</span>
+            </label>
+
+            <div class="pt-dash-panel-actions">
+              <button id="btnCancelCreateVoice" class="btn btn-secondary btn-compact" type="button">Cancel</button>
+              <button id="btnSaveCreateVoice" class="btn btn-primary btn-compact" type="button">Save Voice</button>
+            </div>
+          </div>
+
+          <!-- 1. VOICE SELECTOR -->
+          <div class="ai-voice-block">
+            <div class="ai-voice-head-row">
+              <label for="selectVoiceProfile" class="field-label">Voice</label>
+              <button id="btnVoicePreviewSelected" class="btn btn-secondary btn-compact" type="button">Preview</button>
+            </div>
+            <select id="selectVoiceProfile" class="control"></select>
+            <input id="inputVoicePreviewText" class="control" type="text" value="Hello! Ready to write lyrics, shape harmonies, and dial in the mix together." placeholder="Sample phrase to preview voice..." />
+          </div>
+
+          <!-- 2. SPEED -->
+          <div class="ai-voice-block">
+            <div class="ai-voice-head-row">
+              <label for="rangeVoiceSpeed" class="field-label">Speed</label>
+              <span id="valVoiceSpeed" class="mono">1.00x</span>
+            </div>
+            <input id="rangeVoiceSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+            <div id="voiceSpeedEngineNote" class="meta-text">Kokoro uses native ONNX inference speed; Chatterbox Nano uses time-scale DSP.</div>
+          </div>
+
+          <!-- 3. PERSONALITY -->
+          <div class="ai-voice-block">
+            <label class="field-label">Personality</label>
+            <div id="voicePersonalityPresets" class="ai-voice-presets-row"></div>
+            <textarea id="inputVoicePersonality" class="control" rows="2" placeholder="Describe speaking personality and tone..."></textarea>
+          </div>
+
+          <!-- 4. DICTATION REFINEMENT -->
+          <div class="ai-voice-block ai-voice-toggle-row">
+            <div>
+              <div class="field-label">Dictation Refinement</div>
+              <div class="meta-text">Clean fillers (um/uh), restore punctuation, and normalize audio terms (VST3, BPM, EQ, DAW).</div>
+            </div>
+            <label class="pt-dash-checkbox-label">
+              <input id="chkDictationRefinement" type="checkbox" checked />
+              <span>Enabled</span>
+            </label>
+          </div>
+
+          <!-- EXPRESSIVENESS, VOLUME & AUTO-SPEAK -->
+          <div class="ai-voice-block">
+            <div class="grid-2">
+              <div class="field">
+                <div class="ai-voice-head-row">
+                  <label for="rangeVoiceExpressiveness" class="field-label">Expressiveness (Temp)</label>
+                  <span id="valVoiceExpressiveness" class="mono">0.80</span>
+                </div>
+                <input id="rangeVoiceExpressiveness" type="range" min="0.4" max="1.2" step="0.05" value="0.8" />
+              </div>
+              <div class="field">
+                <div class="ai-voice-head-row">
+                  <label for="rangeVoiceVolume" class="field-label">Volume</label>
+                  <span id="valVoiceVolume" class="mono">100%</span>
+                </div>
+                <input id="rangeVoiceVolume" type="range" min="0" max="1.5" step="0.05" value="1.0" />
+              </div>
+            </div>
+
+            <label class="pt-dash-checkbox-label">
+              <input id="chkAutoSpeakReplies" type="checkbox" />
+              <span>Auto-Speak AI Replies sentence-by-sentence</span>
+            </label>
+
+            <div class="ai-voice-tags-row" id="voiceParalinguisticTags"></div>
+          </div>
+
+          <!-- CUSTOM VOICE LIBRARY -->
+          <div class="ai-voice-block">
+            <div class="ai-voice-head-row">
+              <span class="field-label">Custom Cloned Voices</span>
+              <button id="btnRefreshVoiceState" class="btn btn-secondary btn-compact" type="button">Refresh</button>
+            </div>
+            <input id="inputReplaceVoiceWavFile" type="file" accept=".wav,audio/wav" class="hidden" />
+            <div id="customVoicesLibraryList" class="ai-custom-voices-list"></div>
+          </div>
+
+          <!-- ENGINE & THREADS -->
+          <div class="ai-voice-block">
+            <div class="grid-2">
+              <div class="field">
+                <label for="selectVoiceEnginePref" class="field-label">Engine Selection</label>
+                <select id="selectVoiceEnginePref" class="control">
+                  <option value="auto">Auto (Chatterbox Nano primary, Kokoro Q8 fallback)</option>
+                  <option value="chatterbox_nano">Chatterbox Nano (CPU Primary)</option>
+                  <option value="kokoro_q8">Kokoro 82M Q8 ONNX (92.4 MB)</option>
+                  <option value="kokoro_fp32">Kokoro 82M FP32 ONNX (325.5 MB)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="selectVoiceCpuThreads" class="field-label">CPU Threads (i7-8700)</label>
+                <select id="selectVoiceCpuThreads" class="control">
+                  <option value="4">4 threads</option>
+                  <option value="6" selected>6 threads (Default)</option>
+                  <option value="8">8 threads</option>
+                </select>
+              </div>
+            </div>
+            <div id="voiceModelStatusText" class="meta-text">Checking staged offline speech models...</div>
+          </div>
+        </div>
+
+        <!-- PANEL B: AI MODELS SLOT ROUTER -->
+        <div id="aiModelsSettingsPanel" class="pt-dash-panel hidden">
+          <p class="pt-dash-subtitle">Drop any .gguf, Whisper STT, Chatterbox Nano / Kokoro TTS, or stable-diffusion.cpp model into D:\SongwriterAI\ and hot-swap anytime.</p>
           <div id="aiModelsSlotsList" class="ai-slots-list"></div>
           <div class="pt-dash-panel-actions">
             <button id="btnRefreshAiSlots" class="pt-dash-btn" type="button">Refresh Models</button>

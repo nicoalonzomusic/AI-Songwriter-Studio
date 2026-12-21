@@ -20,8 +20,8 @@
   font-variant-numeric: tabular-nums;
 }
 
-button:not(.no-btn-box-hover),
-[role="button"]:not(.no-btn-box-hover) {
+button:not(.no-btn-box-hover):not(.text-only-hover-btn),
+[role="button"]:not(.no-btn-box-hover):not(.text-only-hover-btn) {
   transition:
     filter 120ms ease,
     box-shadow 120ms ease,
@@ -30,10 +30,38 @@ button:not(.no-btn-box-hover),
     color 120ms ease;
 }
 
-button:not(:disabled):not(.no-btn-box-hover):hover,
-[role="button"]:not([aria-disabled="true"]):not(.no-btn-box-hover):hover {
+button:not(:disabled):not(.no-btn-box-hover):not(.text-only-hover-btn):hover,
+[role="button"]:not([aria-disabled="true"]):not(.no-btn-box-hover):not(.text-only-hover-btn):hover {
   filter: brightness(1.16);
   box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
+}
+
+.text-only-hover-btn {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  filter: none !important;
+  transition: color 120ms ease;
+}
+
+.text-only-hover-btn:hover {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  filter: none !important;
+}
+
+.ai-composer-glow {
+  transition: border-color 180ms ease, box-shadow 220ms ease;
+}
+
+.ai-composer-glow:hover,
+.ai-composer-glow:focus-within {
+  border-color: rgba(255, 255, 255, 0.42);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.22),
+    0 0 14px rgba(255, 255, 255, 0.14),
+    0 0 28px rgba(255, 255, 255, 0.06);
 }
 
 .no-btn-box-hover {

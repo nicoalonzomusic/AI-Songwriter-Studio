@@ -129,6 +129,14 @@ import type {
   AiSessionSnapshotInput,
   AiStudioAction,
 } from './aiWorkspaceTypes';
+import {
+  isDevEditorPreviewHost,
+  readUniversalClipboard,
+  recordTrackedClipboardText,
+  replaceControlledInputText,
+  shouldShowCloudPreviewStrip,
+  writeUniversalClipboard,
+} from './previewEnvUtils';
 
 const MAX_IMAGE_REFERENCES = 24;
 
@@ -1282,6 +1290,21 @@ function computePreviewViewportLocked(): boolean {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<MainTab>('preview');
+  const isPreviewHost = useMemo(() => isDevEditorPreviewHost(), []);
+  const [globalContextMenu, setGlobalContextMenu] = useState<{
+    x: number;
+    y: number;
+    targetEl: HTMLElement | null;
+    isEditable: boolean;
+    hasSelection: boolean;
+    selStart: number;
+    selEnd: number;
+    selectedText: string;
+  } | null>(null);
+  const [quickPasteModal, setQuickPasteModal] = useState<{
+    onApply: (text: string) => void;
+    label: string;
+  } | null>(null);
   const [bundleFiles, setBundleFiles] = useState<BundleFileInfo[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('SETUP.bat');
   const [selectedContent, setSelectedContent] = useState<string>('');
@@ -3949,15 +3972,23 @@ export default function App() {
       setStageAvailWidth((prev) => (Math.abs(prev - w) >= 1 ? w : prev));
     };
     measureStage();
-    const raf = requestAnimationFrame(measureStage);
+    let raf = requestAnimationFrame(measureStage);
+    let roRaf: number | null = null;
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(measureStage);
+      ro = new ResizeObserver(() => {
+        if (roRaf !== null) cancelAnimationFrame(roRaf);
+        roRaf = requestAnimationFrame(() => {
+          roRaf = null;
+          measureStage();
+        });
+      });
       if (lyricColumnRef.current) ro.observe(lyricColumnRef.current);
       if (centerStageRef.current) ro.observe(centerStageRef.current);
     }
     return () => {
       cancelAnimationFrame(raf);
+      if (roRaf !== null) cancelAnimationFrame(roRaf);
       ro?.disconnect();
     };
   }, [setupOpen, setupWidth, viewportWidth, activeTab, sheets.length, lyricsPreviewFullscreen]);
@@ -4243,18 +4274,117 @@ export default function App() {
 
   const writePreviewClipboard = async (txt: string) => {
     setInternalClipboard(txt);
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(txt);
-        return;
-      }
-    } catch {}
-    try {
-      const targetId = resolveTargetSheetId();
-      sheetTextareaRefs.current[targetId]?.focus();
-      document.execCommand('copy');
-    } catch {}
+    const targetId = resolveTargetSheetId();
+    const targetNode = sheetTextareaRefs.current[targetId] || null;
+    await writeUniversalClipboard(txt, targetNode);
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    const handleGlobalCopyOrCut = () => {
+      try {
+        const ae = document.activeElement;
+        if (ae instanceof HTMLInputElement || ae instanceof HTMLTextAreaElement) {
+          const s = ae.selectionStart ?? 0;
+          const e = ae.selectionEnd ?? 0;
+          if (e > s) {
+            const picked = ae.value.slice(s, e);
+            setInternalClipboard(picked);
+            recordTrackedClipboardText(picked);
+            return;
+          }
+        }
+        const sel = window.getSelection()?.toString() || '';
+        if (sel) {
+          setInternalClipboard(sel);
+          recordTrackedClipboardText(sel);
+        }
+      } catch {}
+    };
+
+    const handleGlobalPasteTrack = (e: ClipboardEvent) => {
+      try {
+        const pasted = e.clipboardData?.getData('text/plain');
+        if (typeof pasted === 'string' && pasted.length > 0) {
+          recordTrackedClipboardText(pasted);
+          setInternalClipboard(pasted);
+        }
+      } catch {}
+    };
+
+    const handleGlobalContextMenu = (e: MouseEvent) => {
+      // Allow Shift+Right-Click to open the browser/OS native Copy/Paste menu directly
+      if (e.shiftKey) return;
+      // Allow specialized menus (Lyrics Sheet, Rhyme Zone, DAW, Electron native) to take precedence
+      if (e.defaultPrevented) return;
+      const win = window as any;
+      if (win?.songwriterDesktop?.isDesktop) return;
+      const rawTarget = e.target as HTMLElement | null;
+      if (!rawTarget) return;
+
+      const editable =
+        rawTarget.closest('textarea, input, [contenteditable="true"]') as HTMLElement | null;
+      const isTextInput =
+        editable instanceof HTMLTextAreaElement ||
+        (editable instanceof HTMLInputElement &&
+          !['checkbox', 'radio', 'range', 'file', 'button', 'submit', 'reset', 'color'].includes(
+            (editable.type || 'text').toLowerCase()
+          ));
+      const isContentEditable = Boolean(editable && editable.isContentEditable && !isTextInput);
+
+      let selStart = 0;
+      let selEnd = 0;
+      let selectedText = '';
+      if (isTextInput && (editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement)) {
+        selStart = editable.selectionStart ?? 0;
+        selEnd = editable.selectionEnd ?? 0;
+        selectedText = selEnd > selStart ? editable.value.slice(selStart, selEnd) : '';
+      } else {
+        selectedText = window.getSelection()?.toString() || '';
+      }
+
+      if (!isTextInput && !isContentEditable && !selectedText.trim()) return;
+
+      e.preventDefault();
+      setContextMenu(null);
+      setGlobalContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        targetEl: editable || rawTarget,
+        isEditable: isTextInput || isContentEditable,
+        hasSelection: selectedText.length > 0,
+        selStart,
+        selEnd,
+        selectedText,
+      });
+    };
+
+    const closeGlobalCtx = () => setGlobalContextMenu(null);
+    const closeOnEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setGlobalContextMenu(null);
+        setQuickPasteModal(null);
+      }
+    };
+
+    document.addEventListener('copy', handleGlobalCopyOrCut, true);
+    document.addEventListener('cut', handleGlobalCopyOrCut, true);
+    document.addEventListener('paste', handleGlobalPasteTrack, true);
+    document.addEventListener('contextmenu', handleGlobalContextMenu);
+    window.addEventListener('click', closeGlobalCtx);
+    window.addEventListener('keydown', closeOnEscape);
+    window.addEventListener('scroll', closeGlobalCtx, true);
+    return () => {
+      document.removeEventListener('copy', handleGlobalCopyOrCut, true);
+      document.removeEventListener('cut', handleGlobalCopyOrCut, true);
+      document.removeEventListener('paste', handleGlobalPasteTrack, true);
+      document.removeEventListener('contextmenu', handleGlobalContextMenu);
+      window.removeEventListener('click', closeGlobalCtx);
+      window.removeEventListener('keydown', closeOnEscape);
+      window.removeEventListener('scroll', closeGlobalCtx, true);
+    };
+  }, []);
 
   const commitPreviewTitle = () => {
     const clean = (titleDraft || preview.title).trim();
@@ -7450,100 +7580,104 @@ export default function App() {
           : 'min-h-screen'
       } bg-[#0e0e10] text-zinc-50 flex flex-col`}
     >
-      {/* Compact Dark Top Bar */}
-      <header className="h-11 border-b border-zinc-800 bg-[#141417] px-4 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
-            AI Songwriter Studio
-          </span>
-          {activeTab === 'preview' && (
-            <button
-              type="button"
-              aria-expanded={setupOpen}
-              onClick={() => {
-                if (setupOpen && setupAsideRef.current) {
-                  setupScrollTopRef.current = setupAsideRef.current.scrollTop;
-                }
-                setSetupOpen((v) => !v);
-              }}
-              className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
-                setupOpen
-                  ? 'bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500'
-                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
-              }`}
-            >
-              {setupOpen ? 'Hide Setup' : 'Setup'}
-            </button>
-          )}
-          <nav className="flex items-center gap-1 overflow-x-auto">
-            {(
-              [
-                ['preview', 'Lyrics'],
-                ['studio', 'Studio'],
-                ['ai', 'AI'],
-                ['setup', 'Setup & Downloads'],
-                ['tests', 'Tests & Diagnostics'],
-                ['files', 'Source Files'],
-              ] as [MainTab, string][]
-            ).map(([id, label]) => (
+      {/* Compact Dark Top Bar — visible ONLY inside AI Studio / Antigravity / dev preview hosts */}
+      {isPreviewHost && (
+        <header className="h-11 border-b border-zinc-800 bg-[#141417] px-4 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
+              AI Songwriter Studio
+            </span>
+            {activeTab === 'preview' && (
               <button
-                key={id}
                 type="button"
-                onClick={() => setActiveTab(id)}
+                aria-expanded={setupOpen}
+                onClick={() => {
+                  if (setupOpen && setupAsideRef.current) {
+                    setupScrollTopRef.current = setupAsideRef.current.scrollTop;
+                  }
+                  setSetupOpen((v) => !v);
+                }}
                 className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
-                  activeTab === id
-                    ? 'bg-zinc-800 text-zinc-50 border border-zinc-700'
-                    : 'text-zinc-400 hover:text-zinc-200'
+                  setupOpen
+                    ? 'bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
                 }`}
               >
-                {label}
+                {setupOpen ? 'Hide Setup' : 'Setup'}
               </button>
-            ))}
-          </nav>
-        </div>
+            )}
+            <nav className="flex items-center gap-1 overflow-x-auto">
+              {(
+                [
+                  ['preview', 'Lyrics'],
+                  ['studio', 'Studio'],
+                  ['ai', 'AI'],
+                  ['setup', 'Setup & Downloads'],
+                  ['tests', 'Tests & Diagnostics'],
+                  ['files', 'Source Files'],
+                ] as [MainTab, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
+                    activeTab === id
+                      ? 'bg-zinc-800 text-zinc-50 border border-zinc-700'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </nav>
+          </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setRecentSessionsList(listRecentCloudSessions());
-              setDashboardTab('recent');
-              setDashboardOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-zinc-200 bg-[#232329] hover:bg-[#3a6ea5] border border-zinc-700 rounded-sm whitespace-nowrap cursor-pointer"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span>Sessions</span>
-          </button>
-          <a
-            href="/api/export-source-review"
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded whitespace-nowrap"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>Source Review (.txt)</span>
-          </a>
-          <a
-            href="/api/download-bundle"
-            className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-950 bg-zinc-100 hover:bg-zinc-200 rounded whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Download Bundle (.zip)</span>
-          </a>
-        </div>
-      </header>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setRecentSessionsList(listRecentCloudSessions());
+                setDashboardTab('recent');
+                setDashboardOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-zinc-200 bg-[#232329] hover:bg-[#3a6ea5] border border-zinc-700 rounded-sm whitespace-nowrap cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Sessions</span>
+            </button>
+            <a
+              href="/api/export-source-review"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded whitespace-nowrap"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Source Review (.txt)</span>
+            </a>
+            <a
+              href="/api/download-bundle"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-zinc-950 bg-zinc-100 hover:bg-zinc-200 rounded whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download Bundle (.zip)</span>
+            </a>
+          </div>
+        </header>
+      )}
 
-      {/* Honest Cloud Preview Boundary Strip */}
-      <div className="border-b border-zinc-800 bg-[#121215] px-4 py-1.5 text-xs text-zinc-400 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <span>
-          <strong className="text-zinc-200">Cloud Preview:</strong> Local Windows{' '}
-          <code className="text-zinc-300">127.0.0.1</code> backend and{' '}
-          <code className="text-zinc-300">D:\SongwriterAI</code> are disconnected here. Right-click lyrics or use the bottom{' '}
-          <code className="text-zinc-300">+ Lyricist</code> bar to preview the workflow.
-        </span>
-        <span className="font-mono tabular-nums text-[11px] text-zinc-500">
-          Target: Win 11 x64 · i7-8700 · 32 GB RAM · D:\SongwriterAI
-        </span>
-      </div>
+      {/* Honest Cloud Preview Boundary Strip — visible ONLY on Setup & Downloads, Tests & Diagnostics, or Source Files */}
+      {shouldShowCloudPreviewStrip(activeTab, isPreviewHost) && (
+        <div className="border-b border-zinc-800 bg-[#121215] px-4 py-1.5 text-xs text-zinc-400 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span>
+            <strong className="text-zinc-200">Cloud Preview:</strong> Local Windows{' '}
+            <code className="text-zinc-300">127.0.0.1</code> backend and{' '}
+            <code className="text-zinc-300">D:\SongwriterAI</code> are disconnected here. Right-click lyrics or use the bottom{' '}
+            <code className="text-zinc-300">+ Lyricist</code> bar to preview the workflow.
+          </span>
+          <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+            Target: Win 11 x64 · i7-8700 · 32 GB RAM · D:\SongwriterAI
+          </span>
+        </div>
+      )}
 
       {/* TAB 1: STUDIO PREVIEW (Suno-inspired centered lyrics + bottom Lyricist dropdown bar + right-click menu) */}
       {activeTab === 'preview' && (
@@ -7751,6 +7885,7 @@ export default function App() {
             onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
             onOpenFolderInspector={() => setFolderInspectorOpen(true)}
             onOpenDiagnostics={() => setActiveTab('tests')}
+            rhymeAlignRightPx={setupOpen && !lyricsPreviewFullscreen ? effectiveSetupWidth - 11 : null}
           />
           <div
             className={`flex-1 grid min-h-0 ${
@@ -8744,7 +8879,7 @@ export default function App() {
                     ))}
                   </div>
 
-                  {/* Sheet counter + Lock Line / Preview / Export .txt at far upper-right corner */}
+                  {/* Sheet counter + Preview / Export at far upper-right corner (Lock Line removed in normal & fullscreen) */}
                   <div className="justify-self-end flex items-center gap-2 shrink-0 flex-nowrap">
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
@@ -8759,7 +8894,7 @@ export default function App() {
                             : 'Open an additional lyrics sheet side-by-side (up to 3)'
                         }
                         aria-label="Add or restore lyrics sheet"
-                        className="w-7 h-7 rounded flex items-center justify-center border border-zinc-800 bg-[#141417] text-zinc-300 hover:text-zinc-100 hover:border-zinc-600 disabled:opacity-40 cursor-pointer shrink-0"
+                        className="w-7 h-7 rounded flex items-center justify-center border border-transparent bg-transparent text-zinc-400 enabled:hover:bg-[#202024] enabled:hover:border-zinc-600 enabled:hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-colors"
                       >
                         <SquarePen className="w-3.5 h-3.5" />
                       </button>
@@ -8773,14 +8908,6 @@ export default function App() {
 
                     <button
                       type="button"
-                      onClick={() => lockSelectedLines()}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-xs text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <Lock className="w-3 h-3" />
-                      <span>Lock Line</span>
-                    </button>
-                    <button
-                      type="button"
                       aria-pressed={lyricsPreviewFullscreen}
                       title={
                         lyricsPreviewFullscreen
@@ -8788,10 +8915,10 @@ export default function App() {
                           : 'Preview displayed lyrics sheets fullscreen'
                       }
                       onClick={() => setLyricsPreviewFullscreen((v) => !v)}
-                      className={`px-2 py-1 text-xs rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent cursor-pointer whitespace-nowrap shrink-0 ${
                         lyricsPreviewFullscreen
-                          ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
-                          : 'text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800'
+                          ? 'text-zinc-200 hover:text-zinc-500'
+                          : 'text-zinc-500 hover:text-zinc-200'
                       }`}
                     >
                       Preview
@@ -8799,7 +8926,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={openExportModal}
-                      className="px-4 py-1 text-xs font-bold rounded-full bg-[#6e6e70] border border-[#6e6e70] text-[#101012] cursor-pointer whitespace-nowrap shrink-0"
+                      className="text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent text-zinc-500 hover:text-zinc-200 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Export
                     </button>
@@ -9889,39 +10016,43 @@ export default function App() {
                   const targetSheet = sheetsRef.current.find((s) => s.id === sheetId);
                   if (!targetSheet) return;
                   const currText = targetSheet.lyricsText || '';
-                  let pasteText = '';
-                  let readOk = false;
-                  try {
-                    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-                      pasteText = await navigator.clipboard.readText();
-                      readOk = true;
-                    }
-                  } catch {
-                    readOk = false;
-                  }
-                  if ((!readOk || !pasteText) && internalClipboard) {
-                    pasteText = internalClipboard;
-                  }
-                  if (!pasteText) {
-                    const node = sheetTextareaRefs.current[sheetId];
-                    if (node) {
-                      node.focus();
-                      node.setSelectionRange(selStart, selEnd);
-                    }
+                  const applyLyricsPaste = (txt: string) => {
+                    if (!txt) return;
+                    setInternalClipboard(txt);
+                    recordTrackedClipboardText(txt);
+                    pushSheetsHistory();
+                    const updated = currText.slice(0, selStart) + txt + currText.slice(selEnd);
+                    const nextCaret = selStart + txt.length;
+                    setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, lyricsText: updated } : s)));
+                    requestAnimationFrame(() => {
+                      const node = sheetTextareaRefs.current[sheetId];
+                      if (node) {
+                        node.focus();
+                        node.setSelectionRange(nextCaret, nextCaret);
+                      }
+                    });
+                  };
+                  const clipRes = await readUniversalClipboard(internalClipboard);
+                  if ((clipRes.source === 'desktop' || clipRes.source === 'browser') && clipRes.text) {
+                    applyLyricsPaste(clipRes.text);
                     return;
                   }
-                  setInternalClipboard(pasteText);
-                  pushSheetsHistory();
-                  const updated = currText.slice(0, selStart) + pasteText + currText.slice(selEnd);
-                  const nextCaret = selStart + pasteText.length;
-                  setSheets((prev) => prev.map((s) => (s.id === sheetId ? { ...s, lyricsText: updated } : s)));
-                  requestAnimationFrame(() => {
-                    const node = sheetTextareaRefs.current[sheetId];
-                    if (node) {
-                      node.focus();
-                      node.setSelectionRange(nextCaret, nextCaret);
-                    }
-                  });
+                  if (clipRes.source === 'blocked') {
+                    setQuickPasteModal({
+                      label: `Paste into Sheet ${targetSheet.sheetNumber || ''}`.trim(),
+                      onApply: applyLyricsPaste,
+                    });
+                    return;
+                  }
+                  if (clipRes.text) {
+                    applyLyricsPaste(clipRes.text);
+                    return;
+                  }
+                  const node = sheetTextareaRefs.current[sheetId];
+                  if (node) {
+                    node.focus();
+                    node.setSelectionRange(selStart, selEnd);
+                  }
                 }}
                 className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
@@ -12799,6 +12930,198 @@ export default function App() {
       />
 
       <ShortcutsHelpModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} />
+
+      {globalContextMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          role="menu"
+          aria-label="Clipboard context menu"
+          style={{
+            left: typeof window !== 'undefined' ? Math.max(8, Math.min(globalContextMenu.x, window.innerWidth - 180)) : globalContextMenu.x,
+            top: typeof window !== 'undefined' ? Math.max(8, Math.min(globalContextMenu.y, window.innerHeight - 170)) : globalContextMenu.y,
+          }}
+          className="fixed z-[10060] min-w-[168px] bg-[#19191d] border border-zinc-700 rounded-lg p-1 shadow-2xl flex flex-col gap-0.5"
+        >
+          {globalContextMenu.isEditable && (
+            <button
+              type="button"
+              disabled={!globalContextMenu.hasSelection}
+              onClick={async () => {
+                const ctx = globalContextMenu;
+                setGlobalContextMenu(null);
+                if (!ctx.hasSelection) return;
+                setInternalClipboard(ctx.selectedText);
+                await writeUniversalClipboard(
+                  ctx.selectedText,
+                  ctx.targetEl instanceof HTMLInputElement || ctx.targetEl instanceof HTMLTextAreaElement
+                    ? ctx.targetEl
+                    : null
+                );
+                const el = ctx.targetEl;
+                if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                  const nextVal = el.value.slice(0, ctx.selStart) + el.value.slice(ctx.selEnd);
+                  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                  Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(el, nextVal);
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  requestAnimationFrame(() => {
+                    el.focus();
+                    el.setSelectionRange(ctx.selStart, ctx.selStart);
+                  });
+                } else if (el?.isContentEditable) {
+                  el.focus();
+                  try {
+                    document.execCommand('delete');
+                  } catch {}
+                }
+              }}
+              className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+            >
+              Cut
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!globalContextMenu.hasSelection}
+            onClick={async () => {
+              const ctx = globalContextMenu;
+              setGlobalContextMenu(null);
+              if (!ctx.hasSelection) return;
+              setInternalClipboard(ctx.selectedText);
+              await writeUniversalClipboard(
+                ctx.selectedText,
+                ctx.targetEl instanceof HTMLInputElement || ctx.targetEl instanceof HTMLTextAreaElement
+                  ? ctx.targetEl
+                  : null
+              );
+            }}
+            className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+          >
+            Copy
+          </button>
+          {globalContextMenu.isEditable && (
+            <button
+              type="button"
+              onClick={async () => {
+                const ctx = globalContextMenu;
+                setGlobalContextMenu(null);
+                const el = ctx.targetEl;
+                const applyToTarget = (txt: string) => {
+                  if (!txt || !el) return;
+                  setInternalClipboard(txt);
+                  recordTrackedClipboardText(txt);
+                  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                    replaceControlledInputText(el, ctx.selStart, ctx.selEnd, txt);
+                  } else if (el.isContentEditable) {
+                    el.focus();
+                    try {
+                      document.execCommand('insertText', false, txt);
+                    } catch {}
+                  }
+                };
+                const clipRes = await readUniversalClipboard(internalClipboard);
+                if ((clipRes.source === 'desktop' || clipRes.source === 'browser') && clipRes.text) {
+                  applyToTarget(clipRes.text);
+                  return;
+                }
+                if (clipRes.source === 'blocked') {
+                  setQuickPasteModal({
+                    label: 'Paste from PC / Samsung DeX / Another App',
+                    onApply: applyToTarget,
+                  });
+                  return;
+                }
+                if (clipRes.text) {
+                  applyToTarget(clipRes.text);
+                  return;
+                }
+                el?.focus();
+              }}
+              className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              Paste
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const ctx = globalContextMenu;
+              setGlobalContextMenu(null);
+              const el = ctx.targetEl;
+              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                requestAnimationFrame(() => {
+                  el.focus();
+                  try {
+                    el.setSelectionRange(0, el.value.length);
+                  } catch {}
+                });
+              } else if (el && typeof window !== 'undefined') {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+              }
+            }}
+            className="text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          >
+            Select all
+          </button>
+        </div>
+      )}
+
+      {quickPasteModal && (
+        <div
+          className="fixed inset-0 z-[10070] bg-black/65 flex items-center justify-center p-4"
+          onMouseDown={() => setQuickPasteModal(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#19191d] border border-zinc-700 rounded-xl p-4 shadow-2xl space-y-2.5"
+            onMouseDown={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={quickPasteModal.label}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-zinc-100">{quickPasteModal.label}</div>
+              <button
+                type="button"
+                onClick={() => setQuickPasteModal(null)}
+                className="text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-400 leading-snug">
+              Browser clipboard read is restricted inside this preview frame. Press <strong className="text-zinc-200">Ctrl+V</strong> or use your device&apos;s native <strong className="text-zinc-200">Paste</strong> menu below to insert the exact latest text copied from Notepad Free, Samsung DeX, or any PC app.
+            </p>
+            <textarea
+              autoFocus
+              rows={3}
+              placeholder="Press Ctrl+V or right-click -> Paste here..."
+              onPaste={(e) => {
+                const txt = e.clipboardData?.getData('text/plain') || '';
+                if (txt) {
+                  e.preventDefault();
+                  const cb = quickPasteModal.onApply;
+                  setQuickPasteModal(null);
+                  cb(txt);
+                }
+              }}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v) {
+                  const cb = quickPasteModal.onApply;
+                  setQuickPasteModal(null);
+                  cb(v);
+                }
+              }}
+              className="w-full rounded-lg border border-zinc-600 bg-[#101013] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+        </div>
+      )}
 
       <GlobalSaveToastBanner message={globalSaveToast} />
     </div>

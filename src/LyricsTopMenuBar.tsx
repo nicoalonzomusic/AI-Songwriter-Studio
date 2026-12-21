@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, RefreshCw, Search, X } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, Search, X } from 'lucide-react';
 import {
   CloudSessionRecord,
   analyzeLyricsSyllables,
@@ -94,6 +94,7 @@ export interface LyricsMenuBarProps {
   onOpenShortcutsHelp: () => void;
   onOpenFolderInspector: () => void;
   onOpenDiagnostics: () => void;
+  rhymeAlignRightPx?: number | null;
 }
 
 interface MenuItemDef {
@@ -136,9 +137,12 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
   onOpenShortcutsHelp,
   onOpenFolderInspector,
   onOpenDiagnostics,
+  rhymeAlignRightPx = null,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const rhymeInputWrapRef = useRef<HTMLDivElement | null>(null);
+  const [rhymeAlignedMinWidth, setRhymeAlignedMinWidth] = useState<number>(124);
 
   const [findQuery, setFindQuery] = useState<string>('');
   const [replaceQuery, setReplaceQuery] = useState<string>('');
@@ -203,6 +207,23 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
       window.removeEventListener('keydown', onKey);
     };
   }, [rhymeCtxMenu]);
+
+  // Expand ONLY the right edge of the Rhyme Zone input box so it stays parallel with the
+  // right edge of the rectangles directly underneath it (Song Setup sidebar inputs).
+  useLayoutEffect(() => {
+    const updateWidth = () => {
+      if (!rhymeHelperEnabled || !rhymeAlignRightPx || !rhymeInputWrapRef.current) {
+        setRhymeAlignedMinWidth(124);
+        return;
+      }
+      const rect = rhymeInputWrapRef.current.getBoundingClientRect();
+      const target = Math.floor(rhymeAlignRightPx - rect.left);
+      setRhymeAlignedMinWidth(target >= 124 ? target : 124);
+    };
+    updateWidth();
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, [rhymeHelperEnabled, rhymeAlignRightPx, syllableCounterEnabled]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -278,7 +299,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
         const data = await resp.json().catch(() => ({}));
         if (ac.signal.aborted || rhymeCurrentTargetRef.current !== key) return;
         if (!resp.ok) {
-          throw new Error(data?.error || `Rhyme Helper request failed (${resp.status})`);
+          throw new Error(data?.error || `Rhyme Zone request failed (${resp.status})`);
         }
         const incoming: RhymeHelperSuggestion[] = Array.isArray(data?.suggestions)
           ? data.suggestions
@@ -349,7 +370,9 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
         { label: 'Save As / Save Copy In...', shortcut: 'Ctrl+Shift+S', onClick: onSaveAsSession },
         { label: 'Close / Switch Session (Dashboard)', shortcut: '', onClick: () => onOpenDashboard('recent') },
         { label: '', separator: true },
-        { label: 'Export Lyrics (.txt / Custom)...', shortcut: '', onClick: onExportLyricsTxt },
+        { label: 'Folder', shortcut: '', onClick: onOpenFolderInspector },
+        { label: 'Dashboard', shortcut: '', onClick: () => onOpenDashboard('recent') },
+        { label: 'Export Lyrics (.txt/Custom)', shortcut: '', onClick: onExportLyricsTxt },
         { label: 'Export Lyrics (.pdf)', shortcut: '', onClick: onExportLyricsPdf },
       ],
     },
@@ -375,7 +398,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
       items: [
         { label: `Real-Time Auto-Save (${autoSaveEnabled ? 'ON' : 'OFF'})`, shortcut: '', onClick: onToggleAutoSave },
         { label: `Syllable Counter (${syllableCounterEnabled ? 'ON' : 'OFF'})`, shortcut: '', onClick: onToggleSyllableCounter },
-        { label: `Rhyme Helper (${rhymeHelperEnabled ? 'ON' : 'OFF'})`, shortcut: '', onClick: onToggleRhymeHelper },
+        { label: `Rhyme Zone (${rhymeHelperEnabled ? 'ON' : 'OFF'})`, shortcut: '', onClick: onToggleRhymeHelper },
         { label: `Spellcheck Underlines (${spellCheckEnabled ? 'ON' : 'OFF'})`, shortcut: '', onClick: onToggleSpellCheck },
         { label: '', separator: true },
         {
@@ -424,16 +447,17 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
       {/* Always-Visible Lyrics Top Menu Bar */}
       <div
         ref={barRef}
-        className="h-7 px-3 flex items-center justify-between gap-2 border-b"
+        className="h-10 pt-1.5 pb-2 px-3 flex items-center justify-start border-b border-t"
         style={{
           position: 'relative',
           zIndex: 9999,
           overflow: 'visible',
-          background: '#202024',
-          borderColor: '#3a3a40',
+          background: '#0e0e10',
+          borderTopColor: '#27272a',
+          borderBottomColor: '#3a3a40',
         }}
       >
-        <div className="flex items-center gap-0.5" style={{ overflow: 'visible' }}>
+        <div className="flex items-center justify-start gap-1" style={{ overflow: 'visible' }}>
           {menus.map((menu) => (
             <div
               key={menu.id}
@@ -453,7 +477,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                 className={`px-2.5 py-0.5 text-[11px] font-medium rounded-sm cursor-pointer ${
                   openMenu === menu.id
                     ? 'bg-[#3a6ea5] text-white'
-                    : 'text-[#e6e7eb] hover:bg-[#333338]'
+                    : 'text-[#e6e7eb] hover:bg-[#202024]'
                 }`}
               >
                 {menu.label}
@@ -495,33 +519,17 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-2 min-w-0 text-[11px]">
-          <span
-            className="font-mono truncate max-w-[360px]"
-            style={{ color: isBlank ? '#fbbf24' : '#a1a1aa' }}
-            title={isBlank ? 'Untitled (Unsaved scratch session)' : activeRecord.folderPath}
-          >
-            {isBlank
-              ? 'Blank Session (Unsaved)'
-              : `${activeRecord.sessionName} \u2014 ${activeRecord.folderPath}`}
-          </span>
-          <button
-            type="button"
-            onClick={onOpenFolderInspector}
-            title="Inspect Current Session Folder"
-            className="px-2 py-0.5 rounded-sm border border-[#444444] bg-[#2b2b2b] hover:bg-[#3a6ea5] hover:text-white text-zinc-300 flex items-center gap-1 cursor-pointer shrink-0"
-          >
-            <FolderOpen className="w-3 h-3" />
-            <span>Folder</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onOpenDashboard('recent')}
-            className="px-2 py-0.5 rounded-sm border border-[#444444] bg-[#2b2b2b] hover:bg-[#3a6ea5] hover:text-white text-zinc-200 cursor-pointer shrink-0"
-          >
-            Dashboard
-          </button>
-        </div>
+        {!isBlank && (
+          <div className="hidden md:flex items-center min-w-0 text-[11px] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
+            <span
+              className="font-mono truncate max-w-[300px]"
+              style={{ color: '#a1a1aa' }}
+              title={activeRecord.folderPath}
+            >
+              {`${activeRecord.sessionName} \u2014 ${activeRecord.folderPath}`}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Optional Find & Replace Bar */}
@@ -611,12 +619,13 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                   y: Math.min(e.clientY, window.innerHeight - 100),
                 });
               }}
-              title="Right-click to toggle syllable counts"
+              title="Right-click for Rhyme Zone options"
             >
-              <span className="font-semibold text-zinc-300 shrink-0">Rhyme Helper:</span>
+              <span className="text-xs font-semibold text-zinc-300 shrink-0">Rhyme Zone:</span>
               <div
+                ref={rhymeInputWrapRef}
                 className="relative inline-flex items-center rounded-sm border border-[#444444] focus-within:border-[#3a6ea5] bg-[#101013] max-w-full"
-                style={{ minWidth: '124px' }}
+                style={{ minWidth: `${rhymeAlignedMinWidth}px` }}
               >
                 <span
                   aria-hidden="true"
@@ -712,7 +721,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
         <div
           ref={rhymeCtxMenuRef}
           role="menu"
-          aria-label="Rhyme Helper syllable options"
+          aria-label="Rhyme Zone syllable options"
           className="fixed min-w-[248px] py-1 rounded-sm shadow-2xl border"
           style={{
             left: `${rhymeCtxMenu.x}px`,
@@ -747,6 +756,18 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           >
             <span>Show syllables for generated rhymes</span>
             <span className="font-mono text-[10px]">{showGeneratedSyllables ? 'ON' : 'OFF'}</span>
+          </button>
+          <div className="my-1 border-t border-[#3d3d42]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRhymeCtxMenu(null);
+              onToggleRhymeHelper();
+            }}
+            className="w-full px-3 py-1.5 text-left text-[11px] text-[#e6e7eb] hover:bg-[#3a6ea5] hover:text-white flex items-center justify-between gap-3 cursor-pointer"
+          >
+            <span>Hide Rhyme Zone</span>
           </button>
         </div>
       )}
