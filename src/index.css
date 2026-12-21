@@ -85,7 +85,8 @@ button:not(:disabled):not(.no-btn-box-hover):not(.text-only-hover-btn):hover,
     color 120ms ease;
 }
 
-.studio-hover-box:hover {
+.studio-hover-box:hover,
+.studio-hover-box:focus-within {
   filter: brightness(1.16);
   box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
 }

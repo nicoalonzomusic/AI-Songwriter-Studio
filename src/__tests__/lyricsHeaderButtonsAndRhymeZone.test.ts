@@ -73,20 +73,25 @@ async function run() {
   assert.ok(winCss.includes('.ref-lyrics-btn:hover:not(:disabled)') && winCss.includes('.ref-lyrics-btn:disabled'), 'Windows Add Sheet icon must only highlight on hover when enabled');
   console.log('✓ 3. Lock Line removed & Sheet icon/counter unhighlighted until enabled hover');
 
-  // 4. Preview & Export buttons: transparent text-only (no gray fill, no hover box-shadow), text-only hover color shifts
-  assert.ok(indexCss.includes('.text-only-hover-btn') && indexCss.includes(':not(.text-only-hover-btn)'), 'index.css must exclude .text-only-hover-btn from global hover box-shadow and keep background transparent');
-  assert.ok(appTsx.includes('text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent cursor-pointer whitespace-nowrap shrink-0'), 'Preview button must be transparent text-only');
+  // 4. Preview & Export buttons: transparent at rest, highlight like + [Verse] on hover (hover:bg-zinc-800 + global box-shadow), exact text color shifts
+  assert.ok(appTsx.includes('px-2 py-1 text-xs font-normal hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0'), 'Preview button must highlight like +[Verse] on hover');
   assert.ok(appTsx.includes("'text-zinc-200 hover:text-zinc-500'") && appTsx.includes("'text-zinc-500 hover:text-zinc-200'"), 'Preview button must flip text color cleanly between normal (dark->light) and fullscreen (light->dark)');
-  assert.ok(appTsx.includes('text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent text-zinc-500 hover:text-zinc-200 cursor-pointer whitespace-nowrap shrink-0'), 'Export button must match transparent text-only Preview button style');
+  assert.ok(appTsx.includes('px-2 py-1 text-xs font-normal text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0'), 'Export button must match Preview hover highlight & text shift');
   const exportBtnSlice = appTsx.slice(appTsx.indexOf('onClick={openExportModal}'), appTsx.indexOf('onClick={openExportModal}') + 200);
-  assert.ok(!exportBtnSlice.includes('bg-[#6e6e70]') && !exportBtnSlice.includes('bg-zinc-800'), 'Header Export button must have NO gray background fill');
+  assert.ok(!exportBtnSlice.includes('bg-[#6e6e70]') && !/(?:^|["'\s])bg-zinc-800(?:\s|["']|$)/.test(exportBtnSlice), 'Header Export button must have NO resting gray background fill');
 
   assert.ok(winHtml.includes('class="btn btn-ghost btn-compact lyric-export-btn"'), 'Windows Export button must use lyric-export-btn class');
-  assert.ok(winCss.includes('background: transparent;\n  border: 0;\n  box-shadow: none;\n  border-radius: 4px;\n  color: #71717a;'), 'Windows Preview & Export CSS must be transparent text-only');
-  assert.ok(winCss.includes('.lyric-preview-btn.is-active:hover:not(:disabled)') && winCss.includes('color: #71717a;\n  background: transparent;'), 'Windows active Preview hover must dim text to darker gray with no background fill');
-  console.log('✓ 4. Preview & Export buttons styled as transparent text-only with exact hover/fullscreen text transitions');
+  assert.ok(winCss.includes('background: transparent;\n  border: 0;\n  box-shadow: none;\n  border-radius: 4px;\n  color: #71717a;'), 'Windows Preview & Export CSS must be transparent at rest');
+  assert.ok(winCss.includes('.lyric-preview-btn.is-active:hover:not(:disabled)') && winCss.includes('color: #71717a;\n  background: var(--panel-alt);'), 'Windows active Preview hover must dim text and highlight like +[Verse]');
+  console.log('✓ 4. Preview & Export buttons match +[Verse] hover highlight with exact normal/fullscreen text shifts');
 
-  // 5. Rhyme Zone: larger label matching Setup, right-edge alignment, right-click "Hide Rhyme Zone"
+  // 5. Rhyme Zone: blended #0e0e10 strip, outline/hover/focus identical to Song Setup Song title, larger label matching Setup, right-edge alignment, right-click Hide
+  assert.ok(menuBarTsx.includes("style={{ background: '#0e0e10', borderColor: '#2f2f36' }}"), 'React Rhyme Zone/Syllable strip div must blend with #0e0e10 upper header');
+  assert.ok(winCss.includes('.syllable-rhyme-strip') && winCss.includes('padding: 6px 14px;\n  background: var(--bg);'), 'Windows .syllable-rhyme-strip must blend with var(--bg)');
+  assert.ok(menuBarTsx.includes('studio-hover-box transition relative inline-flex items-center rounded border border-zinc-800 bg-[#0e0e10] max-w-full'), 'React Rhyme Zone input must match Song Setup Song title outline & fill');
+  assert.ok(indexCss.includes('.studio-hover-box:hover,\n.studio-hover-box:focus-within'), 'index.css must highlight .studio-hover-box identically on hover and focus-within');
+  assert.ok(appTsx.includes('placeholder="Song title"') && appTsx.includes('studio-hover-box transition w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none'), 'Song title input must share exact focus/outline match with Rhyme Zone');
+  assert.ok(winCss.includes('.rhyme-input-wrap:hover,\n.rhyme-input-wrap:focus-within'), 'Windows .rhyme-input-wrap must match Song title hover and focus-within highlight');
   assert.ok(menuBarTsx.includes('<span className="text-xs font-semibold text-zinc-300 shrink-0">Rhyme Zone:</span>'), 'React Rhyme Zone: label must be text-xs font-semibold matching Setup');
   assert.ok(winCss.includes('#rhymeStripBox .strip-label {\n  font-size: 12px;\n  font-weight: 600;'), 'Windows Rhyme Zone: label must be 12px font-weight 600 matching .group-title Setup');
   assert.ok(menuBarTsx.includes('rhymeAlignRightPx?: number | null;') && menuBarTsx.includes('rhymeInputWrapRef.current.getBoundingClientRect()'), 'React Rhyme Zone must expand right side only to stay parallel with underlying rectangles');
@@ -95,7 +100,7 @@ async function run() {
 
   assert.ok(winDash.includes('hideBtn.textContent = "Hide Rhyme Zone"') && winDash.includes('sessState.rhymeHelper = false;'), 'Windows Rhyme Zone right-click menu must include Hide Rhyme Zone mirroring Options toggle');
   assert.ok(winDash.includes('alignRhymeInputRightEdge') && winDash.includes('pRect.right - 11'), 'Windows Rhyme Zone must expand right side only to align with panelSetup rectangles');
-  console.log('✓ 5. Rhyme Zone label enlarged, right-edge aligned & right-click Hide Rhyme Zone verified');
+  console.log('✓ 5. Rhyme Zone strip blended #0e0e10, matched Song Title outline/hover/focus, label enlarged & right-click Hide verified');
 
   // 5b. AI Workspace text bar soft white glow on hover & focus-within
   assert.ok(aiWsTsx.includes('ai-composer-glow bg-[#141417]'), 'React AI Workspace composer must apply .ai-composer-glow');

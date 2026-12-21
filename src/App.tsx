@@ -7953,7 +7953,7 @@ export default function App() {
                           e.currentTarget.blur();
                         }
                       }}
-                      className="studio-hover-box transition w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500"
+                      className="studio-hover-box transition w-full bg-[#0e0e10] border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none"
                     />
                   )}
                 </div>
@@ -8915,7 +8915,7 @@ export default function App() {
                           : 'Preview displayed lyrics sheets fullscreen'
                       }
                       onClick={() => setLyricsPreviewFullscreen((v) => !v)}
-                      className={`text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`px-2 py-1 text-xs font-normal hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0 ${
                         lyricsPreviewFullscreen
                           ? 'text-zinc-200 hover:text-zinc-500'
                           : 'text-zinc-500 hover:text-zinc-200'
@@ -8926,7 +8926,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={openExportModal}
-                      className="text-only-hover-btn px-2 py-1 text-xs font-normal bg-transparent text-zinc-500 hover:text-zinc-200 cursor-pointer whitespace-nowrap shrink-0"
+                      className="px-2 py-1 text-xs font-normal text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Export
                     </button>

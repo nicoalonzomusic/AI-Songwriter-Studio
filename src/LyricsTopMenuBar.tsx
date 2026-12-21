@@ -589,7 +589,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
       {(syllableCounterEnabled || rhymeHelperEnabled) && (
         <div
           className="px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-3 text-[11px]"
-          style={{ background: '#16161a', borderColor: '#2f2f36' }}
+          style={{ background: '#0e0e10', borderColor: '#2f2f36' }}
         >
           {syllableCounterEnabled && syllableSummary && (
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -624,7 +624,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
               <span className="text-xs font-semibold text-zinc-300 shrink-0">Rhyme Zone:</span>
               <div
                 ref={rhymeInputWrapRef}
-                className="relative inline-flex items-center rounded-sm border border-[#444444] focus-within:border-[#3a6ea5] bg-[#101013] max-w-full"
+                className="studio-hover-box transition relative inline-flex items-center rounded border border-zinc-800 bg-[#0e0e10] max-w-full"
                 style={{ minWidth: `${rhymeAlignedMinWidth}px` }}
               >
                 <span
