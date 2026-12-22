@@ -105,9 +105,9 @@ function testLyricistModalUiContracts() {
 }
 
 function testFileDetectionAndCounter() {
-  assert.equal(formatPersonalityCharCount(''), '0 chars');
-  assert.equal(formatPersonalityCharCount('a'), '1 char');
-  assert.equal(formatPersonalityCharCount('x'.repeat(2500)), '2,500 chars');
+  assert.equal(formatPersonalityCharCount(''), '0 characters');
+  assert.equal(formatPersonalityCharCount('a'), '1 characters');
+  assert.equal(formatPersonalityCharCount('x'.repeat(2500)), '2,500 characters');
 
   assert.equal(isAnyAudioFile({ name: 'demo.flac', type: '' }), true);
   assert.equal(isAnyAudioFile({ name: 'take.opus', type: 'audio/ogg' }), true);
@@ -254,39 +254,94 @@ async function testBundleRoundTripAndMultimodalContext() {
 }
 
 function testRefinedProfileAndActiveChipContracts() {
-  // Exact labels
+  // Exact labels — "Lyricist Profile" heading removed from form view
   assert.ok(!appSrc.includes('Edit Lyricist Profile'), 'Must never display Edit Lyricist Profile');
-  assert.ok(appSrc.includes('>Lyricist Profile</h2>'), 'Form heading must always read Lyricist Profile');
+  assert.ok(!appSrc.includes('>Lyricist Profile</h2>'), 'Form heading Lyricist Profile must be removed');
   assert.ok(!appSrc.includes('Profile media &amp; references'), 'Old Profile media & references text must be removed');
   assert.ok(appSrc.includes('>Media &amp; References</span>'), 'Must display Media & References');
   assert.ok(!appSrc.includes('Lyricist Profile Media'), 'Old Lyricist Profile Media heading must be removed');
-  assert.ok(appSrc.includes('>Lyricist Media</h2>'), 'Browse heading must always read Lyricist Media');
+  assert.ok(!appSrc.includes('>Lyricist Media</h2>'), 'Old Lyricist Media heading must be removed');
+  assert.ok(appSrc.includes('>Media &amp; References</h2>'), 'Browse heading must read Media & References');
   assert.ok(!appSrc.includes('draftLyricistRefs.length}L ·'), '0L · 0A · 0I · 0V badge must be removed');
 
   // Windows parity labels
-  assert.ok(winIndexHtml.includes('>Lyricist Profile</h2>'), 'Windows heading must read Lyricist Profile');
+  assert.ok(!winIndexHtml.includes('>Lyricist Profile</h2>'), 'Windows heading Lyricist Profile must be removed');
   assert.ok(winIndexHtml.includes('>Media &amp; References</span>'), 'Windows label must read Media & References');
-  assert.ok(winIndexHtml.includes('>Lyricist Media</h2>'), 'Windows browse heading must read Lyricist Media');
+  assert.ok(winIndexHtml.includes('>Media &amp; References</h2>'), 'Windows browse heading must read Media & References');
   assert.ok(!winIndexHtml.includes('id="lyricistRefsCount"'), 'Windows right-side count badge must be removed');
 
-  // Active Lyricist chip refinements
+  // Active Lyricist chip refinements & zero hover description text on chip/x
   assert.ok(appSrc.includes('text-only-hover-btn font-bold text-zinc-50 group-hover:text-white'), 'Name button must not outline in a rectangle on hover');
   assert.ok(appSrc.includes('w-3.5 h-3.5 p-0 rounded-full border border-zinc-700 bg-[#141417]'), 'Active Lyricist x button must be smaller (w-3.5 h-3.5)');
   assert.ok(appSrc.includes('<X className="w-2.5 h-2.5 block" strokeWidth={2.5} />'), 'Active Lyricist x button must use centered SVG X icon');
   assert.ok(appSrc.includes('{chipAvatarUrl && ('), 'Active Lyricist chip must show avatar ONLY when uploaded');
+  assert.ok(!appSrc.includes('title="Remove from active context (keeps saved in library)"'), 'Active Lyricist chip x button must have no hover tooltip');
+  const activeBarStart = appSrc.indexOf('aria-label="Active Lyricists in AI context"');
+  const activeBarEnd = appSrc.indexOf('{(() => {', activeBarStart);
+  const activeBarSlice = appSrc.slice(activeBarStart, activeBarEnd);
+  assert.ok(!activeBarSlice.includes('title='), 'No description tooltip may exist anywhere inside Active Lyricist(s) bar');
 
-  // Centered big zoomable profile picture + borderless name + fullscreen circle crop
+  // List close X half-size, form close X z-20 & matching < highlight, Create + circle matching X highlight, Applied without x
+  assert.ok(appSrc.includes("? 'absolute z-20 top-4 right-4 w-[18px] h-[18px] p-0 leading-none rounded-full border border-zinc-600 text-zinc-200 hover:text-white hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer transition-colors'"), 'List close X must be half size (18x18)');
+  assert.ok(appSrc.includes(": 'absolute z-20 top-[22px] right-[22px] w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors'"), 'Form close X must stay above form header & match < back button hover highlight');
+  assert.ok(appSrc.includes('lyricist-create-plus-circle w-[30px] h-[30px] shrink-0 rounded-full border border-zinc-600 text-zinc-200'), 'Create a Lyricist + circle must shrink proportionally (30px)');
+  assert.ok(appSrc.includes('<Plus className="w-[14px] h-[14px] block shrink-0" />'), 'Create a Lyricist + icon must shrink proportionally to keep circle-to-plus ratio');
+  const indexCssSrc = fs.readFileSync(path.join(ROOT, 'src/index.css'), 'utf8');
+  assert.ok(indexCssSrc.includes('.group:hover .lyricist-create-plus-circle') && !indexCssSrc.includes('background-color: #27272a'), '+ circle hover must stay orange-transparent without turning gray');
+  assert.ok(appSrc.includes("{isApplied ? 'Applied' : 'Apply'}"), 'Applied button must display Applied without x');
+  assert.ok(!appSrc.includes('Applied ×'), 'Applied × suffix must be removed across React & Windows UI');
+  assert.ok(!winAppJs.includes('Applied ×'), 'Windows Applied × suffix must be removed');
+
+  // Centered larger zoomable profile picture + larger borderless name + no hover description text + fullscreen circle crop
   assert.ok(appSrc.includes('ref={avatarFormStageRef}'), 'Form avatar must support wheel zoom/drag/arrow pan');
-  assert.ok(appSrc.includes('w-28 h-28 rounded-full'), 'Form avatar must be much bigger centered circle');
-  assert.ok(appSrc.includes('text-center text-[16px] font-bold text-zinc-50 placeholder-zinc-500'), 'Name input must be borderless centered same size as Lyricist Profile');
+  assert.ok(appSrc.includes('w-32 h-32 rounded-full'), 'Form avatar must be slightly bigger (w-32 h-32)');
+  const formAvatarStart = appSrc.indexOf('ref={avatarFormStageRef}');
+  const formAvatarEnd = appSrc.indexOf('id="previewLyricistName"');
+  const formAvatarSlice = appSrc.slice(formAvatarStart, formAvatarEnd);
+  assert.ok(!formAvatarSlice.includes('title='), 'Form avatar must have no hover tooltip');
+  assert.ok(appSrc.includes('text-center text-[19px] font-bold text-zinc-50 placeholder-zinc-500'), 'Name input must be borderless centered and slightly bigger (19px)');
   assert.ok(appSrc.includes('ref={avatarFullStageRef}'), 'Fullscreen circle crop viewer must support wheel zoom/drag/arrow pan');
-  assert.ok(appSrc.includes('w-[min(68vh,78vw)] h-[min(68vh,78vw)]'), 'Fullscreen circle crop viewer must be large detailed circle');
+  assert.ok(appSrc.includes('w-[min(50vh,60vw)] h-[min(50vh,60vw)]'), 'Fullscreen circle crop viewer must be somewhat smaller (50vh/60vw)');
+  const fullAvatarStart = appSrc.indexOf('ref={avatarFullStageRef}');
+  const fullAvatarEnd = appSrc.indexOf('{viewerUrl ? (', fullAvatarStart);
+  const fullAvatarSlice = appSrc.slice(fullAvatarStart, fullAvatarEnd);
+  assert.ok(!fullAvatarSlice.includes('title='), 'Fullscreen avatar preview must have no hover tooltip');
+  assert.ok(fullAvatarSlice.includes('if (!viewerUrl) {\n                          lyricistAvatarInputRef.current?.click();'), 'Clicking empty fullscreen avatar circle must trigger Upload Image file picker');
+  assert.ok(!appSrc.includes('Click Upload Picture below to add a profile picture'), 'Empty fullscreen avatar preview must have no hover tooltip');
+  assert.ok(appSrc.includes("{avatarViewerTarget.avatar ? 'Change Image' : 'Upload Image'}"), 'Buttons must read Change Image / Upload Image');
+  assert.ok(!appSrc.includes("'Upload Picture'") && !appSrc.includes("'Change Picture'"), 'Old Upload/Change Picture labels must be removed');
+  assert.ok(appSrc.includes("avatarViewerTarget.avatar ? 'grid grid-cols-2 gap-2.5' : 'flex items-center'"), 'Change Image and Remove must be equal size in a 2-column grid');
+  assert.ok(appSrc.includes("(avatarViewerTarget.isDraft ? lyricistNameDraft.trim() : avatarViewerTarget.name.trim()) ||"), 'Fullscreen preview must show entered Name and fall back to Lyricist only when blank');
+  assert.ok(appSrc.includes("avatarViewerTarget ? 'invisible pointer-events-none' : ''"), 'Underlying Lyricist modal card must be hidden during fullscreen preview so nothing bleeds through');
+  assert.ok(appSrc.includes("avatarViewerOpenRef.current && avatarViewerHasImageRef.current"), 'Pressing Enter after uploading an image must lock changes in and close fullscreen preview');
+  assert.ok(appSrc.includes('data-avatar-action="reset"') && !appSrc.includes('>Reset Crop<') && !appSrc.includes('Reset Crop'), 'Reset Crop button must be renamed Reset');
+  assert.ok(appSrc.includes('h-7 px-3 leading-none rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 inline-flex items-center justify-center cursor-pointer'), 'Reset button text must be directly centered inside button');
+  assert.ok(appSrc.includes("'w-full h-10 rounded-full border border-zinc-700 bg-[#222228] text-zinc-200 hover:border-zinc-400 hover:text-white text-xs font-semibold inline-flex items-center justify-center cursor-pointer transition-colors'"), 'Change Image must share exact gray base styling with Remove and only highlight on hover');
 
-  // Add or write new lyrics chooser + editable title + no standalone Upload .txt button
+  // Centered < back button SVG inside Lyricist modal circles
+  assert.ok(appSrc.includes('<ChevronLeft className="w-4 h-4 block shrink-0" />'), 'Back button ChevronLeft must be block shrink-0 for exact centering');
+  assert.ok(!winIndexHtml.includes('&lsaquo;'), 'Windows back buttons must use SVG chevron instead of off-center HTML entity');
+
+  // Add or write new lyrics chooser + editable title + Song title placeholder + no standalone Upload .txt button
   assert.ok(appSrc.includes('<span>Upload .txt file(s)</span>'), 'Upload .txt file(s) option must live inside Add or write new lyrics chooser');
   assert.ok(!appSrc.includes('Upload .txt\n'), 'Standalone bottom Upload .txt button must be removed');
   assert.ok(appSrc.includes('key="add-lyrics-title-input"'), 'Add lyrics view must provide editable song title input');
-  console.log('PASS: Active Lyricist chip, big zoomable circle crop, exact labels, chooser, and editable titles');
+  assert.ok(appSrc.includes('placeholder="Song title"'), 'Add lyrics title placeholder must read Song title');
+  assert.ok(!appSrc.includes('placeholder="Title (song title)"'), 'Old Title (song title) placeholder must be removed');
+
+  // Empty fullscreen circle keeps border-2 outline & dark fill without .no-btn-box-hover stripping it
+  assert.ok(appSrc.includes('avatar-circle-stage relative aspect-square w-[min(50vh,60vw)] h-[min(50vh,60vw)]'), 'Fullscreen avatar circle must use avatar-circle-stage so border-2 outline displays when empty');
+  assert.ok(!fullAvatarSlice.includes('no-btn-box-hover'), 'Fullscreen avatar circle must not use no-btn-box-hover (which strips border and background)');
+
+  // Layering above File/Edit/Options/Setup/Help + Rhyme Zone bars (zIndex: 9999/10000) & updated placeholders/counter
+  assert.ok(appSrc.includes('className="fixed inset-0 z-[10020] bg-black/75 flex items-center justify-center p-3"'), 'Lyricist modal must render above top menu & Rhyme Zone bars');
+  assert.ok(appSrc.includes('className="fixed inset-0 z-[10030] bg-black flex flex-col items-center justify-between px-6 py-6 sm:py-9"'), 'Fullscreen profile picture preview must separate header upward and buttons downward with breathing room');
+  assert.ok(appSrc.includes('placeholder="Name"'), 'Name input placeholder must read Name');
+  assert.ok(appSrc.includes('placeholder="Describe how this Lyricist thinks, speaks, writes etc..."'), 'Personality textarea placeholder must match exact wording');
+  assert.ok(winIndexHtml.includes('placeholder="Name"'), 'Windows Name input placeholder must read Name');
+  assert.ok(winIndexHtml.includes('placeholder="Describe how this Lyricist thinks, speaks, writes etc..."'), 'Windows Personality placeholder must match exact wording');
+  assert.ok(winIndexHtml.includes('>0 characters</span>'), 'Windows default counter must read 0 characters');
+  console.log('PASS: Active Lyricist no tooltips, fixed form X highlight/exit, half-size list X, + circle hover match, Applied without x, Enter lock on fullscreen preview, Reset, opaque backdrop, gray Change Image, restored empty circle outline & breathing room');
 }
 
 (async () => {

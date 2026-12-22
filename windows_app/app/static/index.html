@@ -987,15 +987,14 @@
       <!-- VIEW 2: CREATE / EDIT LYRICIST (EXACT MATCH TO SCREENSHOT) -->
       <div id="lyricistFormView" class="lyricist-view hidden">
         <div class="lyricist-form-head">
-          <button id="btnLyricistBack" class="lyricist-back-icon-btn" type="button" aria-label="Back">&lsaquo;</button>
-          <h2 id="lyricistFormTitle" class="lyricist-form-title">Lyricist Profile</h2>
+          <button id="btnLyricistBack" class="lyricist-back-icon-btn" type="button" aria-label="Back"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
           <span class="lyricist-form-spacer"></span>
         </div>
         <p class="lyricist-form-subtitle">Save a lyrics persona to guide how AI writes.</p>
 
         <div class="lyricist-field-block">
           <label for="inputLyricistName" class="lyricist-field-label">Name</label>
-          <input id="inputLyricistName" class="lyricist-name-input" type="text" maxlength="80" placeholder="Name your Lyricist" />
+          <input id="inputLyricistName" class="lyricist-name-input" type="text" maxlength="80" placeholder="Name" />
         </div>
 
         <div class="lyricist-field-block">
@@ -1004,7 +1003,7 @@
               <label for="inputLyricistPersonality" class="lyricist-field-label">Personality</label>
               <button id="btnPersonalityHelp" class="lyricist-help-btn" type="button" title="Personality tips" aria-label="Personality help">?</button>
             </span>
-            <span id="personalityCharCount" class="lyricist-char-count tabular-nums">0 chars</span>
+            <span id="personalityCharCount" class="lyricist-char-count tabular-nums">0 characters</span>
           </div>
           <div id="personalityHelpBox" class="lyricist-help-box hidden">
             Describe themes, tone, imagery rules, perspective, gender, age, style, and references (unlimited length).
@@ -1013,7 +1012,7 @@
             id="inputLyricistPersonality"
             class="lyricist-personality-input"
             rows="4"
-            placeholder="Describe how this Lyricist should write, including themes, tone, references and rules"
+            placeholder="Describe how this Lyricist thinks, speaks, writes etc..."
           ></textarea>
         </div>
 
@@ -1042,8 +1041,8 @@
       <!-- VIEW 3: REFERENCE LYRICS & SONGS (MATCHES SUNO BROWSE SCREENSHOT) -->
       <div id="lyricistBrowseView" class="lyricist-view hidden">
         <div class="lyricist-form-head">
-          <button id="btnBrowseBack" class="lyricist-back-icon-btn" type="button" aria-label="Back to Create a Lyricist">&lsaquo;</button>
-          <h2 class="lyricist-form-title">Lyricist Media</h2>
+          <button id="btnBrowseBack" class="lyricist-back-icon-btn" type="button" aria-label="Back to Create a Lyricist"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
+          <h2 class="lyricist-form-title">Media &amp; References</h2>
           <span class="lyricist-form-spacer"></span>
         </div>
 
@@ -1083,7 +1082,7 @@
       <!-- VIEW 4: ADD LYRICS COMPOSER (MATCHES UPLOADED ADD LYRICS SCREENSHOT) -->
       <div id="lyricistNewLyricsView" class="lyricist-view hidden">
         <div class="lyricist-form-head">
-          <button id="btnNewLyricsBack" class="lyricist-back-icon-btn" type="button" aria-label="Back">&lsaquo;</button>
+          <button id="btnNewLyricsBack" class="lyricist-back-icon-btn" type="button" aria-label="Back"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
           <h2 id="newLyricsViewTitle" class="lyricist-form-title">Add lyrics</h2>
           <span class="lyricist-form-spacer"></span>
         </div>

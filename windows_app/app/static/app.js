@@ -3446,7 +3446,6 @@
       const fullPersonality = String(lyr.personality || lyr.styleNotes || lyr.voiceProfile || "").trim();
       const chip = document.createElement("span");
       chip.className = "header-lyricist-chip";
-      chip.title = fullPersonality ? `${lyr.name}: ${fullPersonality}` : `${lyr.name}`;
 
       const nameSpan = document.createElement("span");
       nameSpan.className = "header-lyricist-name";
@@ -3464,7 +3463,6 @@
       rmBtn.type = "button";
       rmBtn.className = "header-lyricist-remove";
       rmBtn.textContent = "×";
-      rmBtn.title = "Remove from active context (keeps saved in library)";
       rmBtn.setAttribute("aria-label", `Remove ${lyr.name || "Lyricist"} from active context`);
       rmBtn.addEventListener("click", () => unapplyLyricistFromContext(lyr.id));
 
@@ -3592,7 +3590,7 @@
 
     const persVal = persInput ? String(persInput.value || "") : "";
     if (countEl) {
-      countEl.textContent = `${persVal.length.toLocaleString()} ${persVal.length === 1 ? "char" : "chars"}`;
+      countEl.textContent = `${persVal.length.toLocaleString()} characters`;
     }
 
     const refs = state.draftLyricistRefs || [];
@@ -4101,9 +4099,6 @@
       state.browseCandidates = [];
       state.editingDraftRefIndex = null;
       state.editingRefTarget = null;
-      if (el("lyricistFormTitle")) {
-        el("lyricistFormTitle").textContent = "Lyricist Profile";
-      }
       if (el("btnSaveLyricist")) {
         el("btnSaveLyricist").textContent = editItem ? "Save Lyricist" : "Create Lyricist";
       }
@@ -4291,7 +4286,7 @@
       const btnApply = document.createElement("button");
       btnApply.type = "button";
       btnApply.className = `btn btn-compact ${isApplied ? "btn-primary" : "btn-secondary"}`;
-      btnApply.textContent = isApplied ? "Applied ×" : "Apply";
+      btnApply.textContent = isApplied ? "Applied" : "Apply";
       btnApply.addEventListener("click", () => toggleApplyLyricist(lyr.id));
 
       const btnEdit = document.createElement("button");

@@ -1854,6 +1854,8 @@ export default function App() {
     isDraft: boolean;
   } | null>(null);
   const [isDraggingAvatar, setIsDraggingAvatar] = useState<boolean>(false);
+  const avatarViewerOpenRef = useRef<boolean>(false);
+  const avatarViewerHasImageRef = useRef<boolean>(false);
   const avatarFormStageRef = useRef<HTMLDivElement | null>(null);
   const avatarFullStageRef = useRef<HTMLDivElement | null>(null);
   const avatarHoverTargetRef = useRef<'form' | 'full' | null>(null);
@@ -3769,6 +3771,13 @@ export default function App() {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (avatarViewerOpenRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          avatarHoverTargetRef.current = null;
+          setAvatarViewerTarget(null);
+          return;
+        }
         if (editingMarkerId) {
           setEditingMarkerId(null);
           return;
@@ -3801,6 +3810,19 @@ export default function App() {
         setArtworkModalOpen(false);
         closePreviewModalRef.current();
         return;
+      }
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        if (avatarViewerOpenRef.current && avatarViewerHasImageRef.current) {
+          const active = document.activeElement as HTMLElement | null;
+          const actionKind = active?.getAttribute('data-avatar-action');
+          if (actionKind !== 'reset' && actionKind !== 'remove') {
+            e.preventDefault();
+            e.stopPropagation();
+            avatarHoverTargetRef.current = null;
+            setAvatarViewerTarget(null);
+            return;
+          }
+        }
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lowerKey = String(e.key || '').toLowerCase();
@@ -5625,6 +5647,8 @@ export default function App() {
   };
 
   const activeAvatarObj = avatarViewerTarget ? avatarViewerTarget.avatar : draftLyricistAvatar;
+  avatarViewerOpenRef.current = Boolean(avatarViewerTarget);
+  avatarViewerHasImageRef.current = Boolean(avatarViewerTarget && getLyricistAvatarDisplayUrl(avatarViewerTarget.avatar));
   avatarCropRef.current = normalizeLyricistAvatarCrop(activeAvatarObj?.crop);
   avatarTargetRef.current = avatarViewerTarget
     ? { lyricistId: avatarViewerTarget.lyricistId, isDraft: avatarViewerTarget.isDraft }
@@ -6093,6 +6117,9 @@ export default function App() {
       }
     }
     setAvatarViewerTarget((prev) => (prev ? { ...prev, avatar: nextAvatar } : null));
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
   };
 
   const handleRemoveLyricistAvatar = async (targetLyricistId: string | null, isDraft: boolean) => {
@@ -10618,7 +10645,6 @@ export default function App() {
                           <button
                             type="button"
                             aria-label={`Remove ${lyr.name} from active context`}
-                            title="Remove from active context (keeps saved in library)"
                             onClick={() => {
                               pushLyricsHistory();
                               setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
@@ -13116,7 +13142,7 @@ export default function App() {
           {lyricistModalOpen && (
             <div
               onClick={closePreviewLyricistModal}
-              className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+              className="fixed inset-0 z-[10020] bg-black/75 flex items-center justify-center p-3"
               role="dialog"
               aria-modal="true"
               aria-label="Lyricist"
@@ -13129,7 +13155,9 @@ export default function App() {
                     : lyricistModalView === 'import'
                     ? 'max-w-[540px]'
                     : 'max-w-[490px]'
-                } max-h-[88vh] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl px-[22px] pt-6 pb-[26px] shadow-2xl`}
+                } max-h-[calc(100dvh-24px)] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl px-[22px] pt-5 pb-5 shadow-2xl ${
+                  avatarViewerTarget ? 'invisible pointer-events-none' : ''
+                }`}
               >
                 <button
                   type="button"
@@ -13137,11 +13165,11 @@ export default function App() {
                   onClick={closePreviewLyricistModal}
                   className={
                     lyricistModalView === 'list'
-                      ? 'absolute top-3.5 right-3.5 w-[34px] h-[34px] rounded-full border border-zinc-600 text-zinc-200 hover:text-white hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer transition-colors'
-                      : 'absolute top-[22px] right-[18px] w-7 h-7 rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors'
+                      ? 'absolute z-20 top-4 right-4 w-[18px] h-[18px] p-0 leading-none rounded-full border border-zinc-600 text-zinc-200 hover:text-white hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer transition-colors'
+                      : 'absolute z-20 top-[22px] right-[22px] w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors'
                   }
                 >
-                  <X className="w-4 h-4" />
+                  <X className={lyricistModalView === 'list' ? 'w-2.5 h-2.5 block shrink-0' : 'w-4 h-4 block shrink-0'} />
                 </button>
 
                 {/* Hidden profile picture file picker shared by list & form */}
@@ -13190,9 +13218,9 @@ export default function App() {
                     >
                       <span
                         aria-hidden="true"
-                        className="w-[38px] h-[38px] shrink-0 rounded-full border border-zinc-600 text-zinc-300 group-hover:text-white group-hover:border-zinc-400 group-hover:bg-zinc-800/80 flex items-center justify-center transition-colors"
+                        className="lyricist-create-plus-circle w-[30px] h-[30px] shrink-0 rounded-full border border-zinc-600 text-zinc-200 flex items-center justify-center"
                       >
-                        <Plus className="w-[18px] h-[18px] block" />
+                        <Plus className="w-[14px] h-[14px] block shrink-0" />
                       </span>
                       <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                         <span className="text-[13px] font-bold text-zinc-50">Create a Lyricist</span>
@@ -13294,7 +13322,7 @@ export default function App() {
                                           : 'bg-zinc-800 text-zinc-200 border border-zinc-700 hover:border-zinc-500'
                                       }`}
                                     >
-                                      {isApplied ? 'Applied ×' : 'Apply'}
+                                      {isApplied ? 'Applied' : 'Apply'}
                                     </button>
                                     <button
                                       type="button"
@@ -13355,9 +13383,9 @@ export default function App() {
                         type="button"
                         aria-label="Back"
                         onClick={() => setLyricistModalView('list')}
-                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                        className="w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-4 h-4 block shrink-0" />
                       </button>
                       <h2 className="text-[16px] font-bold text-zinc-50">Import Lyricist</h2>
                       <span className="w-7" />
@@ -13488,32 +13516,22 @@ export default function App() {
                     })()}
                   </div>
                 ) : lyricistModalView === 'form' ? (
-                  <div key="lyricist-view-form" className="flex flex-col gap-4">
-                    <div className="flex items-center justify-between pr-9">
+                  <div key="lyricist-view-form" className="flex flex-col gap-3.5">
+                    {/* Centered Large Zoomable Profile Picture Circle + Borderless Name */}
+                    <div className="relative flex flex-col items-center gap-2 pt-0.5">
                       <button
                         type="button"
                         aria-label="Back"
                         onClick={() => setLyricistModalView('list')}
-                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                        className="absolute top-[2px] left-0 w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-4 h-4 block shrink-0" />
                       </button>
-                      <h2 className="text-[16px] font-bold text-zinc-50">Lyricist Profile</h2>
-                      <span className="w-7" />
-                    </div>
-
-                    {/* Centered Large Zoomable Profile Picture Circle + Borderless Name */}
-                    <div className="flex flex-col items-center gap-2.5 pt-1">
                       <div
                         ref={avatarFormStageRef}
                         role="button"
                         tabIndex={0}
                         aria-label="Upload or change Lyricist profile picture"
-                        title={
-                          getLyricistAvatarDisplayUrl(draftLyricistAvatar)
-                            ? 'Scroll to zoom, drag to crop, arrow keys while hovering, or click for fullscreen circle crop'
-                            : 'Profile picture — click to upload'
-                        }
                         onMouseEnter={() => {
                           avatarHoverTargetRef.current = 'form';
                         }}
@@ -13525,7 +13543,7 @@ export default function App() {
                           e.stopPropagation();
                           avatarHoverTargetRef.current = 'form';
                           const rect = avatarFormStageRef.current?.getBoundingClientRect();
-                          const bw = rect && rect.width > 0 ? rect.width : 112;
+                          const bw = rect && rect.width > 0 ? rect.width : 128;
                           const bh = rect && rect.height > 0 ? rect.height : bw;
                           avatarDragRef.current = {
                             dragging: true,
@@ -13547,7 +13565,7 @@ export default function App() {
                           e.stopPropagation();
                           avatarHoverTargetRef.current = 'form';
                           const rect = avatarFormStageRef.current?.getBoundingClientRect();
-                          const bw = rect && rect.width > 0 ? rect.width : 112;
+                          const bw = rect && rect.width > 0 ? rect.width : 128;
                           const bh = rect && rect.height > 0 ? rect.height : bw;
                           avatarDragRef.current = {
                             dragging: true,
@@ -13584,7 +13602,7 @@ export default function App() {
                             });
                           }
                         }}
-                        className={`w-28 h-28 rounded-full border border-zinc-600 bg-[#27272c] hover:border-zinc-300 overflow-hidden flex items-center justify-center transition-colors select-none touch-none ${
+                        className={`w-32 h-32 rounded-full border border-zinc-600 bg-[#27272c] hover:border-zinc-300 overflow-hidden flex items-center justify-center transition-colors select-none touch-none ${
                           getLyricistAvatarDisplayUrl(draftLyricistAvatar)
                             ? normalizeLyricistAvatarCrop(draftLyricistAvatar?.crop).zoom > 1
                               ? isDraggingAvatar
@@ -13606,7 +13624,7 @@ export default function App() {
                             className="w-full h-full object-cover pointer-events-none select-none block"
                           />
                         ) : (
-                          <User className="w-11 h-11 text-zinc-400" />
+                          <User className="w-12 h-12 text-zinc-400" />
                         )}
                       </div>
                       <input
@@ -13617,8 +13635,8 @@ export default function App() {
                         aria-label="Lyricist name"
                         value={lyricistNameDraft ?? ''}
                         onChange={(e) => setLyricistNameDraft(e.target.value)}
-                        placeholder="Name your Lyricist"
-                        className="w-full max-w-[320px] bg-transparent border-0 border-b border-transparent hover:border-zinc-700 focus:border-zinc-500 px-2 py-1 text-center text-[16px] font-bold text-zinc-50 placeholder-zinc-500 focus:outline-none transition-colors"
+                        placeholder="Name"
+                        className="w-full max-w-[320px] bg-transparent border-0 border-b border-transparent hover:border-zinc-700 focus:border-zinc-500 px-2 py-1 text-center text-[19px] font-bold text-zinc-50 placeholder-zinc-500 focus:outline-none transition-colors"
                       />
                     </div>
 
@@ -13656,7 +13674,7 @@ export default function App() {
                         rows={4}
                         value={lyricistPersonalityDraft ?? ''}
                         onChange={(e) => setLyricistPersonalityDraft(e.target.value)}
-                        placeholder="Describe how this Lyricist thinks, speaks, looks, and writes — unlimited detail"
+                        placeholder="Describe how this Lyricist thinks, speaks, writes etc..."
                         className="w-full bg-[#27272c] border border-[#323238] focus:border-zinc-500 rounded-[10px] px-3.5 py-2.5 text-[13px] leading-relaxed text-zinc-50 placeholder-zinc-400 resize-y min-h-[104px] focus:outline-none"
                       />
                     </div>
@@ -13811,11 +13829,11 @@ export default function App() {
                         type="button"
                         aria-label="Back to Lyricist Profile"
                         onClick={() => setLyricistModalView('form')}
-                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                        className="w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-4 h-4 block shrink-0" />
                       </button>
-                      <h2 className="text-[16px] font-bold text-zinc-50">Lyricist Media</h2>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Media &amp; References</h2>
                       <span className="w-7" />
                     </div>
 
@@ -14360,9 +14378,9 @@ export default function App() {
                             setLyricistModalView(newLyricsReturnView);
                           }
                         }}
-                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                        className="w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-4 h-4 block shrink-0" />
                       </button>
                       <h2 className="text-[16px] font-bold text-zinc-50">Add lyrics</h2>
                       <span className="w-7" />
@@ -14375,7 +14393,7 @@ export default function App() {
                         aria-label="Lyrics title"
                         value={newRefTitleDraft ?? ''}
                         onChange={(e) => setNewRefTitleDraft(e.target.value)}
-                        placeholder="Title (song title)"
+                        placeholder="Song title"
                         className="w-full bg-[#232328] border border-[#323238] focus:border-zinc-500 rounded-xl px-4 py-2.5 text-[13px] font-semibold text-zinc-50 placeholder-zinc-400 focus:outline-none"
                       />
                     )}
@@ -14447,6 +14465,9 @@ export default function App() {
               {avatarViewerTarget && (() => {
                 const viewerUrl = getLyricistAvatarDisplayUrl(avatarViewerTarget.avatar);
                 const viewerCrop = normalizeLyricistAvatarCrop(avatarViewerTarget.avatar?.crop);
+                const viewerDisplayName =
+                  (avatarViewerTarget.isDraft ? lyricistNameDraft.trim() : avatarViewerTarget.name.trim()) ||
+                  'Lyricist';
                 return (
                   <div
                     onClick={(e) => {
@@ -14454,16 +14475,16 @@ export default function App() {
                       avatarHoverTargetRef.current = null;
                       setAvatarViewerTarget(null);
                     }}
-                    className="fixed inset-0 z-[60] bg-black/90 flex flex-col items-center justify-center gap-4 p-5"
+                    className="fixed inset-0 z-[10030] bg-black flex flex-col items-center justify-between px-6 py-6 sm:py-9"
                     role="dialog"
                     aria-modal="true"
                     aria-label="Profile Picture Circle Crop Preview"
                   >
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="w-full max-w-[min(72vh,84vw)] flex items-center justify-between gap-3"
+                      className="w-full max-w-[min(64vh,84vw)] shrink-0 flex items-center justify-between gap-3"
                     >
-                      <span className="text-sm font-bold text-zinc-50 truncate">{avatarViewerTarget.name}</span>
+                      <span className="text-sm font-bold text-zinc-50 truncate">{viewerDisplayName}</span>
                       <div className="flex items-center gap-2 shrink-0">
                         {viewerUrl && (
                           <span className="text-[11px] font-medium text-zinc-300 tabular-nums">
@@ -14473,10 +14494,11 @@ export default function App() {
                         {viewerUrl && viewerCrop.zoom > 1.001 && (
                           <button
                             type="button"
+                            data-avatar-action="reset"
                             onClick={() => applyAvatarCrop({ zoom: 1, panX: 0, panY: 0 })}
-                            className="px-2.5 py-1 rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                            className="h-7 px-3 leading-none rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 inline-flex items-center justify-center cursor-pointer"
                           >
-                            Reset Crop
+                            Reset
                           </button>
                         )}
                         <button
@@ -14486,16 +14508,32 @@ export default function App() {
                             avatarHoverTargetRef.current = null;
                             setAvatarViewerTarget(null);
                           }}
-                          className="w-8 h-8 rounded-full text-zinc-300 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                          className="w-7 h-7 p-0 leading-none rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
                         >
-                          <X className="w-4 h-4" />
+                          <X className="w-4 h-4 block shrink-0" />
                         </button>
                       </div>
                     </div>
 
-                    <div
-                      ref={avatarFullStageRef}
-                      onClick={(e) => e.stopPropagation()}
+                    <div className="flex-1 min-h-0 flex items-center justify-center w-full py-6">
+                      <div
+                        ref={avatarFullStageRef}
+                      role={!viewerUrl ? 'button' : undefined}
+                      tabIndex={!viewerUrl ? 0 : undefined}
+                      aria-label={!viewerUrl ? 'Upload Image' : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!viewerUrl) {
+                          lyricistAvatarInputRef.current?.click();
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (!viewerUrl && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          lyricistAvatarInputRef.current?.click();
+                        }
+                      }}
                       onMouseEnter={() => {
                         avatarHoverTargetRef.current = 'full';
                       }}
@@ -14546,55 +14584,59 @@ export default function App() {
                           setIsDraggingAvatar(true);
                         }
                       }}
-                      title={
-                        viewerUrl
-                          ? 'Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering'
-                          : 'Click Upload Picture below to add a profile picture'
-                      }
-                      className={`relative aspect-square w-[min(68vh,78vw)] h-[min(68vh,78vw)] shrink-0 rounded-full border-2 border-zinc-500/70 bg-zinc-950 overflow-hidden shadow-[0_0_0_1px_rgba(255,255,255,0.12),0_20px_60px_rgba(0,0,0,0.75)] flex items-center justify-center select-none touch-none ${
-                        viewerUrl
-                          ? viewerCrop.zoom > 1
-                            ? isDraggingAvatar
-                              ? 'cursor-grabbing'
-                              : 'cursor-grab'
-                            : 'cursor-zoom-in'
-                          : ''
-                      }`}
-                    >
-                      {viewerUrl ? (
-                        <img
-                          src={viewerUrl}
-                          alt={avatarViewerTarget.name}
-                          draggable={false}
-                          style={{
-                            transform: getLyricistAvatarTransform(avatarViewerTarget.avatar),
-                            transformOrigin: 'center center',
-                          }}
-                          className="w-full h-full object-cover pointer-events-none select-none block"
-                        />
-                      ) : (
-                        <User className="w-28 h-28 text-zinc-500" />
-                      )}
+                        className={`avatar-circle-stage relative aspect-square w-[min(50vh,60vw)] h-[min(50vh,60vw)] shrink-0 rounded-full border-2 border-zinc-500/70 bg-zinc-950 overflow-hidden shadow-[0_0_0_1px_rgba(255,255,255,0.12),0_20px_60px_rgba(0,0,0,0.75)] flex items-center justify-center select-none touch-none transition-colors ${
+                          viewerUrl
+                            ? viewerCrop.zoom > 1
+                              ? isDraggingAvatar
+                                ? 'cursor-grabbing'
+                                : 'cursor-grab'
+                              : 'cursor-zoom-in'
+                            : 'cursor-pointer hover:border-zinc-300'
+                        }`}
+                      >
+                        {viewerUrl ? (
+                          <img
+                            src={viewerUrl}
+                            alt={viewerDisplayName}
+                            draggable={false}
+                            style={{
+                              transform: getLyricistAvatarTransform(avatarViewerTarget.avatar),
+                              transformOrigin: 'center center',
+                            }}
+                            className="w-full h-full object-cover pointer-events-none select-none block"
+                          />
+                        ) : (
+                          <User className="w-20 h-20 text-zinc-500" />
+                        )}
+                      </div>
                     </div>
 
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="w-full max-w-[360px] flex items-center gap-2.5"
+                      className={`w-full max-w-[360px] shrink-0 ${
+                        avatarViewerTarget.avatar ? 'grid grid-cols-2 gap-2.5' : 'flex items-center'
+                      }`}
                     >
                       <button
                         type="button"
+                        data-avatar-action={avatarViewerTarget.avatar ? 'change' : 'upload'}
                         onClick={() => lyricistAvatarInputRef.current?.click()}
-                        className="flex-1 h-10 rounded-full bg-[#f4f3ef] text-[#09090b] hover:bg-white text-xs font-bold cursor-pointer"
+                        className={
+                          avatarViewerTarget.avatar
+                            ? 'w-full h-10 rounded-full border border-zinc-700 bg-[#222228] text-zinc-200 hover:border-zinc-400 hover:text-white text-xs font-semibold inline-flex items-center justify-center cursor-pointer transition-colors'
+                            : 'w-full h-10 rounded-full bg-[#f4f3ef] text-[#09090b] hover:bg-white text-xs font-bold inline-flex items-center justify-center cursor-pointer'
+                        }
                       >
-                        {avatarViewerTarget.avatar ? 'Change Picture' : 'Upload Picture'}
+                        {avatarViewerTarget.avatar ? 'Change Image' : 'Upload Image'}
                       </button>
                       {avatarViewerTarget.avatar && (
                         <button
                           type="button"
+                          data-avatar-action="remove"
                           onClick={() =>
                             void handleRemoveLyricistAvatar(avatarViewerTarget.lyricistId, avatarViewerTarget.isDraft)
                           }
-                          className="h-10 px-4 rounded-full border border-zinc-700 bg-[#222228] text-zinc-200 hover:border-red-500/60 hover:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="w-full h-10 rounded-full border border-zinc-700 bg-[#222228] text-zinc-200 hover:border-red-500/60 hover:text-red-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           <span>Remove</span>

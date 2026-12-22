@@ -352,7 +352,7 @@ export function formatMediaDuration(sec?: number | null): string {
 
 export function formatPersonalityCharCount(text: string): string {
   const len = String(text || '').length;
-  return `${len.toLocaleString()} ${len === 1 ? 'char' : 'chars'}`;
+  return `${len.toLocaleString()} characters`;
 }
 
 export async function probeAudioDurationSec(file: Blob): Promise<number | null> {

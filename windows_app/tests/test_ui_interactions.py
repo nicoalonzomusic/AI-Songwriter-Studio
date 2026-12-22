@@ -2211,7 +2211,7 @@ vm.runInNewContext(appJsCode, sandbox);
   // Unapply ALL Lyricists, enter a rewrite prompt, and click ↑ (#btnDockSend) -> edits lyrics directly WITHOUT opening popup!
   await btnOpenLyricist.dispatch("click");
   while (true) {
-    const appliedBtn = findChildDeep(byId["lyricistList"], (n) => n.textContent === "Applied ×");
+    const appliedBtn = findChildDeep(byId["lyricistList"], (n) => n.textContent === "Applied");
     if (!appliedBtn) break;
     await appliedBtn.dispatch("click");
   }
