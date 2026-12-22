@@ -65,11 +65,11 @@ class TestLyricistFeatureAndPromptMatrix(unittest.TestCase):
             with self.assertRaises(ProjectError):
                 store.create_lyricist("Valid Name", personality="", reference_lyrics=[])
 
-            # Personality-only creation clamps at 240 chars and works cleanly
+            # Personality-only creation preserves full uncapped length
             long_pers = "X" * 310
             l1 = store.create_lyricist("  Atmosphere Writer  ", personality=long_pers)
             self.assertEqual(l1["name"], "Atmosphere Writer")
-            self.assertEqual(len(l1["personality"]), 240)
+            self.assertEqual(len(l1["personality"]), 310)
             self.assertEqual(l1["referenceLyrics"], [])
             self.assertTrue(l1["id"].startswith("lyr_"))
 

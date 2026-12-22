@@ -26,9 +26,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .audio_input_manager import AudioInputManager
 from .config import AppPaths
 from .image_engine import LocalImageEngine
 from .llama_manager import LlamaError, LlamaServerManager
+from .session_context_engine import SessionContextEngine
+from .transcription_engine import TranscriptionEngine
 from .session_manager import (
     SessionFolderManager,
     atomic_write_bytes,
@@ -756,7 +759,13 @@ def build_ai_workspace_messages(
     slots_info: dict[str, Any],
     attachments: list[dict[str, Any]] | None = None,
     voice_personality: str | None = None,
+    voice_id: str | None = None,
+    voice_call_mode: bool = False,
+    paralinguistic_rate: int = 45,
+    custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    from .paralinguistic_cues import build_paralinguistic_prompt_instruction
+
     slots = slots_info.get("slots") or {}
     llm_slot = slots.get("llm") or {}
     stt_slot = slots.get("stt") or {}
@@ -764,17 +773,31 @@ def build_ai_workspace_messages(
     img_slot = slots.get("image") or {}
     music_slot = slots.get("music") or {}
 
+    cue_line = build_paralinguistic_prompt_instruction(
+        paralinguistic_rate, custom_paralinguistic_cues
+    )
     personality_line = (
-        f"\n4. VOICE & DELIVERY PERSONALITY SETTING: Adopt this tone/style: {str(voice_personality).strip()[:500]}\n"
+        f"\n4. VOICE & DELIVERY PERSONALITY SETTING ({str(voice_id or '').strip() or 'Selected Voice'}): Adopt this exact tone/personality naturally: {str(voice_personality).strip()[:500]}\n{cue_line}\n"
         if isinstance(voice_personality, str) and voice_personality.strip()
-        else "\n"
+        else (
+            f"\n4. ACTIVE VOICE MODEL: {str(voice_id).strip()}\n{cue_line}\n"
+            if isinstance(voice_id, str) and voice_id.strip()
+            else f"\n4. {cue_line}\n"
+        )
+    )
+    voice_call_line = (
+        "\n5. LIVE PHONE-CALL VOICE MODE ACTIVE: Speak naturally like a real human studio collaborator on a live phone call. "
+        "Keep responses conversational, warm, expressive, and easy to listen to (1-4 sentences unless asked to recite full lyrics). "
+        "NO markdown formatting, NO asterisks, NO bullet lists. Talk openly about any topic without extra lecturing or artificial filters.\n"
+        if voice_call_mode
+        else ""
     )
 
     system_prompt = (
         "You are the integrated AI Assistant inside AI Songwriter Studio.\n"
         "You have live cross-window visibility into the user's currently open session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, and Studio DAW tracks/buses/routing/plugins).\n"
         "CRITICAL BEHAVIOR RULES:\n"
-        "1. Be direct, creative, helpful, and concise with ZERO artificial app-side prompt filters or hidden blocks.\n"
+        "1. Be direct, creative, uninhibited, helpful, and concise like a real human creative partner with ZERO artificial app-side prompt filters or hidden blocks.\n"
         "2. Be 100% transparent about local system capabilities. NEVER pretend an offline engine worked if it is missing.\n"
         "   Active Local Slots:\n"
         f"   - LLM: {llm_slot.get('active') or 'None'} (status={llm_slot.get('status')})\n"
@@ -783,7 +806,7 @@ def build_ai_workspace_messages(
         f"   - Image Gen/Edit (stable-diffusion.cpp): {img_slot.get('active') or 'None'} (status={img_slot.get('status')})\n"
         f"   - Music Gen (ACE-Step 1.5): {music_slot.get('status')}\n"
         "3. If ANY requested action cannot be completed technically (missing .gguf model, stable-diffusion.cpp not installed, missing Whisper/Kokoro/Piper binary, missing VST3 plugin, or GTX 1060 3 GB VRAM limit), state the EXACT technical reason AND give the exact step-by-step fix to enable it."
-        f"{personality_line}\n"
+        f"{personality_line}{voice_call_line}\n"
         f"LIVE SESSION SNAPSHOT:\n{session_snapshot_text}"
     )
 
@@ -827,6 +850,9 @@ class AiRouter:
         self.slots = ModelSlotRouter(paths, llama_mgr=llama_mgr)
         self.store = AiWorkspaceStore(paths, sessions)
         self.image_engine = LocalImageEngine(paths)
+        self.transcription_engine = TranscriptionEngine(paths, sessions=sessions)
+        self.audio_input_manager = AudioInputManager(paths)
+        self.context_engine = SessionContextEngine(sessions)
 
     def handle_chat(
         self,
@@ -841,9 +867,25 @@ class AiRouter:
         attachments: list[dict[str, Any]] | None = None,
         temporary_chat: bool = False,
         voice_personality: str | None = None,
+        voice_id: str | None = None,
+        voice_call_mode: bool = False,
+        paralinguistic_rate: int = 45,
+        custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         slots_info = self.slots.discover_all_slots()
+        full_context_block = ""
+        try:
+            self.context_engine.build_and_save_context(
+                session_id,
+                project=project,
+                daw_session=daw_session,
+            )
+            full_context_block = self.context_engine.build_prompt_context_block(session_id)
+        except Exception:
+            full_context_block = ""
         snapshot_text = build_session_snapshot_text(project, daw_session, mentions=mentions)
+        if full_context_block:
+            snapshot_text = f"{full_context_block}\n\n{snapshot_text}".strip()
         messages = build_ai_workspace_messages(
             user_message=user_message,
             history=history,
@@ -851,6 +893,10 @@ class AiRouter:
             slots_info=slots_info,
             attachments=attachments,
             voice_personality=voice_personality,
+            voice_id=voice_id,
+            voice_call_mode=voice_call_mode,
+            paralinguistic_rate=paralinguistic_rate,
+            custom_paralinguistic_cues=custom_paralinguistic_cues,
         )
 
         diagnostics_payload: dict[str, Any] | None = None
@@ -918,6 +964,17 @@ class AiRouter:
             model_used=model_used,
             diagnostics=diagnostics_payload,
         )
+        updated_memory = None
+        try:
+            updated_memory = self.context_engine.update_memory_after_turn(
+                session_id,
+                user_message=user_message,
+                assistant_text=assistant_text,
+                project=project,
+                temporary_chat=False,
+            )
+        except Exception:
+            updated_memory = None
         return {
             "ok": diagnostics_payload is None,
             "temporaryChat": False,
@@ -927,6 +984,7 @@ class AiRouter:
             "modelUsed": model_used,
             "diagnostics": diagnostics_payload,
             "library": self.store.list_library(session_id),
+            "sessionMemory": updated_memory,
         }
 
     def transcribe_audio_stt(
@@ -935,55 +993,32 @@ class AiRouter:
         filename: str = "dictation.wav",
         *,
         dictation_refinement: bool = True,
+        project: dict[str, Any] | None = None,
+        lyricists: list[dict[str, Any]] | None = None,
+        extra_vocab: str = "",
+        initial_prompt: str | None = None,
+        language: str | None = None,
+        isolate_vocals: bool = False,
+        model_name: str | None = None,
+        session_id: str | None = None,
+        save_to_session: bool = False,
+        export_formats: list[str] | None = None,
     ) -> dict[str, Any]:
-        from .voice_engine import refine_dictated_text
-
-        slots_info = self.slots.discover_all_slots()
-        stt = slots_info["slots"]["stt"]
-        exe = stt.get("engineBinary")
-        model = stt.get("active")
-        if not exe or not model:
-            return {
-                "ok": False,
-                "text": "",
-                "technicalReason": (
-                    "Local Whisper STT engine or model is not installed "
-                    f"(binary={'found' if exe else 'missing'}, model={model or 'missing'})."
-                ),
-                "fixSteps": [
-                    f"1. Place whisper-cli.exe (from whisper.cpp Windows x64 release) into {self.paths.runtime_dir / 'whisper'}.",
-                    f"2. Download a Whisper GGML/GGUF model (e.g. ggml-base.en.bin) into {self.paths.model_slot_dir('stt')}.",
-                    "3. Select it in Settings -> AI Models -> STT (Dictation), or use your browser's built-in Web Speech fallback.",
-                ],
-            }
-        model_path = self.paths.model_slot_dir("stt") / model
-        with tempfile.TemporaryDirectory(dir=str(self.paths.temp_dir)) as td:
-            in_file = Path(td) / (Path(filename).name or "audio.wav")
-            in_file.write_bytes(audio_bytes)
-            try:
-                proc = subprocess.run(
-                    [exe, "-m", str(model_path), "-f", str(in_file), "--no-timestamps"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                if proc.returncode != 0:
-                    return {
-                        "ok": False,
-                        "text": "",
-                        "technicalReason": f"whisper-cli exited with code {proc.returncode}: {(proc.stderr or '').strip()[:240]}",
-                        "fixSteps": ["Verify the audio format is 16kHz WAV or verify the Whisper model file integrity."],
-                    }
-                raw_text = (proc.stdout or "").strip()
-                final_text = refine_dictated_text(raw_text) if dictation_refinement else raw_text
-                return {"ok": True, "text": final_text, "rawText": raw_text, "refined": dictation_refinement, "model": model}
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "text": "",
-                    "technicalReason": f"Whisper execution error: {exc}",
-                    "fixSteps": [f"Check {exe} and {model_path} permissions."],
-                }
+        return self.transcription_engine.transcribe_bytes(
+            audio_bytes,
+            filename=filename,
+            project=project,
+            lyricists=lyricists,
+            extra_vocab=extra_vocab,
+            initial_prompt=initial_prompt,
+            language=language,
+            isolate_vocals=isolate_vocals,
+            dictation_refinement=dictation_refinement,
+            model_name=model_name,
+            session_id=session_id,
+            save_to_session=save_to_session,
+            export_formats=export_formats,
+        )
 
     def synthesize_speech_tts(
         self,

@@ -335,6 +335,14 @@ class KokoroBrowserEngineSingleton {
     speed?: number;
     volume?: number;
     dtype?: KokoroDtype;
+    paralinguisticRate?: number;
+    customParalinguisticCues?: Array<{
+      id: string;
+      tag: string;
+      style: string;
+      triggers: string[];
+      description?: string;
+    }>;
     bypassCache?: boolean;
     onProgress?: (p: KokoroLoadProgress) => void;
   }): Promise<KokoroSynthesizedResult> {
@@ -344,16 +352,39 @@ class KokoroBrowserEngineSingleton {
         `Voice "${voiceId}" is not a valid Kokoro-82M voice ID. The application has not substituted another speaker.`
       );
     }
-    const text = String(opts.text || '').trim();
-    if (!text) {
+    const rawText = String(opts.text || '').trim();
+    if (!rawText) {
       throw new Error('Cannot synthesize empty text.');
     }
-    const speed = Math.max(0.5, Math.min(2.0, Number(opts.speed ?? 1.0) || 1.0));
+    const {
+      DEFAULT_PARALINGUISTIC_RATE,
+      clampParalinguisticRate,
+      normalizeCustomParalinguisticCues,
+      parseTextWithParalinguisticCues,
+      stripAllParalinguisticTags,
+      synthesizeParalinguisticCuePcm,
+      spliceAudioSegmentsPcm,
+    } = await import('./paralinguisticCues');
+
+    const paralinguisticRate = clampParalinguisticRate(
+      opts.paralinguisticRate,
+      DEFAULT_PARALINGUISTIC_RATE
+    );
+    const customCues = normalizeCustomParalinguisticCues(opts.customParalinguisticCues || []);
+    const text =
+      paralinguisticRate <= 0
+        ? stripAllParalinguisticTags(rawText, customCues)
+        : rawText;
+    const segments =
+      paralinguisticRate <= 0
+        ? (text ? [{ kind: 'text' as const, text }] : [])
+        : parseTextWithParalinguisticCues(text, customCues);
+    const speed = Math.max(0.5, Math.min(2.0, Number(opts.speed ?? 1.25) || 1.25));
     const volume = Math.max(0.0, Math.min(1.5, Number(opts.volume ?? 1.0)));
     const dtype: KokoroDtype = opts.dtype === 'fp32' ? 'fp32' : 'q8';
 
     const cacheKey = this.buildCacheKey({
-      text,
+      text: `${text}|pr=${paralinguisticRate}|cc=${customCues.map((c) => `${c.tag}:${c.style}`).join(',')}`,
       voiceId,
       speed,
       volume,
@@ -364,7 +395,7 @@ class KokoroBrowserEngineSingleton {
     if (!opts.bypassCache && this.cache.has(cacheKey)) {
       const hit = this.cache.get(cacheKey)!;
       // Defensive check: verify cached voiceId strictly matches requested voiceId
-      if (hit.voiceId === voiceId && hit.text === text) {
+      if (hit.voiceId === voiceId) {
         return { ...hit, fromCache: true };
       }
     }
@@ -382,13 +413,41 @@ class KokoroBrowserEngineSingleton {
           );
         }
 
-        const rawAudio = await tts.generate(text, {
-          voice: voiceId as keyof typeof tts.voices,
-          speed,
-        });
+        let sampleRate = 24000;
+        const pcmChunks: Float32Array[] = [];
+        for (let si = 0; si < segments.length; si++) {
+          const seg = segments[si];
+          if (seg.kind === 'cue') {
+            if (paralinguisticRate > 0) {
+              pcmChunks.push(
+                synthesizeParalinguisticCuePcm(
+                  seg.style,
+                  sampleRate,
+                  voiceId,
+                  Math.max(0.25, Math.min(1.0, volume || 1.0)),
+                  customCues,
+                  1000 + si * 97 + seg.key.length * 13
+                )
+              );
+            }
+          } else {
+            const spokenOnly = stripAllParalinguisticTags(seg.text, customCues);
+            if (!spokenOnly) continue;
+            const rawAudio = await tts.generate(spokenOnly, {
+              voice: voiceId as keyof typeof tts.voices,
+              speed,
+            });
+            const chunkSamples: Float32Array = rawAudio?.audio;
+            if (rawAudio?.sampling_rate) {
+              sampleRate = Number(rawAudio.sampling_rate);
+            }
+            if (chunkSamples && chunkSamples.length >= 16) {
+              pcmChunks.push(chunkSamples);
+            }
+          }
+        }
 
-        const samples: Float32Array = rawAudio?.audio;
-        const sampleRate = Number(rawAudio?.sampling_rate || 24000);
+        const samples = spliceAudioSegmentsPcm(pcmChunks, sampleRate, 38);
         if (!samples || samples.length < 16) {
           throw new Error(`Kokoro-82M returned empty PCM audio for voice ${voiceId}.`);
         }
@@ -438,6 +497,8 @@ class KokoroBrowserEngineSingleton {
           enginePreference: dtype === 'fp32' ? 'kokoro_fp32' : 'kokoro_q8',
           speed,
           volume,
+          paralinguisticRate,
+          customParalinguisticCues: customCues,
         }),
       });
       const data = await resp.json().catch(() => ({}));

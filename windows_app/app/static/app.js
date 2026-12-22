@@ -3590,12 +3590,9 @@
     const refsCountEl = el("lyricistRefsCount");
     const submitBtn = el("btnSaveLyricist");
 
-    if (persInput && typeof persInput.value === "string" && persInput.value.length > 240) {
-      persInput.value = persInput.value.slice(0, 240);
-    }
     const persVal = persInput ? String(persInput.value || "") : "";
     if (countEl) {
-      countEl.textContent = `${persVal.length}/240`;
+      countEl.textContent = `${persVal.length.toLocaleString()} ${persVal.length === 1 ? "char" : "chars"}`;
     }
 
     const refs = state.draftLyricistRefs || [];
@@ -3820,7 +3817,7 @@
     if (lyricsPanel) lyricsPanel.classList.toggle("hidden", tab !== "lyrics");
     if (songsPanel) songsPanel.classList.toggle("hidden", tab !== "songs");
     if (searchInput) {
-      searchInput.placeholder = tab === "songs" ? "Search songs" : "Search lyrics";
+      searchInput.placeholder = tab === "songs" || tab === "audio" ? "Search audio" : tab === "images" ? "Search images" : tab === "videos" ? "Search videos" : "Search lyrics";
     }
 
     const all = state.browseCandidates || [];
@@ -4105,7 +4102,7 @@
       state.editingDraftRefIndex = null;
       state.editingRefTarget = null;
       if (el("lyricistFormTitle")) {
-        el("lyricistFormTitle").textContent = editItem ? "Edit Lyricist" : "Create a Lyricist";
+        el("lyricistFormTitle").textContent = "Lyricist Profile";
       }
       if (el("btnSaveLyricist")) {
         el("btnSaveLyricist").textContent = editItem ? "Save Lyricist" : "Create Lyricist";
@@ -4115,7 +4112,7 @@
       }
       if (el("inputLyricistPersonality")) {
         const pText = editItem ? (editItem.personality ?? editItem.styleNotes ?? "") : "";
-        el("inputLyricistPersonality").value = String(pText).slice(0, 240);
+        el("inputLyricistPersonality").value = String(pText);
       }
       if (editItem && Array.isArray(editItem.referenceLyrics) && editItem.referenceLyrics.length > 0) {
         state.draftLyricistRefs = editItem.referenceLyrics.map((r, i) => ({
@@ -7083,7 +7080,7 @@
 
     el("btnSaveLyricist")?.addEventListener("click", async () => {
       const name = (el("inputLyricistName")?.value || "").trim().slice(0, 80);
-      const personality = (el("inputLyricistPersonality")?.value || "").trim().slice(0, 240);
+      const personality = (el("inputLyricistPersonality")?.value || "").trim();
       const refs = state.draftLyricistRefs || [];
       const joinedSamples = refs.map((r) => r.text).join("\n\n").trim();
       const errEl = el("lyricistFormError");
@@ -10705,12 +10702,172 @@
     },
   };
 
+  function initGlobalHoverTooltips() {
+    if (document.getElementById("studioHoverTooltip")) return;
+    const tipEl = document.createElement("div");
+    tipEl.id = "studioHoverTooltip";
+    tipEl.className = "studio-hover-tooltip";
+    tipEl.setAttribute("role", "tooltip");
+    tipEl.setAttribute("data-visible", "false");
+    document.body.appendChild(tipEl);
+
+    const HOVER_DELAY_MS = 180;
+    const GAP = 8;
+    const PAD = 8;
+    let activeTarget = null;
+    let showTimer = null;
+    let observer = null;
+    let isVisible = false;
+
+    const clearTimer = () => {
+      if (showTimer !== null) {
+        window.clearTimeout(showTimer);
+        showTimer = null;
+      }
+    };
+    const disconnectObs = () => {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    };
+    const restoreTitle = (node) => {
+      if (!node) return;
+      const saved = node.getAttribute("data-studio-saved-title");
+      if (saved !== null) {
+        if (!node.hasAttribute("title")) node.setAttribute("title", saved);
+        node.removeAttribute("data-studio-saved-title");
+      }
+    };
+    const stashTitle = (node) => {
+      const explicit = node.getAttribute("data-tooltip");
+      if (explicit && explicit.trim()) return explicit.trim();
+      const cur = node.getAttribute("title");
+      if (cur && cur.trim()) {
+        node.setAttribute("data-studio-saved-title", cur);
+        node.removeAttribute("title");
+        return cur.trim();
+      }
+      const saved = node.getAttribute("data-studio-saved-title");
+      return saved ? saved.trim() : "";
+    };
+    const positionTip = (node) => {
+      const rect = node.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const tipRect = tipEl.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      let left = rect.left + rect.width / 2 - tipRect.width / 2;
+      left = Math.max(PAD, Math.min(left, vw - tipRect.width - PAD));
+      let top = rect.bottom + GAP;
+      if (top + tipRect.height + PAD > vh) {
+        top = rect.top - tipRect.height - GAP;
+      }
+      top = Math.max(PAD, Math.min(top, vh - tipRect.height - PAD));
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+    };
+    const showFor = (node, text) => {
+      if (!text) return;
+      tipEl.textContent = text;
+      tipEl.setAttribute("data-visible", "true");
+      isVisible = true;
+      positionTip(node);
+    };
+    const hide = () => {
+      clearTimer();
+      isVisible = false;
+      tipEl.setAttribute("data-visible", "false");
+      disconnectObs();
+      restoreTitle(activeTarget);
+      activeTarget = null;
+    };
+    const findHost = (target) => {
+      if (!(target instanceof Element)) return null;
+      const host = target.closest("[data-tooltip], [title], [data-studio-saved-title]");
+      if (!(host instanceof HTMLElement)) return null;
+      const txt =
+        host.getAttribute("data-tooltip") ||
+        host.getAttribute("title") ||
+        host.getAttribute("data-studio-saved-title") ||
+        "";
+      return txt.trim() ? host : null;
+    };
+    const watch = (node) => {
+      disconnectObs();
+      observer = new MutationObserver(() => {
+        if (activeTarget !== node) return;
+        const newTitle = node.getAttribute("title");
+        const newDataTip = node.getAttribute("data-tooltip");
+        if (newTitle !== null && newTitle.trim()) {
+          const updated = newTitle.trim();
+          node.setAttribute("data-studio-saved-title", updated);
+          node.removeAttribute("title");
+          if (isVisible) showFor(node, updated);
+        } else if (newDataTip !== null && newDataTip.trim() && isVisible) {
+          showFor(node, newDataTip.trim());
+        }
+      });
+      observer.observe(node, { attributes: true, attributeFilter: ["title", "data-tooltip"] });
+    };
+
+    document.addEventListener("pointerover", (e) => {
+      if (e.pointerType === "touch") return;
+      const host = findHost(e.target);
+      if (!host) {
+        if (activeTarget) hide();
+        return;
+      }
+      if (host === activeTarget) return;
+      hide();
+      activeTarget = host;
+      const text = stashTitle(host);
+      if (!text) {
+        activeTarget = null;
+        return;
+      }
+      watch(host);
+      showTimer = window.setTimeout(() => {
+        if (activeTarget === host && host.isConnected) {
+          const liveText =
+            (host.getAttribute("data-tooltip") || "").trim() ||
+            (host.getAttribute("data-studio-saved-title") || "").trim() ||
+            (host.getAttribute("title") || "").trim() ||
+            text;
+          showFor(host, liveText);
+        }
+      }, HOVER_DELAY_MS);
+    }, true);
+
+    document.addEventListener("pointerout", (e) => {
+      if (!activeTarget) return;
+      const related = e.relatedTarget;
+      if (related instanceof Node && activeTarget.contains(related)) return;
+      hide();
+    }, true);
+
+    document.addEventListener("pointerdown", (e) => {
+      if (!activeTarget) return;
+      if (e.target instanceof Node && activeTarget.contains(e.target) && activeTarget.hasAttribute("aria-pressed")) {
+        return;
+      }
+      hide();
+    }, true);
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") hide();
+    }, true);
+    window.addEventListener("scroll", () => { if (activeTarget) hide(); }, true);
+    window.addEventListener("blur", () => { if (activeTarget) hide(); });
+  }
+
   document.addEventListener("DOMContentLoaded", async () => {
     loadSavedSetupViewState();
     loadDefaultAiButtonsState();
     syncDefaultAiButtonChipDom();
     applySetupVisibility();
     wireEvents();
+    initGlobalHoverTooltips();
     await refreshFoobarEngineStatus();
     await initProjects();
     await refreshDiagnostics();

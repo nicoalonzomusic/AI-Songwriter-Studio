@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
+  AudioWaveform,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -11,18 +12,24 @@ import {
   FileText,
   Flag,
   FolderOpen,
+  Image as ImageIcon,
   Lock,
   Maximize2,
   Mic,
   Minus,
+  Music,
   Pause,
   Play,
   Plus,
   Redo2,
   Search,
+  Square,
   SquarePen,
+  Trash2,
   Unlock,
   Upload,
+  User,
+  Video as VideoIcon,
   X,
 } from 'lucide-react';
 import { AudioRefRecorderPlayer } from './AudioRefRecorderPlayer';
@@ -71,6 +78,17 @@ import {
   extractPluginsFromFileList,
 } from './audioPlugins';
 import { StudioDawWorkspace, DawSessionState, DawTrack, DawInsertSlot } from './StudioDawWorkspace';
+import {
+  RankedAudioInputDevice,
+  buildSessionVocabularyPrompt,
+  formatSessionMemoryForPrompt,
+  formatShortTimestamp,
+  listBrowserAudioInputs,
+  loadCloudSessionMemory,
+  selectPreferredAudioInput,
+  transcribeAudioBlob,
+  updateCloudSessionMemory,
+} from './audioInputAndTranscribe';
 import { GlobalSpellChecker, GlobalSpellCheckerHandle } from './GlobalSpellChecker';
 import { normalizeDictionaryKey } from './spellcheckEngine';
 import {
@@ -98,11 +116,38 @@ import {
   listRecentCloudSessions,
   migrateOrSaveAsCloudSession,
   openCloudSessionById,
+  peekCloudSessionRecordById,
   readCloudSessionBlob,
   removeRecentCloudSessionEntry,
   sanitizeFolderName,
   updateSessionPreferences,
 } from './sessionFolderSimulator';
+import {
+  LyricistAudioItem,
+  LyricistAvatarCrop,
+  LyricistImageItem,
+  LyricistProfileAvatar,
+  LyricistVideoItem,
+  blobToDataUrl,
+  buildLyricistExportBundle,
+  buildLyricistMultimodalContext,
+  dataUrlToBlob,
+  deleteAllMediaForLyricist,
+  deleteLyricistMediaBlob,
+  extractRawLyricistsFromParsedJson,
+  formatFileSize,
+  formatMediaDuration,
+  formatPersonalityCharCount,
+  getLyricistMediaBlob,
+  hydrateImportedLyricist,
+  isAnyAudioFile,
+  isAnyImageFile,
+  isAnyVideoFile,
+  normalizeLyricistAvatarCrop,
+  probeAudioDurationSec,
+  probeVideoMetadata,
+  saveLyricistMediaBlob,
+} from './lyricistProfileStore';
 import {
   DashboardTab,
   GlobalSaveToastBanner,
@@ -113,10 +158,21 @@ import {
   VirtualFolderInspectorModal,
 } from './StartupDashboardModal';
 import { LyricsFontSizeMode, LyricsTopMenuBar } from './LyricsTopMenuBar';
+import { StudioTooltipLayer } from './StudioTooltipLayer';
 import { AiWorkspace } from './AiWorkspace';
+import { LiveVoiceCallOverlay } from './LiveVoiceCallOverlay';
+import {
+  createVoiceSpeechQueueController,
+  refineDictatedTextClient,
+} from './voiceAudioUtils';
 import {
   DEFAULT_AI_SESSION_MODEL_SETTINGS,
+  DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS,
+  buildAiSessionSnapshotText,
+  detectAiTaskKindFromPrompt,
   normalizeAiSessionModelSettings,
+  normalizeAiVoiceBehaviorSettings,
+  resolveOptimalAiModelForTask,
 } from './aiWorkspaceTypes';
 import type {
   AiBotDefinition,
@@ -128,6 +184,7 @@ import type {
   AiSessionModelSettings,
   AiSessionSnapshotInput,
   AiStudioAction,
+  AiVoiceBehaviorSettings,
 } from './aiWorkspaceTypes';
 import {
   isDevEditorPreviewHost,
@@ -357,6 +414,15 @@ function cloneLyricistsList(items: PreviewLyricist[]): PreviewLyricist[] {
     referenceLyrics: Array.isArray(l.referenceLyrics)
       ? l.referenceLyrics.map((r) => ({ ...r }))
       : [],
+    profilePicture: l.profilePicture
+      ? {
+          ...l.profilePicture,
+          crop: l.profilePicture.crop ? { ...l.profilePicture.crop } : { zoom: 1, panX: 0, panY: 0 },
+        }
+      : null,
+    audioFiles: Array.isArray(l.audioFiles) ? l.audioFiles.map((a) => ({ ...a })) : [],
+    imageFiles: Array.isArray(l.imageFiles) ? l.imageFiles.map((im) => ({ ...im })) : [],
+    videoFiles: Array.isArray(l.videoFiles) ? l.videoFiles.map((v) => ({ ...v })) : [],
   }));
 }
 
@@ -738,6 +804,10 @@ interface PreviewLyricist {
   sampleLyrics: string;
   styleNotes: string;
   voiceProfile: string;
+  profilePicture?: LyricistProfileAvatar | null;
+  audioFiles?: LyricistAudioItem[];
+  imageFiles?: LyricistImageItem[];
+  videoFiles?: LyricistVideoItem[];
 }
 
 function countPreviewLines(text: string): number {
@@ -888,7 +958,7 @@ const DOWNLOAD_ITEMS = [
 const TEST_LEDGER = [
   {
     category: '1. Unit Tests',
-    scope: 'D: storage & cache env scoping, Lyricist CRUD/validation/240-char Personality/unlimited refs & Reference Library + Image OCR/vibe & legacy migration, 7-mode Lyricist prompt matrix, blank defaults, universal audio validation, BPM/Key DSP accuracy, tempo/key/rhyme helpers, Qwen <think> stripping, exact HTML/Preview placeholders & Window 1/2/3/4 copy, upload labels/icons & menu order',
+    scope: 'D: storage & cache env scoping, Lyricist CRUD/validation/uncapped Personality/unlimited refs & Reference Library + Image OCR/vibe & legacy migration, 7-mode Lyricist prompt matrix, blank defaults, universal audio validation, BPM/Key DSP accuracy, tempo/key/rhyme helpers, Qwen <think> stripping, exact HTML/Preview placeholders & Window 1/2/3/4 copy, upload labels/icons & menu order',
     status: 'PASS',
     evidence: '17 unit & HTML/preview structure tests passed via python3 -m unittest',
   },
@@ -1275,6 +1345,9 @@ function computePreviewViewportLocked(): boolean {
   const doc = document as Document & { webkitFullscreenElement?: Element | null };
   if (doc.fullscreenElement || doc.webkitFullscreenElement) return true;
   if (window.matchMedia?.('(display-mode: fullscreen)')?.matches) return true;
+  const iw = Number(window.innerWidth) || 1280;
+  const ih = Number(window.innerHeight) || 720;
+  if (iw >= 768 && ih >= 480) return true;
   const ow = Number(window.outerWidth) || 0;
   const oh = Number(window.outerHeight) || 0;
   const aw = Number(window.screen?.availWidth) || 0;
@@ -1285,7 +1358,7 @@ function computePreviewViewportLocked(): boolean {
   if (aw > 0 && ah > 0 && ow > 0 && oh > 0) {
     return ow >= aw - 40 && oh >= ah - 130;
   }
-  return (Number(window.innerWidth) || 1280) >= 1024;
+  return iw >= 1024;
 }
 
 export default function App() {
@@ -1425,6 +1498,41 @@ export default function App() {
   const [lyricsPreviewFullscreen, setLyricsPreviewFullscreen] = useState<boolean>(false);
   const lyricsPreviewFullscreenRef = useRef<boolean>(false);
   lyricsPreviewFullscreenRef.current = lyricsPreviewFullscreen;
+  const [lyricsDictating, setLyricsDictating] = useState<boolean>(false);
+  const [lyricsTranscribing, setLyricsTranscribing] = useState<boolean>(false);
+  const [lyricsRecordingTranscribe, setLyricsRecordingTranscribe] = useState<boolean>(false);
+  const [lyricsMicLabel, setLyricsMicLabel] = useState<string>('');
+  const [lyricsAudioInputs, setLyricsAudioInputs] = useState<RankedAudioInputDevice[]>([]);
+  const [lyricsAutoInputMode, setLyricsAutoInputMode] = useState<boolean>(true);
+  const [lyricsSelectedInputId, setLyricsSelectedInputId] = useState<string>('');
+  const [lyricsSelectedChannel, setLyricsSelectedChannel] = useState<'Input 1' | 'Input 2' | 'Stereo (1+2)'>('Input 1');
+  const [lyricsMicLevel, setLyricsMicLevel] = useState<number>(0);
+  const [lyricsPlusMenuOpen, setLyricsPlusMenuOpen] = useState<boolean>(false);
+  const [lyricsPendingTranscript, setLyricsPendingTranscript] = useState<{
+    id: string;
+    name: string;
+    text: string;
+    formattedText: string;
+  } | null>(null);
+  const [lyricsVoiceOpen, setLyricsVoiceOpen] = useState<boolean>(false);
+  const [lyricsVoiceSettings, setLyricsVoiceSettings] = useState<AiVoiceBehaviorSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('songwriter_ai_voice_settings');
+      if (raw) return normalizeAiVoiceBehaviorSettings(JSON.parse(raw));
+    } catch {}
+    return DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS;
+  });
+  const lyricsSpeechQueueRef = useRef(createVoiceSpeechQueueController());
+  const lyricsVoiceHistoryRef = useRef<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
+  const lyricsSpeechRecRef = useRef<any>(null);
+  const lyricsMediaRecRef = useRef<MediaRecorder | null>(null);
+  const lyricsMicStreamRef = useRef<MediaStream | null>(null);
+  const lyricsMicAudioCtxRef = useRef<AudioContext | null>(null);
+  const lyricsMicLevelRafRef = useRef<number>(0);
+  const lyricsDictatePrefixRef = useRef<string>('');
+  const lyricsTranscribeRecRef = useRef<MediaRecorder | null>(null);
+  const lyricsTranscribeStreamRef = useRef<MediaStream | null>(null);
+  const lyricsAudioFileInputRef = useRef<HTMLInputElement | null>(null);
   const [fullscreenSheetWidths, setFullscreenSheetWidths] = useState<Record<string, number>>(() => {
     try {
       const raw = window.localStorage.getItem('songwriter_preview_fs_sheet_widths');
@@ -1464,6 +1572,91 @@ export default function App() {
   activeSheetIdRef.current = activeSheetId;
 
   const [setupOpen, setSetupOpen] = useState<boolean>(true);
+  type TopbarOrderId = 'setup' | 'preview' | 'studio' | 'ai';
+  const DEFAULT_TOPBAR_ORDER: TopbarOrderId[] = ['setup', 'preview', 'studio', 'ai'];
+  const [topbarTabOrder, setTopbarTabOrder] = useState<TopbarOrderId[]>(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('songwriter_topbar_nav_order') || 'null');
+      if (Array.isArray(saved)) {
+        const valid = saved.filter((x): x is TopbarOrderId =>
+          x === 'setup' || x === 'preview' || x === 'studio' || x === 'ai'
+        );
+        const unique = Array.from(new Set<TopbarOrderId>([...valid, ...DEFAULT_TOPBAR_ORDER]));
+        if (unique.length === 4) return unique;
+      }
+    } catch {}
+    return DEFAULT_TOPBAR_ORDER;
+  });
+  const [draggingTopbarId, setDraggingTopbarId] = useState<TopbarOrderId | null>(null);
+  const topbarDragRef = useRef<{
+    id: TopbarOrderId | null;
+    startX: number;
+    moved: boolean;
+  }>({ id: null, startX: 0, moved: false });
+  const topbarBtnRefs = useRef<Partial<Record<TopbarOrderId, HTMLButtonElement | null>>>({});
+  const topbarSuppressClickRef = useRef<TopbarOrderId | null>(null);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('songwriter_topbar_nav_order', JSON.stringify(topbarTabOrder));
+    } catch {}
+  }, [topbarTabOrder]);
+  useEffect(() => {
+    if (!draggingTopbarId) return;
+    const onMove = (ev: PointerEvent) => {
+      const st = topbarDragRef.current;
+      if (!st.id) return;
+      if (!st.moved && Math.abs(ev.clientX - st.startX) >= 5) {
+        st.moved = true;
+      }
+      if (!st.moved) return;
+      const draggedId = st.id;
+      setTopbarTabOrder((prev) => {
+        const curIdx = prev.indexOf(draggedId);
+        if (curIdx < 0) return prev;
+        let targetIdx = curIdx;
+        for (let i = 0; i < prev.length; i++) {
+          const otherId = prev[i];
+          if (otherId === draggedId) continue;
+          const el = topbarBtnRefs.current[otherId];
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0) continue;
+          const mid = r.left + r.width / 2;
+          if (i < curIdx && ev.clientX < mid) {
+            targetIdx = i;
+            break;
+          }
+          if (i > curIdx && ev.clientX > mid) {
+            targetIdx = i;
+          }
+        }
+        if (targetIdx === curIdx) return prev;
+        const next = [...prev];
+        next.splice(curIdx, 1);
+        next.splice(targetIdx, 0, draggedId);
+        return next;
+      });
+    };
+    const onUp = () => {
+      const st = topbarDragRef.current;
+      if (st.id && st.moved) {
+        topbarSuppressClickRef.current = st.id;
+        window.setTimeout(() => {
+          if (topbarSuppressClickRef.current === st.id) topbarSuppressClickRef.current = null;
+        }, 120);
+      }
+      topbarDragRef.current = { id: null, startX: 0, moved: false };
+      setDraggingTopbarId(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingTopbarId]);
   const [setupWidth, setSetupWidth] = useState<number>(() => {
     try {
       const raw = Number(window.localStorage.getItem('songwriter_preview_setup_width'));
@@ -1644,26 +1837,84 @@ export default function App() {
   });
 
   const [lyricistModalOpen, setLyricistModalOpen] = useState<boolean>(false);
-  const [lyricistModalView, setLyricistModalView] = useState<'list' | 'form' | 'browse' | 'new_lyrics'>('list');
+  const [lyricistModalView, setLyricistModalView] = useState<'list' | 'form' | 'browse' | 'new_lyrics' | 'import'>('list');
   const [editingLyricistId, setEditingLyricistId] = useState<string | null>(null);
   const [lyricistNameDraft, setLyricistNameDraft] = useState<string>('');
   const [lyricistPersonalityDraft, setLyricistPersonalityDraft] = useState<string>('');
   const [personalityHelpOpen, setPersonalityHelpOpen] = useState<boolean>(false);
   const [draftLyricistRefs, setDraftLyricistRefs] = useState<PreviewLyricistRefItem[]>([]);
+  const [draftLyricistAvatar, setDraftLyricistAvatar] = useState<LyricistProfileAvatar | null>(null);
+  const [draftLyricistAudioFiles, setDraftLyricistAudioFiles] = useState<LyricistAudioItem[]>([]);
+  const [draftLyricistImageFiles, setDraftLyricistImageFiles] = useState<LyricistImageItem[]>([]);
+  const [draftLyricistVideoFiles, setDraftLyricistVideoFiles] = useState<LyricistVideoItem[]>([]);
+  const [avatarViewerTarget, setAvatarViewerTarget] = useState<{
+    lyricistId: string | null;
+    name: string;
+    avatar: LyricistProfileAvatar | null;
+    isDraft: boolean;
+  } | null>(null);
+  const [isDraggingAvatar, setIsDraggingAvatar] = useState<boolean>(false);
+  const avatarFormStageRef = useRef<HTMLDivElement | null>(null);
+  const avatarFullStageRef = useRef<HTMLDivElement | null>(null);
+  const avatarHoverTargetRef = useRef<'form' | 'full' | null>(null);
+  const avatarCropRef = useRef<LyricistAvatarCrop>({ zoom: 1, panX: 0, panY: 0 });
+  const avatarTargetRef = useRef<{ lyricistId: string | null; isDraft: boolean }>({
+    lyricistId: null,
+    isDraft: true,
+  });
+  const avatarDragRef = useRef<{
+    dragging: boolean;
+    moved: boolean;
+    suppressClick: boolean;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    boxWidth: number;
+    boxHeight: number;
+  }>({
+    dragging: false,
+    moved: false,
+    suppressClick: false,
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    boxWidth: 120,
+    boxHeight: 120,
+  });
+  const [lyricsAddChoiceOpen, setLyricsAddChoiceOpen] = useState<boolean>(false);
+  const [importSessionCandidates, setImportSessionCandidates] = useState<
+    Array<{
+      key: string;
+      sessionId: string;
+      sessionName: string;
+      updatedAt: string;
+      lyricist: Record<string, unknown>;
+      checked: boolean;
+    }>
+  >([]);
+  const [importSessionLoading, setImportSessionLoading] = useState<boolean>(false);
+  const [lyricistMediaPreviewUrls, setLyricistMediaPreviewUrls] = useState<Record<string, string>>({});
   const [savedLibraryRefs, setSavedLibraryRefs] = useState<PreviewBrowseCandidate[]>([]);
   const [editingDraftRefIdx, setEditingDraftRefIdx] = useState<number | null>(null);
   const [editingLibraryRefId, setEditingLibraryRefId] = useState<string | null>(null);
   const [editingAudioRefId, setEditingAudioRefId] = useState<string | null>(null);
   const [newLyricsReturnView, setNewLyricsReturnView] = useState<'form' | 'browse' | 'close_audio_ref'>('form');
-  const [browseTab, setBrowseTab] = useState<'lyrics' | 'songs'>('lyrics');
+  const [browseTab, setBrowseTab] = useState<'lyrics' | 'audio' | 'images' | 'videos'>('lyrics');
   const [browseSearch, setBrowseSearch] = useState<string>('');
   const [browseCandidates, setBrowseCandidates] = useState<PreviewBrowseCandidate[]>([]);
   const [browseError, setBrowseError] = useState<string | null>(null);
+  const [newRefTitleDraft, setNewRefTitleDraft] = useState<string>('');
   const [newRefTextDraft, setNewRefTextDraft] = useState<string>('');
   const [newLyricsError, setNewLyricsError] = useState<string | null>(null);
   const [lyricistFormError, setLyricistFormError] = useState<string | null>(null);
   const [lyricistImportStatus, setLyricistImportStatus] = useState<string | null>(null);
   const browseFileInputRef = useRef<HTMLInputElement | null>(null);
+  const browseAudioInputRef = useRef<HTMLInputElement | null>(null);
+  const browseImageInputRef = useRef<HTMLInputElement | null>(null);
+  const browseVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const lyricistAvatarInputRef = useRef<HTMLInputElement | null>(null);
   const lyricistImportInputRef = useRef<HTMLInputElement | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -3625,6 +3876,22 @@ export default function App() {
               setArtworkCrop(clamped);
             }
           }
+        } else if (avatarHoverTargetRef.current === 'form' || avatarHoverTargetRef.current === 'full') {
+          const cur = avatarCropRef.current;
+          if (cur.zoom > 1) {
+            e.preventDefault();
+            const step = 0.06;
+            const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
+            const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
+            const clamped = normalizeLyricistAvatarCrop({
+              zoom: cur.zoom,
+              panX: cur.panX + dx,
+              panY: cur.panY + dy,
+            });
+            if (clamped.panX !== cur.panX || clamped.panY !== cur.panY) {
+              applyAvatarCropRef.current(clamped);
+            }
+          }
         }
       }
     };
@@ -3745,6 +4012,25 @@ export default function App() {
           const nextPanX = artworkDragRef.current.startPanX + dx / boxW;
           const nextPanY = artworkDragRef.current.startPanY + dy / boxH;
           setArtworkCrop(clampArtworkCrop(curZoom, nextPanX, nextPanY));
+        }
+        return;
+      }
+      if (avatarDragRef.current.dragging) {
+        const curZoom = avatarCropRef.current.zoom;
+        const dx = clientX - avatarDragRef.current.startX;
+        const dy = clientY - avatarDragRef.current.startY;
+        if (Math.hypot(dx, dy) > 4) {
+          avatarDragRef.current.moved = true;
+          avatarDragRef.current.suppressClick = true;
+        }
+        if (curZoom > 1) {
+          const boxW = Math.max(80, avatarDragRef.current.boxWidth || 120);
+          const boxH = Math.max(80, avatarDragRef.current.boxHeight || boxW);
+          const nextPanX = avatarDragRef.current.startPanX + dx / boxW;
+          const nextPanY = avatarDragRef.current.startPanY + dy / boxH;
+          applyAvatarCropRef.current(
+            normalizeLyricistAvatarCrop({ zoom: curZoom, panX: nextPanX, panY: nextPanY })
+          );
         }
         return;
       }
@@ -3906,6 +4192,19 @@ export default function App() {
           artworkDragRef.current.suppressClick = false;
         }
       }
+      if (avatarDragRef.current.dragging) {
+        const wasMoved = avatarDragRef.current.moved;
+        avatarDragRef.current.dragging = false;
+        avatarDragRef.current.moved = false;
+        setIsDraggingAvatar(false);
+        if (wasMoved) {
+          setTimeout(() => {
+            avatarDragRef.current.suppressClick = false;
+          }, 60);
+        } else {
+          avatarDragRef.current.suppressClick = false;
+        }
+      }
       if (setupResizeRef.current.resizing) {
         setupResizeRef.current.resizing = false;
         setIsResizingSetup(false);
@@ -4008,6 +4307,22 @@ export default function App() {
       if (full) full.removeEventListener('wheel', onWheel);
     };
   }, [imageRefs.length, safeImageIndex, artworkModalOpen, setupOpen, activeTab]);
+
+  useEffect(() => {
+    const formAv = avatarFormStageRef.current;
+    const fullAv = avatarFullStageRef.current;
+    const onAvWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyAvatarWheelZoomRef.current(ev.deltaY);
+    };
+    if (formAv) formAv.addEventListener('wheel', onAvWheel, { passive: false });
+    if (fullAv) fullAv.addEventListener('wheel', onAvWheel, { passive: false });
+    return () => {
+      if (formAv) formAv.removeEventListener('wheel', onAvWheel);
+      if (fullAv) fullAv.removeEventListener('wheel', onAvWheel);
+    };
+  }, [lyricistModalOpen, lyricistModalView, avatarViewerTarget, draftLyricistAvatar]);
 
   const totalBundleKb = useMemo(() => {
     const sum = bundleFiles.reduce((acc, f) => acc + f.bytes, 0);
@@ -4245,6 +4560,389 @@ export default function App() {
         node.setSelectionRange(nextCaret, nextCaret);
       }
     });
+  };
+
+  const insertTextAtActiveSheetCursor = (rawText: string, explicitSheetId?: string) => {
+    const clean = String(rawText || '').trim();
+    if (!clean) return;
+    const targetId = resolveTargetSheetId(explicitSheetId);
+    const sheet = sheetsRef.current.find((s) => s.id === targetId);
+    if (!sheet) return;
+    const ta = sheetTextareaRefs.current[targetId];
+    const existing = sheet.lyricsText || '';
+    const start = ta?.selectionStart ?? existing.length;
+    const end = ta?.selectionEnd ?? start;
+    const before = existing.slice(0, start);
+    const after = existing.slice(end);
+    const sepBefore = before.length > 0 && !/[\s\n]$/.test(before) ? '\n' : '';
+    const sepAfter = after.length > 0 && !/^[\s\n]/.test(after) ? '\n' : '';
+    const inserted = `${sepBefore}${clean}${sepAfter}`;
+    const nextText = `${before}${inserted}${after}`;
+    pushSheetsHistory();
+    setSheets((prev) =>
+      prev.map((s) => (s.id === targetId ? { ...s, lyricsText: nextText } : s))
+    );
+    setActiveSheetId(targetId);
+    const nextCaret = before.length + inserted.length;
+    requestAnimationFrame(() => {
+      const node = sheetTextareaRefs.current[targetId];
+      if (node) {
+        node.focus();
+        node.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const selectedLyricsAudioInput = useMemo(
+    () => selectPreferredAudioInput(lyricsAudioInputs, lyricsSelectedInputId, lyricsAutoInputMode),
+    [lyricsAudioInputs, lyricsSelectedInputId, lyricsAutoInputMode]
+  );
+
+  const refreshLyricsAudioInputs = useCallback(async () => {
+    try {
+      const list = await listBrowserAudioInputs();
+      setLyricsAudioInputs(list);
+      if (lyricsAutoInputMode && list[0]) {
+        setLyricsSelectedInputId(list[0].deviceId);
+        setLyricsMicLabel(list[0].label);
+      }
+    } catch {}
+  }, [lyricsAutoInputMode]);
+
+  useEffect(() => {
+    void refreshLyricsAudioInputs();
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
+    const onDevChange = () => {
+      void refreshLyricsAudioInputs();
+    };
+    navigator.mediaDevices.addEventListener('devicechange', onDevChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', onDevChange);
+    };
+  }, [refreshLyricsAudioInputs]);
+
+  useEffect(() => {
+    let alive = true;
+    const syncVoice = async () => {
+      try {
+        const resp = await fetch('/api/voice/state');
+        const data = await resp.json().catch(() => null);
+        if (alive && data?.settings) {
+          setLyricsVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+        }
+      } catch {}
+    };
+    void syncVoice();
+    const onVoiceUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail) {
+        setLyricsVoiceSettings(normalizeAiVoiceBehaviorSettings(detail));
+      } else {
+        void syncVoice();
+      }
+    };
+    window.addEventListener('songwriter-voice-settings-updated', onVoiceUpdated as EventListener);
+    return () => {
+      alive = false;
+      window.removeEventListener('songwriter-voice-settings-updated', onVoiceUpdated as EventListener);
+    };
+  }, []);
+
+  const stopLyricsMicMeter = () => {
+    setLyricsMicLevel(0);
+    if (lyricsMicLevelRafRef.current) {
+      cancelAnimationFrame(lyricsMicLevelRafRef.current);
+      lyricsMicLevelRafRef.current = 0;
+    }
+    if (lyricsMicAudioCtxRef.current) {
+      try {
+        void lyricsMicAudioCtxRef.current.close();
+      } catch {}
+      lyricsMicAudioCtxRef.current = null;
+    }
+  };
+
+  const startLyricsMicMeter = (stream: MediaStream) => {
+    stopLyricsMicMeter();
+    try {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      lyricsMicAudioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!lyricsMicAudioCtxRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / Math.max(1, data.length));
+        setLyricsMicLevel(Math.min(1, rms * 3.8));
+        lyricsMicLevelRafRef.current = requestAnimationFrame(tick);
+      };
+      lyricsMicLevelRafRef.current = requestAnimationFrame(tick);
+    } catch {}
+  };
+
+  const openPreferredLyricsMicStream = async (): Promise<MediaStream | null> => {
+    if (!navigator.mediaDevices?.getUserMedia) return null;
+    const prefId = selectedLyricsAudioInput?.deviceId;
+    try {
+      if (prefId && prefId !== 'default') {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: { exact: prefId },
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+      }
+    } catch {
+      // Fallback to OS default input
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      return null;
+    }
+  };
+
+  const stopLyricsDictation = () => {
+    setLyricsDictating(false);
+    stopLyricsMicMeter();
+    if (lyricsSpeechRecRef.current) {
+      try {
+        lyricsSpeechRecRef.current.stop();
+      } catch {}
+      lyricsSpeechRecRef.current = null;
+    }
+    if (lyricsMediaRecRef.current && lyricsMediaRecRef.current.state !== 'inactive') {
+      try {
+        lyricsMediaRecRef.current.stop();
+      } catch {}
+      lyricsMediaRecRef.current = null;
+    }
+    if (lyricsMicStreamRef.current) {
+      lyricsMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      lyricsMicStreamRef.current = null;
+    }
+  };
+
+  const stopLyricsTranscribeRecording = () => {
+    setLyricsRecordingTranscribe(false);
+    stopLyricsMicMeter();
+    if (lyricsTranscribeRecRef.current && lyricsTranscribeRecRef.current.state !== 'inactive') {
+      try {
+        lyricsTranscribeRecRef.current.stop();
+      } catch {}
+    }
+    if (lyricsTranscribeStreamRef.current) {
+      lyricsTranscribeStreamRef.current.getTracks().forEach((t) => t.stop());
+      lyricsTranscribeStreamRef.current = null;
+    }
+  };
+
+  const buildActiveSessionVocab = () =>
+    buildSessionVocabularyPrompt({
+      songTitle: preview.title || (activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : ''),
+      subject: preview.subject || '',
+      lyricistNames: lyricists.map((l) => l.name),
+      lyricsTexts: sheetsRef.current.map((s) => s.lyricsText || ''),
+    });
+
+  const handleLyricsDictateToggle = async () => {
+    if (lyricsDictating) {
+      stopLyricsDictation();
+      return;
+    }
+    if (lyricsRecordingTranscribe) stopLyricsTranscribeRecording();
+    setLyricsPlusMenuOpen(false);
+    lyricsDictatePrefixRef.current = aiRequest.trim();
+    setLyricsDictating(true);
+
+    let stream: MediaStream | null = null;
+    try {
+      const inputs = await listBrowserAudioInputs();
+      const preferred = selectPreferredAudioInput(inputs, lyricsSelectedInputId, lyricsAutoInputMode);
+      if (preferred) setLyricsMicLabel(preferred.label);
+    } catch {}
+
+    stream = await openPreferredLyricsMicStream();
+    if (stream) {
+      lyricsMicStreamRef.current = stream;
+      startLyricsMicMeter(stream);
+      void refreshLyricsAudioInputs();
+    }
+
+    const w = window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (SR) {
+      try {
+        const rec = new SR();
+        rec.lang = 'en-US';
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.onresult = (ev: any) => {
+          const transcript = Array.from(ev.results || [])
+            .map((r: any) => r[0]?.transcript || '')
+            .join(' ')
+            .trim();
+          const lastResult = ev.results?.[ev.results.length - 1];
+          const isFinal = Boolean(lastResult?.isFinal);
+          if (transcript) {
+            const spokenOut =
+              isFinal && lyricsVoiceSettings.dictationRefinement
+                ? refineDictatedTextClient(transcript)
+                : transcript;
+            const prefix = lyricsDictatePrefixRef.current;
+            setAiRequest(prefix ? `${prefix} ${spokenOut}`.trim() : spokenOut);
+          }
+        };
+        rec.onerror = () => stopLyricsDictation();
+        rec.onend = () => stopLyricsDictation();
+        lyricsSpeechRecRef.current = rec;
+        rec.start();
+        return;
+      } catch {}
+    }
+
+    if (stream && typeof MediaRecorder !== 'undefined') {
+      try {
+        const mr = new MediaRecorder(stream);
+        lyricsMediaRecRef.current = mr;
+        const blobs: Blob[] = [];
+        mr.ondataavailable = (e) => {
+          if (e.data.size > 0) blobs.push(e.data);
+        };
+        mr.onstop = async () => {
+          const blob = new Blob(blobs, { type: mr.mimeType || 'audio/webm' });
+          if (blob.size <= 0) return;
+          setLyricsTranscribing(true);
+          try {
+            const tx = await transcribeAudioBlob(blob, {
+              filename: 'lyrics_dictation.webm',
+              sessionVocab: buildActiveSessionVocab(),
+              sessionId: activeSessionRecord.sessionId,
+              saveToSession: false,
+            });
+            if (tx.ok && tx.text) {
+              const spokenOut = lyricsVoiceSettings.dictationRefinement
+                ? refineDictatedTextClient(tx.text)
+                : tx.text;
+              setAiRequest((prev) => `${prev} ${spokenOut}`.trim());
+            }
+          } finally {
+            setLyricsTranscribing(false);
+          }
+        };
+        mr.start();
+      } catch {
+        stopLyricsDictation();
+      }
+    } else {
+      stopLyricsDictation();
+    }
+  };
+
+  const handleLyricsRecordAndTranscribeToggle = async () => {
+    if (lyricsRecordingTranscribe) {
+      stopLyricsTranscribeRecording();
+      return;
+    }
+    if (lyricsDictating) stopLyricsDictation();
+    setLyricsPlusMenuOpen(false);
+    const stream = await openPreferredLyricsMicStream();
+    if (!stream || typeof MediaRecorder === 'undefined') {
+      setPreviewAiError('Microphone capture is unavailable in this browser/sandbox.');
+      return;
+    }
+    lyricsTranscribeStreamRef.current = stream;
+    startLyricsMicMeter(stream);
+    void refreshLyricsAudioInputs();
+    setLyricsRecordingTranscribe(true);
+    try {
+      const mr = new MediaRecorder(stream);
+      lyricsTranscribeRecRef.current = mr;
+      const chunks: Blob[] = [];
+      mr.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
+      mr.onstop = async () => {
+        lyricsTranscribeRecRef.current = null;
+        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+        if (blob.size <= 0) return;
+        setLyricsTranscribing(true);
+        try {
+          const tx = await transcribeAudioBlob(blob, {
+            filename: `lyrics_recording_${Date.now()}.webm`,
+            sessionVocab: buildActiveSessionVocab(),
+            sessionId: activeSessionRecord.sessionId,
+            saveToSession: activeSessionRecord.mode === 'saved',
+          });
+          if (tx.ok && tx.text) {
+            const formattedLines = tx.segments.length
+              ? tx.segments.map((s) => `[${formatShortTimestamp(s.start)}] ${s.text}`).join('\n')
+              : tx.text;
+            setLyricsPendingTranscript({
+              id: `ltx_${Date.now().toString(36)}`,
+              name: 'Recorded Audio',
+              text: tx.text,
+              formattedText: formattedLines,
+            });
+            showGlobalSaveToastMsg('Audio transcribed — send to AI or insert directly into Lyrics sheet');
+          } else {
+            setPreviewAiError(tx.technicalReason || tx.error || 'Could not transcribe recorded audio.');
+          }
+        } finally {
+          setLyricsTranscribing(false);
+        }
+      };
+      mr.start();
+    } catch (err) {
+      stopLyricsTranscribeRecording();
+      setPreviewAiError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLyricsTranscribeFile = async (file: File | null) => {
+    if (!file) return;
+    setLyricsPlusMenuOpen(false);
+    setLyricsTranscribing(true);
+    try {
+      const tx = await transcribeAudioBlob(file, {
+        filename: file.name,
+        sessionVocab: buildActiveSessionVocab(),
+        sessionId: activeSessionRecord.sessionId,
+        saveToSession: activeSessionRecord.mode === 'saved',
+      });
+      if (tx.ok && tx.text) {
+        const formattedLines = tx.segments.length
+          ? tx.segments.map((s) => `[${formatShortTimestamp(s.start)}] ${s.text}`).join('\n')
+          : tx.text;
+        setLyricsPendingTranscript({
+          id: `ltx_${Date.now().toString(36)}`,
+          name: file.name,
+          text: tx.text,
+          formattedText: formattedLines,
+        });
+        showGlobalSaveToastMsg(`Transcribed "${file.name}" — send to AI or insert directly into Lyrics sheet`);
+      } else {
+        setPreviewAiError(tx.technicalReason || tx.error || 'Could not transcribe that audio file.');
+      }
+    } catch (err) {
+      setPreviewAiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLyricsTranscribing(false);
+    }
   };
 
   const lockSelectedLines = (explicitStart?: number, explicitEnd?: number, explicitSheetId?: string) => {
@@ -4846,19 +5544,159 @@ export default function App() {
     setCowriterDropdownOpen(false);
   };
 
+  const ensureLyricistMediaUrl = useCallback(async (mediaKey?: string, fallbackDataUrl?: string) => {
+    if (!mediaKey) return fallbackDataUrl || '';
+    if (lyricistMediaPreviewUrls[mediaKey]) return lyricistMediaPreviewUrls[mediaKey];
+    const blob = await getLyricistMediaBlob(mediaKey);
+    if (blob) {
+      const url = URL.createObjectURL(blob);
+      setLyricistMediaPreviewUrls((prev) => (prev[mediaKey] ? prev : { ...prev, [mediaKey]: url }));
+      return url;
+    }
+    return fallbackDataUrl || '';
+  }, [lyricistMediaPreviewUrls]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const keysToLoad: Array<{ key: string; fallback?: string }> = [];
+    for (const l of lyricists) {
+      if (l.profilePicture?.mediaKey && !lyricistMediaPreviewUrls[l.profilePicture.mediaKey]) {
+        keysToLoad.push({ key: l.profilePicture.mediaKey, fallback: l.profilePicture.dataUrl });
+      }
+    }
+    if (draftLyricistAvatar?.mediaKey && !lyricistMediaPreviewUrls[draftLyricistAvatar.mediaKey]) {
+      keysToLoad.push({ key: draftLyricistAvatar.mediaKey, fallback: draftLyricistAvatar.dataUrl });
+    }
+    for (const im of draftLyricistImageFiles) {
+      if (im.mediaKey && !lyricistMediaPreviewUrls[im.mediaKey]) {
+        keysToLoad.push({ key: im.mediaKey, fallback: im.dataUrl });
+      }
+    }
+    for (const v of draftLyricistVideoFiles) {
+      if (v.mediaKey && !lyricistMediaPreviewUrls[v.mediaKey]) {
+        keysToLoad.push({ key: v.mediaKey, fallback: v.dataUrl });
+      }
+    }
+    for (const a of draftLyricistAudioFiles) {
+      if (a.mediaKey && !lyricistMediaPreviewUrls[a.mediaKey]) {
+        keysToLoad.push({ key: a.mediaKey, fallback: a.dataUrl });
+      }
+    }
+    if (keysToLoad.length === 0) return;
+    (async () => {
+      const updates: Record<string, string> = {};
+      for (const item of keysToLoad) {
+        if (cancelled) return;
+        const blob = await getLyricistMediaBlob(item.key);
+        if (blob) {
+          updates[item.key] = URL.createObjectURL(blob);
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setLyricistMediaPreviewUrls((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    lyricists,
+    draftLyricistAvatar,
+    draftLyricistAudioFiles,
+    draftLyricistImageFiles,
+    draftLyricistVideoFiles,
+    lyricistMediaPreviewUrls,
+  ]);
+
+  const getLyricistAvatarDisplayUrl = (avatar?: LyricistProfileAvatar | null): string => {
+    if (!avatar) return '';
+    if (avatar.mediaKey && lyricistMediaPreviewUrls[avatar.mediaKey]) {
+      return lyricistMediaPreviewUrls[avatar.mediaKey];
+    }
+    return avatar.dataUrl || '';
+  };
+
+  const getLyricistAvatarTransform = (avatar?: LyricistProfileAvatar | null): string | undefined => {
+    const c = normalizeLyricistAvatarCrop(avatar?.crop);
+    if (c.zoom <= 1.001) return undefined;
+    return `translate(${(c.panX * 100).toFixed(4)}%, ${
+      Math.abs(c.panY) < 0.00005 ? '0%' : `${(c.panY * 100).toFixed(4)}%`
+    }) scale(${c.zoom})`;
+  };
+
+  const activeAvatarObj = avatarViewerTarget ? avatarViewerTarget.avatar : draftLyricistAvatar;
+  avatarCropRef.current = normalizeLyricistAvatarCrop(activeAvatarObj?.crop);
+  avatarTargetRef.current = avatarViewerTarget
+    ? { lyricistId: avatarViewerTarget.lyricistId, isDraft: avatarViewerTarget.isDraft }
+    : { lyricistId: editingLyricistId, isDraft: true };
+
+  const applyAvatarCrop = (nextCrop: LyricistAvatarCrop) => {
+    const clamped = normalizeLyricistAvatarCrop(nextCrop);
+    avatarCropRef.current = clamped;
+    const tgt = avatarTargetRef.current;
+    if (tgt.isDraft) {
+      setDraftLyricistAvatar((prev) => (prev ? { ...prev, crop: clamped } : prev));
+      if (editingLyricistId) {
+        setLyricists((prev) =>
+          prev.map((l) =>
+            l.id === editingLyricistId && l.profilePicture
+              ? { ...l, profilePicture: { ...l.profilePicture, crop: clamped } }
+              : l
+          )
+        );
+      }
+    } else if (tgt.lyricistId) {
+      setLyricists((prev) =>
+        prev.map((l) =>
+          l.id === tgt.lyricistId && l.profilePicture
+            ? { ...l, profilePicture: { ...l.profilePicture, crop: clamped } }
+            : l
+        )
+      );
+      if (editingLyricistId === tgt.lyricistId) {
+        setDraftLyricistAvatar((prev) => (prev ? { ...prev, crop: clamped } : prev));
+      }
+    }
+    setAvatarViewerTarget((prev) =>
+      prev && prev.avatar ? { ...prev, avatar: { ...prev.avatar, crop: clamped } } : prev
+    );
+  };
+  const applyAvatarCropRef = useRef(applyAvatarCrop);
+  applyAvatarCropRef.current = applyAvatarCrop;
+
+  const applyAvatarWheelZoom = (deltaY: number) => {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    if (!activeAvatarObj) return;
+    const cur = avatarCropRef.current;
+    const step = Math.min(0.35, Math.max(0.08, Math.abs(deltaY) * 0.0015));
+    const candidateZoom = deltaY < 0 ? cur.zoom * (1 + step) : cur.zoom / (1 + step);
+    const nextZoom = deltaY > 0 && candidateZoom <= 1.03 ? 1 : candidateZoom;
+    const clamped = normalizeLyricistAvatarCrop({ zoom: nextZoom, panX: cur.panX, panY: cur.panY });
+    if (clamped.zoom === cur.zoom && clamped.panX === cur.panX && clamped.panY === cur.panY) return;
+    applyAvatarCrop(clamped);
+  };
+  const applyAvatarWheelZoomRef = useRef(applyAvatarWheelZoom);
+  applyAvatarWheelZoomRef.current = applyAvatarWheelZoom;
+
   const openPreviewLyricistModal = (view: 'list' | 'form' = 'list', item: PreviewLyricist | null = null) => {
     setLyricistFormError(null);
     setBrowseError(null);
     setNewLyricsError(null);
     setPersonalityHelpOpen(false);
+    setAvatarViewerTarget(null);
+    setLyricsAddChoiceOpen(false);
     if (view === 'form') {
       setEditingLyricistId(item ? item.id : null);
       setLyricistNameDraft(item?.name ?? '');
-      setLyricistPersonalityDraft((item?.personality || item?.styleNotes || '').slice(0, 240));
+      setLyricistPersonalityDraft(item?.personality || item?.styleNotes || '');
       setEditingAudioRefId(null);
       setEditingLibraryRefId(null);
       setNewLyricsReturnView('form');
       setDraftLyricistRefs(item ? [...item.referenceLyrics] : []);
+      setDraftLyricistAvatar(item?.profilePicture ? { ...item.profilePicture } : null);
+      setDraftLyricistAudioFiles(item?.audioFiles ? item.audioFiles.map((a) => ({ ...a })) : []);
+      setDraftLyricistImageFiles(item?.imageFiles ? item.imageFiles.map((im) => ({ ...im })) : []);
+      setDraftLyricistVideoFiles(item?.videoFiles ? item.videoFiles.map((v) => ({ ...v })) : []);
       setBrowseCandidates([]);
       setEditingDraftRefIdx(null);
       setLyricistModalView('form');
@@ -4962,14 +5800,17 @@ export default function App() {
       }
 
       try {
-        const raw = (await file.text()).replace(/^\uFEFF/, '').trim().slice(0, 24000);
+        const raw = (await file.text()).replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
         if (!raw) {
           rejected.push(`${file.name} (empty file)`);
           continue;
         }
+        const cleanTitle =
+          file.name.replace(/\.(txt|md|lrc|srt|vtt|rtf|csv|json|log|html|xml)$/i, '').trim() ||
+          derivePreviewLyricsTitle(raw, 'Uploaded lyrics');
         additions.push({
           id: `libref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          title: file.name,
+          title: cleanTitle,
           fileName: file.name,
           source: 'file',
           text: raw,
@@ -5054,7 +5895,9 @@ export default function App() {
         : editIdx !== null
         ? draftLyricistRefs[editIdx]
         : null;
+    setNewRefTitleDraft(existing?.title ?? '');
     setNewRefTextDraft(existing?.text ?? '');
+    setLyricsAddChoiceOpen(false);
     setLyricistModalView('new_lyrics');
   };
 
@@ -5084,7 +5927,7 @@ export default function App() {
 
   const handleConfirmPreviewNewLyricsOk = () => {
     const rawDraft = newRefTextDraft;
-    const cleanTxt = rawDraft.trim().slice(0, 24000);
+    const cleanTxt = rawDraft.trim();
     if (editingAudioRefId === '__MAIN_INSTRUMENTAL__') {
       const hadExisting = Boolean(mainInstNotes.trim());
       if (!cleanTxt && !hadExisting) {
@@ -5113,17 +5956,22 @@ export default function App() {
       return;
     }
 
+    const typedTitle = newRefTitleDraft.trim();
     if (!cleanTxt) {
       setNewLyricsError('Please write or paste reference lyrics before clicking OK.');
       return;
     }
-    const autoTitle = derivePreviewLyricsTitle(cleanTxt, 'New lyrics');
+    const autoTitle = typedTitle || derivePreviewLyricsTitle(cleanTxt, 'Untitled lyrics');
 
     if (editingLibraryRefId) {
       const existingLib =
         browseCandidates.find((c) => c.id === editingLibraryRefId) ||
         savedLibraryRefs.find((r) => r.id === editingLibraryRefId);
-      const nextTitle = existingLib?.fileName || existingLib?.title || autoTitle;
+      const nextTitle =
+        typedTitle ||
+        (existingLib?.title ? existingLib.title : '') ||
+        (existingLib?.fileName ? existingLib.fileName.replace(/\.[^.]+$/, '') : '') ||
+        autoTitle;
       const lc = countPreviewLines(cleanTxt);
       setSavedLibraryRefs((prev) =>
         prev.map((r) => (r.id === editingLibraryRefId ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc } : r))
@@ -5147,7 +5995,11 @@ export default function App() {
 
     if (editingDraftRefIdx !== null && draftLyricistRefs[editingDraftRefIdx]) {
       const existingDraft = draftLyricistRefs[editingDraftRefIdx];
-      const nextTitle = existingDraft.fileName || existingDraft.title || autoTitle;
+      const nextTitle =
+        typedTitle ||
+        (existingDraft.title ? existingDraft.title : '') ||
+        (existingDraft.fileName ? existingDraft.fileName.replace(/\.[^.]+$/, '') : '') ||
+        autoTitle;
       const lc = countPreviewLines(cleanTxt);
       setDraftLyricistRefs((prev) =>
         prev.map((r, idx) => (idx === editingDraftRefIdx ? { ...r, title: nextTitle, text: cleanTxt, lineCount: lc } : r))
@@ -5197,17 +6049,259 @@ export default function App() {
     }
   };
 
+  const handleLyricistAvatarUpload = async (file: File | null, targetLyricistId: string | null, isDraft: boolean) => {
+    if (!file) return;
+    if (!isAnyImageFile(file)) {
+      setLyricistFormError('Please select a valid image file for the profile picture.');
+      return;
+    }
+    const mediaKey = `${targetLyricistId || 'draft'}::avatar::${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    await saveLyricistMediaBlob(mediaKey, file);
+    const previewUrl = URL.createObjectURL(file);
+    setLyricistMediaPreviewUrls((prev) => ({ ...prev, [mediaKey]: previewUrl }));
+    const vibe = await analyzePreviewImageFile(file).catch(() => '');
+    let thumbDataUrl: string | undefined;
+    try {
+      if (file.size <= 160_000) {
+        thumbDataUrl = await blobToDataUrl(file);
+      }
+    } catch {}
+    const nextAvatar: LyricistProfileAvatar = {
+      fileName: file.name,
+      mimeType: file.type || 'image/jpeg',
+      sizeBytes: file.size,
+      mediaKey,
+      dataUrl: thumbDataUrl,
+      vibeSummary: vibe || undefined,
+      updatedAt: new Date().toISOString(),
+      crop: { zoom: 1, panX: 0, panY: 0 },
+    };
+    if (isDraft) {
+      setDraftLyricistAvatar(nextAvatar);
+      if (editingLyricistId) {
+        setLyricists((prev) =>
+          prev.map((l) => (l.id === editingLyricistId ? { ...l, profilePicture: nextAvatar } : l))
+        );
+      }
+    } else if (targetLyricistId) {
+      pushLyricsHistory();
+      setLyricists((prev) =>
+        prev.map((l) => (l.id === targetLyricistId ? { ...l, profilePicture: nextAvatar } : l))
+      );
+      if (editingLyricistId === targetLyricistId) {
+        setDraftLyricistAvatar(nextAvatar);
+      }
+    }
+    setAvatarViewerTarget((prev) => (prev ? { ...prev, avatar: nextAvatar } : null));
+  };
+
+  const handleRemoveLyricistAvatar = async (targetLyricistId: string | null, isDraft: boolean) => {
+    const existing = isDraft
+      ? draftLyricistAvatar
+      : lyricists.find((l) => l.id === targetLyricistId)?.profilePicture || null;
+    if (existing?.mediaKey) {
+      await deleteLyricistMediaBlob(existing.mediaKey);
+    }
+    if (isDraft) {
+      setDraftLyricistAvatar(null);
+      if (editingLyricistId) {
+        setLyricists((prev) =>
+          prev.map((l) => (l.id === editingLyricistId ? { ...l, profilePicture: null } : l))
+        );
+      }
+    } else if (targetLyricistId) {
+      pushLyricsHistory();
+      setLyricists((prev) =>
+        prev.map((l) => (l.id === targetLyricistId ? { ...l, profilePicture: null } : l))
+      );
+      if (editingLyricistId === targetLyricistId) {
+        setDraftLyricistAvatar(null);
+      }
+    }
+    setAvatarViewerTarget((prev) => (prev ? { ...prev, avatar: null } : null));
+  };
+
+  const ingestLyricistAudioFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []).filter((f) => isAnyAudioFile(f) || (f.type || '').startsWith('audio/'));
+    if (!files.length) {
+      setBrowseError('No valid audio files selected.');
+      return;
+    }
+    setBrowseError(null);
+    const created: LyricistAudioItem[] = [];
+    for (const file of files) {
+      const id = `laud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const mediaKey = `${editingLyricistId || 'draft'}::audio::${id}`;
+      await saveLyricistMediaBlob(mediaKey, file);
+      const url = URL.createObjectURL(file);
+      setLyricistMediaPreviewUrls((prev) => ({ ...prev, [mediaKey]: url }));
+      const durationSec = await probeAudioDurationSec(file).catch(() => null);
+      const meta = parseAudioFilenameMetadata(file.name);
+      const item: LyricistAudioItem = {
+        id,
+        title: meta.title || file.name.replace(/\.[^.]+$/, ''),
+        fileName: file.name,
+        mimeType: file.type || 'audio/mpeg',
+        sizeBytes: file.size,
+        durationSec,
+        bpmHint: null,
+        keyHint: '',
+        vibeSummary: meta.mainProducer ? `Prod. ${meta.mainProducer}` : '',
+        transcript: '',
+        notes: '',
+        createdAt: new Date().toISOString(),
+        mediaKey,
+        transcribing: true,
+      };
+      created.push(item);
+      // Async real transcription (offline/API model-agnostic)
+      void transcribeAudioBlob(file, {
+        sessionVocab: buildSessionVocabularyPrompt({
+          songTitle: lyricistNameDraft || preview.title || '',
+          lyricistNames: lyricistNameDraft ? [lyricistNameDraft] : lyricists.map((l) => l.name),
+        }),
+      })
+        .then((res) => {
+          const text = String(res?.text || '').trim();
+          setDraftLyricistAudioFiles((prev) =>
+            prev.map((a) => (a.id === id ? { ...a, transcript: text || a.transcript, transcribing: false } : a))
+          );
+        })
+        .catch(() => {
+          setDraftLyricistAudioFiles((prev) =>
+            prev.map((a) => (a.id === id ? { ...a, transcribing: false } : a))
+          );
+        });
+    }
+    setDraftLyricistAudioFiles((prev) => [...created, ...prev]);
+  };
+
+  const ingestLyricistImageFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []).filter((f) => isAnyImageFile(f));
+    if (!files.length) {
+      setBrowseError('No valid image files selected.');
+      return;
+    }
+    setBrowseError(null);
+    const created: LyricistImageItem[] = [];
+    for (const file of files) {
+      const id = `limg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const mediaKey = `${editingLyricistId || 'draft'}::image::${id}`;
+      await saveLyricistMediaBlob(mediaKey, file);
+      const url = URL.createObjectURL(file);
+      setLyricistMediaPreviewUrls((prev) => ({ ...prev, [mediaKey]: url }));
+      const vibe = await analyzePreviewImageFile(file).catch(() => '');
+      let width: number | null = null;
+      let height: number | null = null;
+      try {
+        const dims = await new Promise<{ w: number; h: number } | null>((resolve) => {
+          const im = new Image();
+          im.onload = () => resolve({ w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
+          im.onerror = () => resolve(null);
+          im.src = url;
+        });
+        if (dims && dims.w > 0 && dims.h > 0) {
+          width = dims.w;
+          height = dims.h;
+        }
+      } catch {}
+      created.push({
+        id,
+        title: file.name,
+        fileName: file.name,
+        mimeType: file.type || 'image/png',
+        sizeBytes: file.size,
+        width,
+        height,
+        note: '',
+        vibeSummary: vibe || '',
+        createdAt: new Date().toISOString(),
+        mediaKey,
+      });
+    }
+    setDraftLyricistImageFiles((prev) => [...created, ...prev]);
+  };
+
+  const ingestLyricistVideoFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []).filter((f) => isAnyVideoFile(f));
+    if (!files.length) {
+      setBrowseError('No valid video files selected.');
+      return;
+    }
+    setBrowseError(null);
+    const created: LyricistVideoItem[] = [];
+    for (const file of files) {
+      const id = `lvid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const mediaKey = `${editingLyricistId || 'draft'}::video::${id}`;
+      await saveLyricistMediaBlob(mediaKey, file);
+      const url = URL.createObjectURL(file);
+      setLyricistMediaPreviewUrls((prev) => ({ ...prev, [mediaKey]: url }));
+      const meta = await probeVideoMetadata(file).catch(() => ({
+        durationSec: null,
+        width: null,
+        height: null,
+        hasAudio: true,
+      }));
+      created.push({
+        id,
+        title: file.name.replace(/\.[^.]+$/, ''),
+        fileName: file.name,
+        mimeType: file.type || 'video/mp4',
+        sizeBytes: file.size,
+        durationSec: meta.durationSec,
+        hasAudio: meta.hasAudio,
+        transcript: '',
+        note: '',
+        vibeSummary: meta.width && meta.height ? `${meta.width}x${meta.height}` : '',
+        createdAt: new Date().toISOString(),
+        mediaKey,
+        transcribing: Boolean(meta.hasAudio && file.size <= 25 * 1024 * 1024),
+      });
+      if (meta.hasAudio && file.size <= 25 * 1024 * 1024) {
+        void transcribeAudioBlob(file, {
+          sessionVocab: buildSessionVocabularyPrompt({
+            songTitle: lyricistNameDraft || preview.title || '',
+            lyricistNames: lyricistNameDraft ? [lyricistNameDraft] : lyricists.map((l) => l.name),
+          }),
+        })
+          .then((res) => {
+            const text = String(res?.text || '').trim();
+            setDraftLyricistVideoFiles((prev) =>
+              prev.map((v) => (v.id === id ? { ...v, transcript: text || v.transcript, transcribing: false } : v))
+            );
+          })
+          .catch(() => {
+            setDraftLyricistVideoFiles((prev) =>
+              prev.map((v) => (v.id === id ? { ...v, transcribing: false } : v))
+            );
+          });
+      }
+    }
+    setDraftLyricistVideoFiles((prev) => [...created, ...prev]);
+  };
+
   const handleSavePreviewLyricist = () => {
-    const name = lyricistNameDraft.trim().slice(0, 80);
-    const personality = lyricistPersonalityDraft.trim().slice(0, 240);
+    const name = lyricistNameDraft.trim().slice(0, 120);
+    const personality = lyricistPersonalityDraft.trim();
     const refs = draftLyricistRefs;
+    const audioFiles = draftLyricistAudioFiles;
+    const imageFiles = draftLyricistImageFiles;
+    const videoFiles = draftLyricistVideoFiles;
+    const profilePicture = draftLyricistAvatar;
     const samples = refs.map((r) => r.text).join('\n\n').trim();
     if (!name) {
       setLyricistFormError('Please enter a Name for your Lyricist.');
       return;
     }
-    if (!personality && refs.length === 0) {
-      setLyricistFormError('Please describe Personality or add reference lyrics.');
+    if (
+      !personality &&
+      refs.length === 0 &&
+      audioFiles.length === 0 &&
+      imageFiles.length === 0 &&
+      videoFiles.length === 0 &&
+      !profilePicture
+    ) {
+      setLyricistFormError('Please add a Personality, Profile Picture, Lyrics, Audio, Image, or Video.');
       return;
     }
     setLyricistFormError(null);
@@ -5225,6 +6319,10 @@ export default function App() {
                 referenceLyrics: refs,
                 sampleLyrics: samples,
                 voiceProfile,
+                profilePicture,
+                audioFiles,
+                imageFiles,
+                videoFiles,
               }
             : l
         )
@@ -5238,6 +6336,10 @@ export default function App() {
         referenceLyrics: refs,
         sampleLyrics: samples,
         voiceProfile,
+        profilePicture,
+        audioFiles,
+        imageFiles,
+        videoFiles,
       };
       setLyricists((prev) => [created, ...prev]);
       setActiveLyricistIds((prev) => (prev.includes(created.id) ? prev : [created.id, ...prev]));
@@ -5246,37 +6348,16 @@ export default function App() {
     setLyricistModalView('list');
   };
 
-  const handleExportPreviewLyricist = (lyr: PreviewLyricist) => {
+  const handleExportPreviewLyricist = async (lyr: PreviewLyricist) => {
     const cleanName = sanitizeExportFilename(lyr.name || 'Lyricist', 'Lyricist');
-    const bundle = {
-      format: 'ai-songwriter-studio-lyricist-v1',
-      exportedAt: new Date().toISOString(),
-      lyricist: {
-        name: lyr.name,
-        personality: lyr.personality,
-        styleNotes: lyr.styleNotes,
-        voiceProfile: lyr.voiceProfile,
-        sampleLyrics: lyr.sampleLyrics,
-        referenceLyrics: lyr.referenceLyrics.map((r) => ({
-          id: r.id,
-          title: r.title,
-          fileName: r.fileName,
-          source: r.source,
-          text: r.text,
-          vibeSummary: r.vibeSummary,
-          ocrText: r.ocrText,
-          lineCount: r.lineCount,
-        })),
-      },
-      sessionTrainingContext: {
-        songTitle: preview.title.trim() || '',
-        effectiveBpm: (manualBpmDraft.trim() || preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '')).trim(),
-        effectiveKey: (manualKeyDraft.trim() || preview.manualKey.trim() || detectedKey.trim()).trim(),
-        mainInstTitle: mainInstMeta?.title || '',
-        mainInstProducer: mainInstMeta?.mainProducer || '',
-        mainInstVibe: detectedInstVibe || '',
-      },
-    };
+    const bundle = await buildLyricistExportBundle([lyr], {
+      songTitle: preview.title.trim() || '',
+      effectiveBpm: (manualBpmDraft.trim() || preview.manualBpm.trim() || (detectedBpm ? String(detectedBpm) : '')).trim(),
+      effectiveKey: (manualKeyDraft.trim() || preview.manualKey.trim() || detectedKey.trim()).trim(),
+      mainInstTitle: mainInstMeta?.title || '',
+      mainInstProducer: mainInstMeta?.mainProducer || '',
+      mainInstVibe: detectedInstVibe || '',
+    });
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -5288,60 +6369,156 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleImportPreviewLyricistFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const openImportLyricistPicker = async () => {
     setLyricistImportStatus(null);
+    setImportSessionCandidates([]);
+    setImportSessionLoading(true);
+    setLyricistModalView('import');
     try {
-      const rawText = await file.text();
-      const parsed = JSON.parse(rawText);
-      const src = parsed?.lyricist && typeof parsed.lyricist === 'object' ? parsed.lyricist : parsed;
-      const name = String(src?.name || '').trim().slice(0, 80);
-      if (!name) {
-        setLyricistImportStatus('Invalid Lyricist file: missing Lyricist name.');
-        return;
-      }
-      const personality = String(src?.personality || src?.styleNotes || '').trim().slice(0, 240);
-      const rawRefs = Array.isArray(src?.referenceLyrics) ? src.referenceLyrics : [];
-      const importedRefs: PreviewLyricistRefItem[] = rawRefs
-        .filter((r: any) => r && (typeof r.text === 'string' || typeof r.vibeSummary === 'string'))
-        .map((r: any, idx: number) => {
-          const textVal = String(r.text || '').slice(0, 24000);
-          return {
-            id: `lref_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-            title: String(r.title || `Reference ${idx + 1}`),
-            fileName: typeof r.fileName === 'string' ? r.fileName : undefined,
-            source:
-              r.source === 'file' || r.source === 'manual' || r.source === 'image' || r.source === 'library'
-                ? r.source
-                : 'manual',
-            text: textVal,
-            vibeSummary: typeof r.vibeSummary === 'string' ? r.vibeSummary : undefined,
-            ocrText: typeof r.ocrText === 'string' ? r.ocrText : undefined,
-            lineCount: countPreviewLines(textVal),
-          };
+      const recent = listRecentCloudSessions();
+      const found: Array<{
+        key: string;
+        sessionId: string;
+        sessionName: string;
+        updatedAt: string;
+        lyricist: Record<string, unknown>;
+        checked: boolean;
+      }> = [];
+      for (const s of recent) {
+        if (s.sessionId === activeSessionRecord.sessionId) continue;
+        const rec = await peekCloudSessionRecordById(s.sessionId);
+        const rawList = Array.isArray(rec?.aiData?.lyricists) ? rec!.aiData!.lyricists : [];
+        rawList.forEach((lyrRaw, idx) => {
+          if (lyrRaw && typeof lyrRaw === 'object' && String((lyrRaw as any).name || '').trim()) {
+            found.push({
+              key: `${s.sessionId}::${String((lyrRaw as any).id || idx)}`,
+              sessionId: s.sessionId,
+              sessionName: s.sessionName || 'Saved Session',
+              updatedAt: s.updatedAt || '',
+              lyricist: lyrRaw as Record<string, unknown>,
+              checked: false,
+            });
+          }
         });
-      const sampleLyrics =
-        String(src?.sampleLyrics || '').trim() || importedRefs.map((r) => r.text).join('\n\n').trim();
-      const voiceProfile =
-        String(src?.voiceProfile || '').trim() || analyzePreviewLyricistSamples(sampleLyrics, personality, importedRefs);
-      const created: PreviewLyricist = {
-        id: `lyr_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        personality,
-        styleNotes: personality,
-        referenceLyrics: importedRefs,
-        sampleLyrics,
-        voiceProfile,
-      };
-      pushLyricsHistory();
-      setLyricists((prev) => [created, ...prev]);
-      setActiveLyricistIds((prev) => (prev.includes(created.id) ? prev : [created.id, ...prev]));
-      setLyricistImportStatus(`Imported "${name}" into this session — ready to train & customize.`);
+      }
+      setImportSessionCandidates(found);
     } catch {
-      setLyricistImportStatus('Unable to read Lyricist JSON file.');
+      setImportSessionCandidates([]);
+    } finally {
+      setImportSessionLoading(false);
     }
+  };
+
+  const handleImportSelectedSessionLyricists = async () => {
+    const selected = importSessionCandidates.filter((c) => c.checked);
+    if (!selected.length) return;
+    setLyricistImportStatus(null);
+    const imported: PreviewLyricist[] = [];
+    for (const cand of selected) {
+      const hydrated = await hydrateImportedLyricist(cand.lyricist, {
+        newIdPrefix: 'sessimp',
+        cloneMediaKeys: true,
+      });
+      if (!hydrated) continue;
+      const refs = (hydrated.referenceLyrics || []).map((r, i) => ({
+        id: r.id || `lref_${Date.now()}_${i}`,
+        title: r.title || `Reference ${i + 1}`,
+        fileName: r.fileName,
+        source: (r.source === 'file' || r.source === 'manual' || r.source === 'image' || r.source === 'library'
+          ? r.source
+          : 'manual') as PreviewLyricistRefItem['source'],
+        text: r.text || '',
+        vibeSummary: r.vibeSummary,
+        ocrText: r.ocrText,
+        imageUrl: r.imageUrl,
+        lineCount: r.lineCount ?? countPreviewLines(r.text || ''),
+      }));
+      imported.push({
+        id: hydrated.id,
+        name: hydrated.name,
+        personality: hydrated.personality,
+        styleNotes: hydrated.styleNotes || hydrated.personality,
+        voiceProfile: hydrated.voiceProfile || analyzePreviewLyricistSamples(hydrated.sampleLyrics || '', hydrated.personality, refs),
+        sampleLyrics: hydrated.sampleLyrics || '',
+        referenceLyrics: refs,
+        profilePicture: hydrated.profilePicture || null,
+        audioFiles: hydrated.audioFiles || [],
+        imageFiles: hydrated.imageFiles || [],
+        videoFiles: hydrated.videoFiles || [],
+      });
+    }
+    if (imported.length > 0) {
+      pushLyricsHistory();
+      setLyricists((prev) => [...imported, ...prev]);
+      setActiveLyricistIds((prev) => [...imported.map((l) => l.id), ...prev]);
+      setLyricistImportStatus(
+        `Imported ${imported.length} Lyricist${imported.length === 1 ? '' : 's'} with all profile data intact.`
+      );
+      setLyricistModalView('list');
+    }
+  };
+
+  const handleImportPreviewLyricistFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    setLyricistImportStatus(null);
+    const imported: PreviewLyricist[] = [];
+    for (const file of files) {
+      try {
+        const rawText = await file.text();
+        const parsed = JSON.parse(rawText);
+        const rawList = extractRawLyricistsFromParsedJson(parsed);
+        for (const raw of rawList) {
+          const hydrated = await hydrateImportedLyricist(raw, {
+            newIdPrefix: 'fileimp',
+            cloneMediaKeys: false,
+          });
+          if (!hydrated) continue;
+          const refs = (hydrated.referenceLyrics || []).map((r, i) => ({
+            id: r.id || `lref_${Date.now()}_${i}`,
+            title: r.title || `Reference ${i + 1}`,
+            fileName: r.fileName,
+            source: (r.source === 'file' || r.source === 'manual' || r.source === 'image' || r.source === 'library'
+              ? r.source
+              : 'manual') as PreviewLyricistRefItem['source'],
+            text: r.text || '',
+            vibeSummary: r.vibeSummary,
+            ocrText: r.ocrText,
+            imageUrl: r.imageUrl,
+            lineCount: r.lineCount ?? countPreviewLines(r.text || ''),
+          }));
+          imported.push({
+            id: hydrated.id,
+            name: hydrated.name,
+            personality: hydrated.personality,
+            styleNotes: hydrated.styleNotes || hydrated.personality,
+            voiceProfile:
+              hydrated.voiceProfile ||
+              analyzePreviewLyricistSamples(hydrated.sampleLyrics || '', hydrated.personality, refs),
+            sampleLyrics: hydrated.sampleLyrics || '',
+            referenceLyrics: refs,
+            profilePicture: hydrated.profilePicture || null,
+            audioFiles: hydrated.audioFiles || [],
+            imageFiles: hydrated.imageFiles || [],
+            videoFiles: hydrated.videoFiles || [],
+          });
+        }
+      } catch {
+        // skip unreadable file, keep importing valid ones
+      }
+    }
+    if (imported.length === 0) {
+      setLyricistImportStatus('No valid Lyricist profiles found in selected file(s).');
+      return;
+    }
+    pushLyricsHistory();
+    setLyricists((prev) => [...imported, ...prev]);
+    setActiveLyricistIds((prev) => [...imported.map((l) => l.id), ...prev]);
+    setLyricistImportStatus(
+      `Imported ${imported.length} Lyricist${imported.length === 1 ? '' : 's'} into this session — all data preserved.`
+    );
+    setLyricistModalView('list');
   };
 
   const commitPreviewTempoKey = (overrideBpm?: string, overrideKey?: string) => {
@@ -5512,6 +6689,12 @@ export default function App() {
         croppedImageBase64 = await renderCroppedImageBase64(imageRef.url, curCrop);
       }
 
+      const lyricistMultimodalCtx = await buildLyricistMultimodalContext(activeLyricists, {
+        includeInlineMedia: true,
+        maxTotalInlineBase64Chars: 8_500_000,
+        maxSingleItemBase64Chars: 3_500_000,
+      });
+
       const mappedActiveLyricists = activeLyricists.map((l) => ({
         id: l.id,
         name: l.name,
@@ -5526,6 +6709,38 @@ export default function App() {
           vibeSummary: r.vibeSummary,
           ocrText: r.ocrText,
         })),
+        audioFiles: (l.audioFiles || []).map((a) => ({
+          title: a.title,
+          fileName: a.fileName,
+          mimeType: a.mimeType,
+          durationSec: a.durationSec,
+          bpmHint: a.bpmHint,
+          keyHint: a.keyHint,
+          transcript: a.transcript,
+          vibeSummary: a.vibeSummary,
+          notes: a.notes,
+        })),
+        imageFiles: (l.imageFiles || []).map((im) => ({
+          title: im.title,
+          fileName: im.fileName,
+          width: im.width,
+          height: im.height,
+          note: im.note,
+          vibeSummary: im.vibeSummary,
+          ocrText: im.ocrText,
+        })),
+        videoFiles: (l.videoFiles || []).map((v) => ({
+          title: v.title,
+          fileName: v.fileName,
+          mimeType: v.mimeType,
+          durationSec: v.durationSec,
+          hasAudio: v.hasAudio,
+          transcript: v.transcript,
+          note: v.note,
+          vibeSummary: v.vibeSummary,
+        })),
+        hasProfilePicture: Boolean(l.profilePicture),
+        profilePictureVibe: l.profilePicture?.vibeSummary || '',
       }));
 
       const mappedAllLyricists = lyricists.map((l) => ({
@@ -5542,6 +6757,22 @@ export default function App() {
           text: r.text,
           vibeSummary: r.vibeSummary,
           ocrText: r.ocrText,
+        })),
+        audioFiles: (l.audioFiles || []).map((a) => ({
+          title: a.title,
+          transcript: a.transcript,
+          vibeSummary: a.vibeSummary,
+          notes: a.notes,
+        })),
+        imageFiles: (l.imageFiles || []).map((im) => ({
+          title: im.title,
+          note: im.note,
+          vibeSummary: im.vibeSummary,
+        })),
+        videoFiles: (l.videoFiles || []).map((v) => ({
+          title: v.title,
+          transcript: v.transcript,
+          note: v.note,
         })),
       }));
 
@@ -5686,6 +6917,8 @@ export default function App() {
         lyricists: mappedActiveLyricists,
         activeLyricists: mappedActiveLyricists,
         allSavedLyricists: mappedAllLyricists,
+        lyricistMultimodalPrompt: lyricistMultimodalCtx.promptText,
+        lyricistInlineParts: lyricistMultimodalCtx.inlineParts,
         instrumental: {
           displayName: audioUrl ? audioName : 'None uploaded',
           status: audioUrl ? 'ready' : 'none',
@@ -7572,6 +8805,358 @@ export default function App() {
 
   const effectiveSetupWidth = Math.min(setupWidth, Math.max(195, Math.floor((viewportWidth || 1280) * 0.44)));
 
+  const buildActiveAiSessionSnapshot = (): AiSessionSnapshotInput => ({
+    sessionId: activeSessionRecord.sessionId,
+    sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled (Unsaved)',
+    isSaved: activeSessionRecord.mode === 'saved',
+    title: titleDraft || preview.title || '',
+    bpm: manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : ''),
+    musicalKey: manualKeyDraft || preview.manualKey || detectedKey || '',
+    subject: preview.subject || '',
+    perspective: preview.perspective || 'First person (I)',
+    emotionalDirection: preview.emotionalDirection || '',
+    emotionalIntensity: preview.emotionalIntensity || 'Medium',
+    syllableTarget: preview.syllableTarget || 8,
+    sheets: sheets.map((s) => ({
+      id: s.id,
+      sheetNumber: s.sheetNumber,
+      title: s.title ?? null,
+      lyricsText: s.lyricsText,
+      lockedLines: s.lockedLines,
+    })),
+    mainInstrumental: {
+      name: audioName || 'No instrumental loaded',
+      vibe: detectedInstVibe || '',
+      detectedLyrics: mainInstDetectedLyrics || '',
+    },
+    audioReferences: audioRefs.map((r) => ({
+      id: r.id,
+      name: r.name,
+      vibeSummary: r.vibeSummary || '',
+      estimatedBpm: r.estimatedBpm ?? null,
+      estimatedKey: r.estimatedKey || '',
+      lyricsText: r.lyricsText || '',
+    })),
+    imageReferences: imageRefs.map((im) => ({
+      id: im.id,
+      name: im.name,
+      description: im.description || '',
+      vibeSummary: im.vibeSummary || '',
+    })),
+    activeLyricists: activeLyricists.map((l) => ({
+      id: l.id,
+      name: l.name,
+      personality: l.personality || l.styleNotes || '',
+      voiceProfile: l.voiceProfile || '',
+      referenceLyrics: (l.referenceLyrics || []).map((r) => ({
+        title: r.title,
+        text: r.text,
+      })),
+      audioFiles: (l.audioFiles || []).map((a) => ({
+        title: a.title,
+        fileName: a.fileName,
+        durationSec: a.durationSec ?? null,
+        transcript: a.transcript || '',
+        vibeSummary: a.vibeSummary || '',
+        notes: a.notes || '',
+      })),
+      imageFiles: (l.imageFiles || []).map((im) => ({
+        title: im.title,
+        fileName: im.fileName,
+        note: im.note || '',
+        vibeSummary: im.vibeSummary || '',
+        ocrText: im.ocrText || '',
+      })),
+      videoFiles: (l.videoFiles || []).map((v) => ({
+        title: v.title,
+        fileName: v.fileName,
+        durationSec: v.durationSec ?? null,
+        hasAudio: v.hasAudio,
+        transcript: v.transcript || '',
+        note: v.note || '',
+        vibeSummary: v.vibeSummary || '',
+      })),
+      hasProfilePicture: Boolean(l.profilePicture),
+      profilePictureVibe: l.profilePicture?.vibeSummary || '',
+    })),
+    availablePlugins: [...BUILTIN_PRO_TOOLS_PLUGINS, ...osInstalledPlugins, ...browserLoadedPlugins].map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      format: p.format,
+    })),
+    dawSession: (dawStateSnapshotRef.current as unknown as AiSessionSnapshotInput['dawSession']) || null,
+  });
+
+  const executeStudioActionsInApp = async (actions: AiStudioAction[]): Promise<AiExecutedActionSummary[]> => {
+    const results: AiExecutedActionSummary[] = [];
+    const allPlugins: AudioPluginDescriptor[] = [
+      ...BUILTIN_PRO_TOOLS_PLUGINS,
+      ...osInstalledPlugins,
+      ...browserLoadedPlugins,
+    ];
+    let dawWorking: DawSessionState | null = dawStateSnapshotRef.current
+      ? (JSON.parse(JSON.stringify(dawStateSnapshotRef.current)) as DawSessionState)
+      : null;
+    let dawChanged = false;
+
+    const ensureDawSession = (): DawSessionState => {
+      if (dawWorking) return dawWorking;
+      dawWorking = {
+        sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled',
+        bpm: Number(manualBpmDraft || preview.manualBpm || detectedBpm) || 120,
+        musicalKey: manualKeyDraft || preview.manualKey || detectedKey || 'C',
+        sampleRate: activeSessionRecord.manifest.sampleRate || 48000,
+        bitDepth: activeSessionRecord.manifest.bitDepth || 24,
+        bufferSize: 512,
+        theme: 'dark',
+        viewMode: 'edit',
+        narrowMix: false,
+        showInsertsAE: true,
+        showInsertsFJ: false,
+        showSendsAE: true,
+        showSendsFJ: false,
+        showIO: true,
+        buses: [{ id: 'bus-reverb', name: 'Bus 1-2 (Reverb)', width: 'stereo' }],
+        tracks: [],
+        memoryLocations: [],
+      };
+      return dawWorking;
+    };
+
+    const makeEmptyDawInserts = (): DawInsertSlot[] =>
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((lbl, idx) => ({
+        slotIndex: idx,
+        slotLabel: lbl,
+        plugin: null,
+        format: 'stereo',
+        bypassed: false,
+        params: { ...DEFAULT_PLUGIN_PARAMS },
+      }));
+
+    for (const act of actions) {
+      try {
+        if (act.type === 'set_lyrics') {
+          const targetNum = Number(act.sheetNumber) || 1;
+          setSheets((prev) =>
+            prev.map((s) => (s.sheetNumber === targetNum ? { ...s, lyricsText: String(act.text || '') } : s))
+          );
+          results.push({ type: act.type, summary: `Updated Sheet ${targetNum} lyrics`, ok: true });
+        } else if (act.type === 'append_lyrics') {
+          const targetNum = Number(act.sheetNumber) || 1;
+          const addText = String(act.text || '');
+          setSheets((prev) =>
+            prev.map((s) =>
+              s.sheetNumber === targetNum
+                ? { ...s, lyricsText: `${s.lyricsText}${s.lyricsText.trim() ? '\n\n' : ''}${addText}` }
+                : s
+            )
+          );
+          results.push({ type: act.type, summary: `Appended lyrics to Sheet ${targetNum}`, ok: true });
+        } else if (act.type === 'replace_lyrics') {
+          const targetNum = Number(act.sheetNumber) || 1;
+          setSheets((prev) =>
+            prev.map((s) =>
+              s.sheetNumber === targetNum
+                ? { ...s, lyricsText: s.lyricsText.split(act.find).join(act.replace) }
+                : s
+            )
+          );
+          results.push({ type: act.type, summary: `Edited text on Sheet ${targetNum}`, ok: true });
+        } else if (act.type === 'update_brief') {
+          if (typeof act.title === 'string') setTitleDraft(act.title);
+          setPreview((prev) => ({
+            ...prev,
+            ...(typeof act.title === 'string' ? { title: act.title } : {}),
+            ...(typeof act.subject === 'string' ? { subject: act.subject } : {}),
+            ...(typeof act.perspective === 'string' ? { perspective: act.perspective } : {}),
+            ...(typeof act.emotionalDirection === 'string' ? { emotionalDirection: act.emotionalDirection } : {}),
+            ...(act.emotionalIntensity === 'Low' || act.emotionalIntensity === 'Medium' || act.emotionalIntensity === 'High'
+              ? { emotionalIntensity: act.emotionalIntensity }
+              : {}),
+            ...(typeof act.syllableTarget === 'number' ? { syllableTarget: act.syllableTarget } : {}),
+          }));
+          results.push({ type: act.type, summary: 'Updated Song Setup brief', ok: true });
+        } else if (act.type === 'update_bpm_key') {
+          if (act.bpm !== undefined && act.bpm !== '') {
+            const bpmStr = String(act.bpm);
+            setManualBpmDraft(bpmStr);
+            setPreview((prev) => ({ ...prev, manualBpm: bpmStr }));
+            const bpmNum = Number(bpmStr);
+            if (Number.isFinite(bpmNum) && bpmNum > 0) {
+              ensureDawSession().bpm = bpmNum;
+              dawChanged = true;
+            }
+          }
+          if (typeof act.musicalKey === 'string' && act.musicalKey.trim()) {
+            setManualKeyDraft(act.musicalKey.trim());
+            setPreview((prev) => ({ ...prev, manualKey: act.musicalKey!.trim() }));
+            ensureDawSession().musicalKey = act.musicalKey.trim();
+            dawChanged = true;
+          }
+          results.push({ type: act.type, summary: 'Updated BPM/Key', ok: true });
+        } else if (act.type === 'update_main_inst_notes') {
+          if (typeof act.notes === 'string') setMainInstNotes(act.notes);
+          if (typeof act.vibe === 'string') setDetectedInstVibe(act.vibe);
+          results.push({ type: act.type, summary: 'Updated Main Instrumental notes', ok: true });
+        } else if (act.type === 'daw_create_track') {
+          const daw = ensureDawSession();
+          const existing = daw.tracks.find((t) => t.name.toLowerCase() === act.name.toLowerCase());
+          if (!existing) {
+            const newTrack: DawTrack = {
+              id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              name: act.name,
+              type: act.trackType || 'audio',
+              channelFormat: act.channelFormat || 'stereo',
+              color: act.color || '#3b82f6',
+              heightPx: 92,
+              inputSource: act.trackType === 'instrument' ? 'midi:all' : 'mic:1',
+              midiInputPort: 'all',
+              instrumentPreset: 'piano',
+              outputBusId: 'master',
+              volumeDb: typeof act.volumeDb === 'number' ? act.volumeDb : 0,
+              pan: typeof act.pan === 'number' ? act.pan : 0,
+              panRight: 1,
+              muted: false,
+              solo: false,
+              soloSafe: false,
+              recordArm: false,
+              recordSafe: false,
+              inputMonitor: false,
+              inserts: makeEmptyDawInserts(),
+              sends: [],
+              clips: [],
+            };
+            daw.tracks.push(newTrack);
+            dawChanged = true;
+            results.push({ type: act.type, summary: `Created DAW track "${act.name}"`, ok: true });
+          } else {
+            results.push({ type: act.type, summary: `Track "${act.name}" already exists`, ok: true });
+          }
+        } else if (act.type === 'daw_add_plugin') {
+          const daw = ensureDawSession();
+          const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+          if (!trk) {
+            results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
+            continue;
+          }
+          const query = act.pluginName.toLowerCase();
+          const foundPlugin =
+            allPlugins.find((p) => p.name.toLowerCase() === query) ||
+            allPlugins.find((p) => p.name.toLowerCase().includes(query) || p.category.toLowerCase().includes(query));
+          if (!foundPlugin) {
+            results.push({ type: act.type, summary: `Plugin "${act.pluginName}" not found`, ok: false });
+            continue;
+          }
+          if (!Array.isArray(trk.inserts) || trk.inserts.length === 0) trk.inserts = makeEmptyDawInserts();
+          const targetSlot =
+            typeof act.slotIndex === 'number' && act.slotIndex >= 0 && act.slotIndex < trk.inserts.length
+              ? trk.inserts[act.slotIndex]
+              : trk.inserts.find((sl) => !sl.plugin) || trk.inserts[0];
+          targetSlot.plugin = foundPlugin;
+          targetSlot.bypassed = Boolean(act.bypassed);
+          targetSlot.params = { ...DEFAULT_PLUGIN_PARAMS, ...(targetSlot.params || {}), ...(act.params || {}) };
+          dawChanged = true;
+          results.push({
+            type: act.type,
+            summary: `Inserted ${foundPlugin.name} on "${trk.name}" (Slot ${targetSlot.slotLabel})`,
+            ok: true,
+          });
+        } else if (act.type === 'daw_update_plugin') {
+          const daw = ensureDawSession();
+          const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+          const slot = trk?.inserts.find(
+            (sl) =>
+              (typeof act.slotIndex === 'number' && sl.slotIndex === act.slotIndex) ||
+              (act.pluginName && sl.plugin?.name.toLowerCase().includes(act.pluginName.toLowerCase()))
+          );
+          if (!slot) {
+            results.push({ type: act.type, summary: `Plugin slot not found on "${act.trackName}"`, ok: false });
+            continue;
+          }
+          if (typeof act.bypassed === 'boolean') slot.bypassed = act.bypassed;
+          if (act.params) slot.params = { ...slot.params, ...act.params };
+          dawChanged = true;
+          results.push({ type: act.type, summary: `Updated plugin on "${trk!.name}"`, ok: true });
+        } else if (act.type === 'daw_update_track') {
+          const daw = ensureDawSession();
+          const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
+          if (!trk) {
+            results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
+            continue;
+          }
+          if (typeof act.newName === 'string' && act.newName.trim()) trk.name = act.newName.trim();
+          if (typeof act.volumeDb === 'number') trk.volumeDb = Math.max(-60, Math.min(12, act.volumeDb));
+          if (typeof act.pan === 'number') trk.pan = Math.max(-1, Math.min(1, act.pan));
+          if (typeof act.muted === 'boolean') trk.muted = act.muted;
+          if (typeof act.solo === 'boolean') trk.solo = act.solo;
+          dawChanged = true;
+          results.push({ type: act.type, summary: `Updated track "${trk.name}"`, ok: true });
+        }
+      } catch (e) {
+        results.push({
+          type: act.type,
+          summary: `Failed ${act.type}: ${e instanceof Error ? e.message : String(e)}`,
+          ok: false,
+        });
+      }
+    }
+
+    if (dawChanged && dawWorking) {
+      dawStateSnapshotRef.current = dawWorking;
+      setLoadedDawSession(dawWorking);
+      setSessionLoadToken((t) => t + 1);
+      setDawDirtyTick((t) => t + 1);
+    }
+    return results;
+  };
+
+  const runLyricsVoiceTurn = async (spokenText: string): Promise<string> => {
+    const clean = spokenText.trim();
+    if (!clean) return '';
+    const snap = buildActiveAiSessionSnapshot();
+    const effectiveSettings = normalizeAiSessionModelSettings(aiWorkspaceModelSettings);
+    const taskHint = detectAiTaskKindFromPrompt(clean, { mode: effectiveSettings.mode });
+    const resolvedModel = resolveOptimalAiModelForTask(taskHint, effectiveSettings);
+    const sessionMemoryPrompt = formatSessionMemoryForPrompt(loadCloudSessionMemory(snap.sessionId));
+    const fullSnapshotText = [buildAiSessionSnapshotText(snap), sessionMemoryPrompt]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const resp = await fetch('/api/ai/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: clean,
+        history: lyricsVoiceHistoryRef.current.slice(-12),
+        sessionSnapshotText: fullSnapshotText,
+        activeSlots: effectiveSettings,
+        modelSettings: effectiveSettings,
+        taskHint,
+        model: resolvedModel,
+        voiceId: lyricsVoiceSettings.voiceId,
+        voicePersonality: lyricsVoiceSettings.personalityInstructions,
+        voiceCallMode: true,
+        availablePlugins: snap.availablePlugins || [],
+        temporaryChat: false,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    const assistantText =
+      data.assistantText || data.error || 'Could not reach the AI service right now.';
+    lyricsVoiceHistoryRef.current = [
+      ...lyricsVoiceHistoryRef.current,
+      { role: 'user' as const, content: clean },
+      { role: 'assistant' as const, content: assistantText },
+    ].slice(-16);
+
+    updateCloudSessionMemory(snap.sessionId, clean, assistantText, false);
+    if (Array.isArray(data.studioActions) && data.studioActions.length > 0) {
+      await executeStudioActionsInApp(data.studioActions as AiStudioAction[]);
+    }
+    return assistantText;
+  };
+
   return (
     <div
       className={`${
@@ -7587,31 +9172,87 @@ export default function App() {
             <span className="text-sm font-bold tracking-tight text-zinc-50 whitespace-nowrap">
               AI Songwriter Studio
             </span>
-            {activeTab === 'preview' && (
-              <button
-                type="button"
-                aria-expanded={setupOpen}
-                onClick={() => {
-                  if (setupOpen && setupAsideRef.current) {
-                    setupScrollTopRef.current = setupAsideRef.current.scrollTop;
-                  }
-                  setSetupOpen((v) => !v);
-                }}
-                className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
-                  setupOpen
-                    ? 'bg-zinc-800 border border-zinc-700 text-zinc-200 hover:border-zinc-500'
-                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
-                }`}
-              >
-                {setupOpen ? 'Hide Setup' : 'Setup'}
-              </button>
-            )}
-            <nav className="flex items-center gap-1 overflow-x-auto">
+            <nav className="flex items-center gap-1.5 px-1.5 py-1 overflow-x-auto select-none">
+              {topbarTabOrder.map((id) => {
+                if (id === 'setup') {
+                  if (activeTab !== 'preview') return null;
+                  return (
+                    <button
+                      key="setup"
+                      ref={(el) => {
+                        topbarBtnRefs.current.setup = el;
+                      }}
+                      data-topbar-reorder-id="setup"
+                      type="button"
+                      aria-expanded={setupOpen}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        topbarDragRef.current = { id: 'setup', startX: e.clientX, moved: false };
+                        setDraggingTopbarId('setup');
+                      }}
+                      onClick={(e) => {
+                        if (topbarSuppressClickRef.current === 'setup') {
+                          e.preventDefault();
+                          topbarSuppressClickRef.current = null;
+                          return;
+                        }
+                        if (setupOpen && setupAsideRef.current) {
+                          setupScrollTopRef.current = setupAsideRef.current.scrollTop;
+                        }
+                        setSetupOpen((v) => !v);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap shrink-0 transition-all duration-150 ${
+                        draggingTopbarId === 'setup'
+                          ? 'cursor-grabbing scale-[1.03] opacity-90 z-10'
+                          : 'cursor-grab active:cursor-grabbing'
+                      } ${
+                        setupOpen
+                          ? 'bg-zinc-800 border border-zinc-700 text-zinc-200 hover:bg-zinc-800 hover:border-zinc-500 hover:text-zinc-50'
+                          : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 border border-transparent'
+                      }`}
+                    >
+                      {setupOpen ? 'Hide Setup' : 'Setup'}
+                    </button>
+                  );
+                }
+                const label = id === 'preview' ? 'Lyrics' : id === 'studio' ? 'Studio' : 'AI';
+                return (
+                  <button
+                    key={id}
+                    ref={(el) => {
+                      topbarBtnRefs.current[id] = el;
+                    }}
+                    data-topbar-reorder-id={id}
+                    type="button"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      topbarDragRef.current = { id, startX: e.clientX, moved: false };
+                      setDraggingTopbarId(id);
+                    }}
+                    onClick={(e) => {
+                      if (topbarSuppressClickRef.current === id) {
+                        e.preventDefault();
+                        topbarSuppressClickRef.current = null;
+                        return;
+                      }
+                      setActiveTab(id);
+                    }}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap shrink-0 transition-all duration-150 ${
+                      draggingTopbarId === id
+                        ? 'cursor-grabbing scale-[1.03] opacity-90 z-10'
+                        : 'cursor-grab active:cursor-grabbing'
+                    } ${
+                      activeTab === id
+                        ? 'bg-zinc-800 text-zinc-50 border border-zinc-700 hover:bg-zinc-800 hover:border-zinc-500'
+                        : 'text-zinc-400 border border-transparent hover:text-zinc-100 hover:bg-zinc-800'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
               {(
                 [
-                  ['preview', 'Lyrics'],
-                  ['studio', 'Studio'],
-                  ['ai', 'AI'],
                   ['setup', 'Setup & Downloads'],
                   ['tests', 'Tests & Diagnostics'],
                   ['files', 'Source Files'],
@@ -7620,11 +9261,18 @@ export default function App() {
                 <button
                   key={id}
                   type="button"
+                  title={
+                    id === 'setup'
+                      ? 'Open local Windows setup and downloads'
+                      : id === 'tests'
+                      ? 'Run app checks and view diagnostics'
+                      : 'Browse app source files'
+                  }
                   onClick={() => setActiveTab(id)}
-                  className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap cursor-pointer ${
+                  className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
                     activeTab === id
-                      ? 'bg-zinc-800 text-zinc-50 border border-zinc-700'
-                      : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-zinc-800 text-zinc-50 border border-zinc-700 hover:border-zinc-500'
+                      : 'text-zinc-400 border border-transparent hover:text-zinc-100 hover:bg-zinc-800'
                   }`}
                 >
                   {label}
@@ -7636,6 +9284,7 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              title="Open Sessions Dashboard"
               onClick={() => {
                 setRecentSessionsList(listRecentCloudSessions());
                 setDashboardTab('recent');
@@ -7904,12 +9553,14 @@ export default function App() {
                 onScroll={(e) => {
                   setupScrollTopRef.current = e.currentTarget.scrollTop;
                 }}
-                className={`bg-[#141417] border-r border-zinc-800 px-2.5 pt-2 pb-2 flex flex-col gap-1.5 min-h-0 ${isPreviewViewportLocked ? 'overflow-hidden' : 'overflow-y-auto'}`}
+                className="bg-[#141417] border-r border-zinc-800 px-2.5 pt-2 pb-2 flex flex-col gap-1.5 min-h-0 overflow-y-auto"
               >
                 <div className="flex items-center justify-between shrink-0">
                   <span className="text-xs font-semibold text-zinc-100">Setup</span>
                   <button
                     type="button"
+                    title="Hide"
+                    aria-label="Hide Setup sidebar"
                     onClick={() => {
                       if (setupAsideRef.current) {
                         setupScrollTopRef.current = setupAsideRef.current.scrollTop;
@@ -7929,7 +9580,6 @@ export default function App() {
                       <button
                         type="button"
                         onClick={clearPreviewTitle}
-                        title="Unlock and clear Song Title"
                         aria-label="Unlock and clear Song Title"
                         className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
                       >
@@ -8581,7 +10231,6 @@ export default function App() {
                     />
                     {imageRefs.length === 0 && (
                       <label
-                        title={`Upload up to ${MAX_IMAGE_REFERENCES} images (${imageRefs.length}/${MAX_IMAGE_REFERENCES})`}
                         className="studio-hover-box transition w-full flex items-center justify-center gap-1.5 px-2 py-1 text-xs font-semibold border border-dashed border-zinc-700 rounded bg-[#0e0e10] hover:border-zinc-500 cursor-pointer shrink-0"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -8819,12 +10468,14 @@ export default function App() {
                   };
                   setIsResizingSetup(true);
                 }}
-                style={{ left: `${effectiveSetupWidth - 4}px` }}
-                className="block absolute top-0 bottom-0 w-2 cursor-col-resize z-20 select-none group touch-none"
+                style={{ left: `${effectiveSetupWidth - 5}px` }}
+                className="block absolute top-0 bottom-0 w-2.5 cursor-col-resize z-20 select-none group touch-none"
               >
                 <div
-                  className={`mx-auto h-full w-0.5 ${
-                    isResizingSetup ? 'bg-zinc-500' : 'bg-transparent group-hover:bg-zinc-500'
+                  className={`mx-auto h-full transition-colors duration-150 ${
+                    isResizingSetup
+                      ? 'w-[2px] bg-zinc-500/60'
+                      : 'w-[2px] bg-transparent group-hover:bg-zinc-500/60'
                   }`}
                 />
               </div>
@@ -8841,7 +10492,7 @@ export default function App() {
             >
               {/* 3-zone corner-to-corner header: Left (Saved lyrics + Undo/Redo), Dead Center (+ [Verse]..+ [Bridge]), Right (1/3 + Lock Line + Preview + Export .txt) */}
               <div className="w-full flex flex-col gap-1.5 shrink-0">
-                <div className="w-full grid grid-cols-[1fr_auto_1fr] items-center gap-2 overflow-x-auto">
+                <div className="w-full grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-1 py-0.5 overflow-x-auto">
                   <div className="justify-self-start flex items-center gap-2 flex-nowrap shrink-0">
                     <span className="text-sm font-bold text-zinc-100 mr-1 whitespace-nowrap">Saved lyrics</span>
                     <button
@@ -8850,7 +10501,7 @@ export default function App() {
                       onClick={handleUndo}
                       title="Undo"
                       aria-label="Undo"
-                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 enabled:hover:bg-zinc-800 enabled:hover:border-zinc-600 enabled:hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                     >
                       <Redo2 className="w-3.5 h-3.5 -scale-x-100" />
                     </button>
@@ -8860,7 +10511,7 @@ export default function App() {
                       onClick={handleRedo}
                       title="Redo"
                       aria-label="Redo"
-                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                      className="w-7 h-7 rounded-full border border-zinc-800 bg-[#141417] text-zinc-400 enabled:hover:bg-zinc-800 enabled:hover:border-zinc-600 enabled:hover:text-zinc-100 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                     >
                       <Redo2 className="w-3.5 h-3.5" />
                     </button>
@@ -8880,21 +10531,15 @@ export default function App() {
                   </div>
 
                   {/* Sheet counter + Preview / Export at far upper-right corner (Lock Line removed in normal & fullscreen) */}
-                  <div className="justify-self-end flex items-center gap-2 shrink-0 flex-nowrap">
+                  <div className="justify-self-end flex items-center gap-2 shrink-0 flex-nowrap pr-0.5">
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={handleManifestOrRestoreSheet}
                         disabled={visibleSheets.length >= 3 && !sheets.some((s) => s.minimized)}
-                        title={
-                          sheets.some((s) => s.minimized)
-                            ? 'Restore minimized lyrics sheet'
-                            : visibleSheets.length >= 3
-                            ? 'Maximum 3 lyrics sheets displayed'
-                            : 'Open an additional lyrics sheet side-by-side (up to 3)'
-                        }
+                        title="Add lyrics sheet"
                         aria-label="Add or restore lyrics sheet"
-                        className="w-7 h-7 rounded flex items-center justify-center border border-transparent bg-transparent text-zinc-400 enabled:hover:bg-[#202024] enabled:hover:border-zinc-600 enabled:hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-colors"
+                        className="w-7 h-7 rounded flex items-center justify-center border border-transparent bg-transparent text-zinc-400 enabled:hover:bg-zinc-800 enabled:hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-colors"
                       >
                         <SquarePen className="w-3.5 h-3.5" />
                       </button>
@@ -8909,13 +10554,9 @@ export default function App() {
                     <button
                       type="button"
                       aria-pressed={lyricsPreviewFullscreen}
-                      title={
-                        lyricsPreviewFullscreen
-                          ? 'Exit fullscreen lyrics Preview'
-                          : 'Preview displayed lyrics sheets fullscreen'
-                      }
+                      title="Lyrics fullscreen"
                       onClick={() => setLyricsPreviewFullscreen((v) => !v)}
-                      className={`px-2 py-1 text-xs font-normal hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`px-2 py-1 text-xs font-normal hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                         lyricsPreviewFullscreen
                           ? 'text-zinc-200 hover:text-zinc-500'
                           : 'text-zinc-500 hover:text-zinc-200'
@@ -8926,7 +10567,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={openExportModal}
-                      className="px-2 py-1 text-xs font-normal text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0"
+                      className="px-2 py-1 text-xs font-normal text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                     >
                       Export
                     </button>
@@ -8934,24 +10575,46 @@ export default function App() {
                 </div>
                 {activeLyricists.length > 0 && (
                   <div
-                    className="w-full flex flex-wrap items-center gap-1.5 pt-0.5"
+                    className="w-full flex flex-wrap items-center gap-1.5 pt-0.5 px-1"
                     aria-label="Active Lyricists in AI context"
                   >
                     <span className="text-[11px] font-semibold text-zinc-400 whitespace-nowrap">
                       {activeLyricists.length > 1 ? 'Active Lyricists:' : 'Active Lyricist:'}
                     </span>
                     {activeLyricists.map((lyr) => {
-                      const summary = summarizePreviewPersonality(lyr);
-                      const fullPers = (lyr.personality || lyr.styleNotes || lyr.voiceProfile || '').trim();
+                      const chipAvatarUrl = getLyricistAvatarDisplayUrl(lyr.profilePicture);
                       return (
                         <span
                           key={lyr.id}
-                          title={fullPers ? `${lyr.name}: ${fullPers}` : lyr.name}
-                          className="inline-flex items-center gap-1.5 max-w-full pl-2.5 pr-1.5 py-0.5 rounded-full bg-[#1a1a1f] border border-zinc-700 text-[11px] leading-snug text-zinc-200"
+                          className={`group inline-flex items-center gap-1.5 max-w-full ${
+                            chipAvatarUrl ? 'pl-1' : 'pl-2.5'
+                          } pr-1 py-0.5 rounded-full bg-[#1a1a1f] border border-zinc-700 hover:border-zinc-500 hover:bg-[#24242b] hover:shadow-[0_0_0_1px_rgba(244,243,239,0.28)] text-[11px] leading-snug text-zinc-200 transition-all`}
                         >
-                          <span className="font-bold text-zinc-50 whitespace-nowrap">{lyr.name}</span>
-                          <span className="text-zinc-500">&middot;</span>
-                          <span className="text-zinc-400 truncate max-w-[260px]">{summary}</span>
+                          {chipAvatarUrl && (
+                            <span
+                              onClick={() => openPreviewLyricistModal('form', lyr)}
+                              className="w-4 h-4 rounded-full overflow-hidden shrink-0 border border-zinc-600/80 bg-[#232328] cursor-pointer block"
+                              aria-hidden="true"
+                            >
+                              <img
+                                src={chipAvatarUrl}
+                                alt=""
+                                draggable={false}
+                                style={{
+                                  transform: getLyricistAvatarTransform(lyr.profilePicture),
+                                  transformOrigin: 'center center',
+                                }}
+                                className="w-full h-full object-cover pointer-events-none select-none block"
+                              />
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openPreviewLyricistModal('form', lyr)}
+                            className="text-only-hover-btn font-bold text-zinc-50 group-hover:text-white whitespace-nowrap cursor-pointer focus:outline-none p-0 leading-none"
+                          >
+                            {lyr.name}
+                          </button>
                           <button
                             type="button"
                             aria-label={`Remove ${lyr.name} from active context`}
@@ -8960,9 +10623,9 @@ export default function App() {
                               pushLyricsHistory();
                               setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
                             }}
-                            className="w-4 h-4 rounded-full border border-zinc-700 bg-[#141417] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 hover:border-[#f4f3ef] text-xs leading-none inline-flex items-center justify-center cursor-pointer shrink-0"
+                            className="w-3.5 h-3.5 p-0 rounded-full border border-zinc-700 bg-[#141417] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 hover:border-[#f4f3ef] leading-none inline-flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                           >
-                            &times;
+                            <X className="w-2.5 h-2.5 block" strokeWidth={2.5} />
                           </button>
                         </span>
                       );
@@ -9095,7 +10758,6 @@ export default function App() {
                                   setDraggingSwapSheetId(sheet.id);
                                 }
                               }}
-                              title={showTopWindowControls ? 'Click title to edit, or drag bar left/right to swap sheet' : undefined}
                               className={`h-7 px-2.5 flex items-center justify-between gap-2 shrink-0 select-none ${
                                 showTopWindowControls
                                   ? 'border-b border-zinc-800/80 cursor-grab active:cursor-grabbing'
@@ -9131,7 +10793,6 @@ export default function App() {
                                   type="button"
                                   data-sheet-id={sheet.id}
                                   aria-label={dispTitle ? `Sheet title: ${dispTitle}. Click to edit` : `Blank title for Sheet ${sheet.sheetNumber}. Click to edit`}
-                                  title="Click to rename sheet (or delete all text to leave blank)"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setActiveSheetId(sheet.id);
@@ -9154,7 +10815,6 @@ export default function App() {
                                   <button
                                     type="button"
                                     aria-label={`Minimize Sheet ${sheet.sheetNumber}`}
-                                    title="Minimize lyrics sheet"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleMinimizeSheet(sheet.id);
@@ -9166,7 +10826,6 @@ export default function App() {
                                   <button
                                     type="button"
                                     aria-label={`Delete Sheet ${sheet.sheetNumber}`}
-                                    title="Delete lyrics sheet"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleDeleteSheet(sheet.id);
@@ -9267,7 +10926,6 @@ export default function App() {
                           <button
                             type="button"
                             aria-label={`Resize Sheet ${sheet.sheetNumber} width`}
-                            title={`Drag left/right to resize Sheet ${sheet.sheetNumber} width, or up/down to resize all sheets' height`}
                             onMouseDown={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
@@ -9346,7 +11004,6 @@ export default function App() {
                                     );
                                   }}
                                   className="text-zinc-500 hover:text-zinc-100 cursor-pointer"
-                                  title="Unlock"
                                 >
                                   <Unlock className="w-3 h-3" />
                                 </button>
@@ -9559,13 +11216,12 @@ export default function App() {
                       };
                       setIsResizingDockWidth(true);
                     }}
-                    title="Click and drag left or right along the AI bar to resize its width independently"
-                    className="relative bg-[#19191d] border border-zinc-800 rounded-2xl px-3.5 pt-4 pb-2.5 space-y-2 cursor-ew-resize"
+                    className="relative bg-[#19191d] border border-zinc-800 rounded-2xl px-3.5 pt-2 pb-2.5 cursor-ew-resize"
                   >
                     <button
                       type="button"
-                      aria-label="Minimize AI bar"
-                      title="Minimize AI bar to floating magic circle"
+                      aria-label="Minimize"
+                      title="Minimize"
                       onClick={() => {
                         setMagicCirclePos((prev) => {
                           const vw = Number(window.innerWidth) || 1280;
@@ -9597,26 +11253,19 @@ export default function App() {
                     >
                       <X className="w-3 h-3" />
                     </button>
-                    <div ref={dockButtonsAreaRef} className="flex items-center gap-2 pb-1.5 pr-4">
+                    <div ref={dockButtonsAreaRef} className="flex items-center gap-2 pb-0 pr-4 mb-1.5">
                     <div
                       ref={dockChipsRowRef}
                       onScroll={syncDockScroll}
-                      className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                      className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                     >
                       <button
                         type="button"
                         onClick={() => openPreviewLyricistModal('list')}
-                        title={
+                        className={`px-3 py-1 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                           activeLyricists.length > 0
-                            ? `Active Lyricist${activeLyricists.length > 1 ? 's' : ''}: ${activeLyricists
-                                .map((l) => l.name)
-                                .join(', ')}`
-                            : 'Save or apply a Lyricist persona'
-                        }
-                        className={`px-3 py-1 text-xs font-semibold rounded-full whitespace-nowrap cursor-pointer ${
-                          activeLyricists.length > 0
-                            ? 'bg-zinc-100 text-zinc-950 border border-zinc-100'
-                            : 'text-zinc-100 border border-dashed border-zinc-600 hover:border-zinc-400'
+                            ? 'bg-zinc-100 text-zinc-950 border border-zinc-100 hover:bg-white'
+                            : 'text-zinc-100 border border-dashed border-zinc-600 hover:border-zinc-400 hover:bg-zinc-800/60'
                         }`}
                       >
                         {activeLyricists.length === 1
@@ -9632,11 +11281,6 @@ export default function App() {
                             key={db.id}
                             type="button"
                             disabled={previewAiLoading}
-                            title={
-                              db.edited
-                                ? `${db.label}: ${db.instruction} (Click and hold to Edit, Reset, Delete, or Undo)`
-                                : `${db.label} (Click and hold for options)`
-                            }
                             onMouseDown={(e) => startAiBtnHold(e, 'default', db.id)}
                             onMouseMove={moveAiBtnHold}
                             onMouseUp={cancelAiBtnHoldTimer}
@@ -9681,11 +11325,6 @@ export default function App() {
                           key={cb.id}
                           type="button"
                           disabled={previewAiLoading}
-                          title={
-                            cb.instruction
-                              ? `${cb.label}: ${cb.instruction} (Click and hold or right-click to edit)`
-                              : `${cb.label} (Click and hold or right-click to edit)`
-                          }
                           onMouseDown={(e) => startAiBtnHold(e, 'custom', cb.id)}
                           onMouseMove={moveAiBtnHold}
                           onMouseUp={cancelAiBtnHoldTimer}
@@ -9722,8 +11361,8 @@ export default function App() {
                     <button
                       type="button"
                       onClick={togglePreviewCowriterCreatePopup}
-                      title="Create a custom AI button"
-                      aria-label="Create a custom AI button"
+                      title="Create AI button"
+                      aria-label="Create AI button"
                       aria-expanded={cowriterDropdownOpen}
                       className="w-[26px] h-[26px] shrink-0 rounded-full border border-zinc-700 bg-[#202024] text-zinc-400 hover:text-zinc-100 hover:border-zinc-500 flex items-center justify-center text-base leading-none cursor-pointer"
                     >
@@ -9793,7 +11432,7 @@ export default function App() {
                       };
                       setDockTrackDragging(true);
                     }}
-                    className={`relative w-full h-3.5 flex items-center select-none touch-none ${
+                    className={`relative w-full h-3.5 mb-2 flex items-center select-none touch-none ${
                       dockTrackDragging ? 'cursor-grabbing' : 'cursor-grab'
                     }`}
                   >
@@ -9809,48 +11448,296 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={aiRequest}
-                      onChange={(e) => setAiRequest(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          if (previewAiLoadingRef.current) return;
-                          const trimmedPrompt = aiRequest.trim();
-                          if (trimmedPrompt) {
-                            runPreviewAiGeneration('prompt', { label: trimmedPrompt });
-                            setAiRequest('');
-                          } else {
-                            runPreviewAiGeneration(activeMode);
-                          }
-                        }
-                      }}
-                      placeholder="Ask AI to write or change lyrics..."
-                      className="flex-1 bg-transparent border-none text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none px-1 py-1"
-                    />
-                      <button
-                        type="button"
-                        disabled={previewAiLoading}
-                        onClick={() => {
-                          const trimmedPrompt = aiRequest.trim();
-                          if (trimmedPrompt) {
-                            runPreviewAiGeneration(trimmedPrompt ? 'prompt' : activeMode, { label: trimmedPrompt });
-                            setAiRequest('');
-                          } else {
-                            runPreviewAiGeneration(activeMode);
-                          }
-                        }}
-                        title="Generate"
-                        className={`w-7 h-7 rounded-full border border-zinc-700 bg-[#202024] hover:bg-zinc-100 hover:text-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer disabled:opacity-60 ${
-                          previewAiLoading ? 'animate-pulse' : ''
-                        }`}
+                  <div className="relative space-y-1.5">
+                    {lyricsPlusMenuOpen && (
+                      <div className="absolute bottom-full mb-2 left-0 w-72 bg-[#18181c] border border-zinc-700 rounded-xl shadow-2xl p-1.5 z-50 space-y-0.5">
+                        <button
+                          type="button"
+                          disabled={lyricsTranscribing}
+                          onClick={() => {
+                            setLyricsPlusMenuOpen(false);
+                            lyricsAudioFileInputRef.current?.click();
+                          }}
+                          className="w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-md hover:bg-zinc-800 text-xs text-zinc-100 cursor-pointer disabled:opacity-50"
+                        >
+                          <Upload className="w-3.5 h-3.5 text-zinc-300" />
+                          <span>Transcribe audio file (WAV, MP3, FLAC, M4A)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleLyricsRecordAndTranscribeToggle()}
+                          className="w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-md hover:bg-zinc-800 text-xs text-zinc-100 cursor-pointer"
+                        >
+                          <Mic className="w-3.5 h-3.5 text-zinc-300" />
+                          <span>
+                            {lyricsRecordingTranscribe
+                              ? 'Stop & transcribe recording'
+                              : 'Record & transcribe real-time audio'}
+                          </span>
+                        </button>
+                        <div className="border-t border-zinc-800 mt-1 pt-1.5 px-2 pb-1 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                              Microphone Input
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLyricsAutoInputMode((v) => !v);
+                                void refreshLyricsAudioInputs();
+                              }}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                                lyricsAutoInputMode
+                                  ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                                  : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                              }`}
+                              title="Auto-detects Apollo Twin USB first, then pro interfaces, USB mics, and built-in mic"
+                            >
+                              Auto {lyricsAutoInputMode ? 'ON' : 'OFF'}
+                            </button>
+                          </div>
+                          <select
+                            value={selectedLyricsAudioInput?.deviceId || ''}
+                            onChange={(e) => {
+                              setLyricsAutoInputMode(false);
+                              setLyricsSelectedInputId(e.target.value);
+                            }}
+                            aria-label="Lyrics microphone or audio interface"
+                            className="w-full bg-[#101013] border border-zinc-700 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+                          >
+                            {lyricsAudioInputs.length === 0 ? (
+                              <option value="">Default System Mic (auto)</option>
+                            ) : (
+                              lyricsAudioInputs.map((d) => (
+                                <option key={d.deviceId} value={d.deviceId}>
+                                  {d.isApollo ? `★ ${d.label}` : d.label}
+                                </option>
+                              ))
+                            )}
+                          </select>
+                          {selectedLyricsAudioInput?.isProInterface && (
+                            <select
+                              value={lyricsSelectedChannel}
+                              onChange={(e) =>
+                                setLyricsSelectedChannel(
+                                  e.target.value as 'Input 1' | 'Input 2' | 'Stereo (1+2)'
+                                )
+                              }
+                              aria-label="Lyrics interface input channel"
+                              className="w-full bg-[#101013] border border-zinc-700 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+                            >
+                              {selectedLyricsAudioInput.channels.map((ch) => (
+                                <option key={ch} value={ch}>
+                                  {ch}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {(lyricsDictating || lyricsRecordingTranscribe || lyricsTranscribing) && (
+                      <div
+                        className="px-3 py-1.5 rounded-lg border border-zinc-700 bg-[#141417] flex items-center justify-between gap-3 text-xs text-zinc-200"
+                        role="status"
+                        aria-live="polite"
                       >
-                        <ArrowUp className="w-3.5 h-3.5" />
-                      </button>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              lyricsDictating || lyricsRecordingTranscribe
+                                ? 'bg-red-500 animate-pulse'
+                                : 'bg-amber-400 animate-pulse'
+                            }`}
+                          />
+                          <span className="truncate font-medium">
+                            {lyricsTranscribing
+                              ? 'Transcribing audio...'
+                              : lyricsRecordingTranscribe
+                              ? `Recording to transcribe · ${
+                                  selectedLyricsAudioInput?.label || lyricsMicLabel || 'Default Mic'
+                                }${
+                                  selectedLyricsAudioInput?.isProInterface
+                                    ? ` (${lyricsSelectedChannel})`
+                                    : ''
+                                }`
+                              : `Listening · ${
+                                  selectedLyricsAudioInput?.label || lyricsMicLabel || 'Default Mic'
+                                }${
+                                  selectedLyricsAudioInput?.isProInterface
+                                    ? ` (${lyricsSelectedChannel})`
+                                    : ''
+                                }`}
+                          </span>
+                        </div>
+                        {(lyricsDictating || lyricsRecordingTranscribe) && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div
+                              className="w-20 h-1.5 rounded-full bg-zinc-800 overflow-hidden"
+                              aria-label="Live microphone input level"
+                            >
+                              <div
+                                className="h-full bg-emerald-400 transition-[width] duration-75"
+                                style={{ width: `${Math.round(lyricsMicLevel * 100)}%` }}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (lyricsRecordingTranscribe) stopLyricsTranscribeRecording();
+                                else stopLyricsDictation();
+                              }}
+                              className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-red-900/70 border border-zinc-600 text-[11px] font-semibold text-zinc-100 cursor-pointer"
+                            >
+                              {lyricsRecordingTranscribe ? 'Stop & Transcribe' : 'Stop'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <input
+                      ref={lyricsAudioFileInputRef}
+                      type="file"
+                      accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.opus,.aac,.webm"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] || null;
+                        e.target.value = '';
+                        void handleLyricsTranscribeFile(f);
+                      }}
+                    />
+
+                    <div className="ai-composer-glow bg-[#141417] border border-zinc-700/90 rounded-[24px] py-1 px-2 shadow-lg">
+                      {lyricsPendingTranscript && (
+                        <div className="flex flex-wrap items-center gap-1.5 px-1.5 pb-1.5 pt-0.5">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-100">
+                            <span className="truncate max-w-[180px]">
+                              Transcript: {lyricsPendingTranscript.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                insertTextAtActiveSheetCursor(lyricsPendingTranscript.text);
+                                setLyricsPendingTranscript(null);
+                              }}
+                              title="Insert transcribed lines at active Lyrics sheet cursor"
+                              className="px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[10px] cursor-pointer"
+                            >
+                              Insert to Sheet
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLyricsPendingTranscript(null)}
+                              aria-label="Remove transcript attachment"
+                              className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setLyricsPlusMenuOpen((v) => !v)}
+                          aria-label="Transcribe audio or attach"
+                          className="w-8 h-8 shrink-0 rounded-full bg-[#202024] hover:bg-zinc-700 text-zinc-200 flex items-center justify-center cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+
+                        <input
+                          type="text"
+                          value={aiRequest}
+                          onChange={(e) => setAiRequest(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              if (previewAiLoadingRef.current) return;
+                              const trimmedPrompt = aiRequest.trim();
+                              const txSuffix = lyricsPendingTranscript
+                                ? `\n\n[Audio Transcript — ${lyricsPendingTranscript.name}]:\n${lyricsPendingTranscript.formattedText}`
+                                : '';
+                              if (trimmedPrompt || lyricsPendingTranscript) {
+                                const fullPrompt = `${trimmedPrompt}${txSuffix}`.trim();
+                                runPreviewAiGeneration('prompt', { label: fullPrompt });
+                                setAiRequest('');
+                                setLyricsPendingTranscript(null);
+                              } else {
+                                runPreviewAiGeneration(activeMode);
+                              }
+                            }
+                          }}
+                          placeholder="Ask AI to write or change lyrics..."
+                          className="flex-1 min-w-0 bg-transparent border-none text-xs text-zinc-100 placeholder-zinc-400 focus:outline-none px-1 py-1"
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() => void handleLyricsDictateToggle()}
+                          title="Dictate"
+                          aria-label="Microphone dictation"
+                          aria-pressed={lyricsDictating}
+                          className={`w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer ${
+                            lyricsDictating
+                              ? 'bg-red-950/70 border border-red-500 text-red-300'
+                              : 'text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100'
+                          }`}
+                        >
+                          {lyricsDictating ? (
+                            <Square className="w-3.5 h-3.5 fill-current" />
+                          ) : (
+                            <Mic className="w-4 h-4" />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (lyricsDictating) stopLyricsDictation();
+                            if (lyricsRecordingTranscribe) stopLyricsTranscribeRecording();
+                            setLyricsPlusMenuOpen(false);
+                            setLyricsVoiceOpen(true);
+                          }}
+                          aria-label="Start Voice"
+                          title="Start Voice"
+                          className="w-8 h-8 shrink-0 rounded-full bg-[#e4e4e7] hover:bg-white text-[#09090b] flex items-center justify-center cursor-pointer"
+                        >
+                          <AudioWaveform className="w-4 h-4" />
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={previewAiLoading}
+                          onClick={() => {
+                            const trimmedPrompt = aiRequest.trim();
+                            const txSuffix = lyricsPendingTranscript
+                              ? `\n\n[Audio Transcript — ${lyricsPendingTranscript.name}]:\n${lyricsPendingTranscript.formattedText}`
+                              : '';
+                            if (trimmedPrompt || lyricsPendingTranscript) {
+                              const fullPrompt = `${trimmedPrompt}${txSuffix}`.trim();
+                              runPreviewAiGeneration('prompt', { label: fullPrompt });
+                              setAiRequest('');
+                              setLyricsPendingTranscript(null);
+                            } else {
+                              runPreviewAiGeneration(activeMode);
+                            }
+                          }}
+                          title="Generate"
+                          aria-label="Send lyrics prompt"
+                          className={`w-8 h-8 shrink-0 rounded-full border border-zinc-700 bg-[#202024] hover:bg-zinc-100 hover:text-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer disabled:opacity-60 ${
+                            previewAiLoading ? 'animate-pulse' : ''
+                          }`}
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
+                </div>
                 )}
 
                 {dockMinimized && (
@@ -10219,14 +12106,13 @@ export default function App() {
               }
               setMainInstFullscreenOpen(true);
             }}
-            title="Click bar background or top-right square to open Main Instrumental Fullscreen Preview"
             className="relative min-h-[54px] border-t border-zinc-800 bg-[#141417] pl-5 sm:pl-9 pr-8 sm:pr-11 py-1.5 flex flex-nowrap items-center justify-between gap-2 sm:gap-4 shrink-0 overflow-hidden cursor-pointer"
           >
             {/* Far Top-Right Corner Fullscreen Square Icon Logo */}
             <button
               type="button"
-              aria-label="Open Main Instrumental Fullscreen Preview"
-              title="Open Main Instrumental Fullscreen Preview"
+              aria-label="Fullscreen"
+              title="Fullscreen"
               onMouseDown={(e) => {
                 e.stopPropagation();
                 footerPointerDownBlockedRef.current = true;
@@ -10371,7 +12257,7 @@ export default function App() {
                 {isPlaying ? <Pause className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" /> : <Play className="w-3.5 h-3.5 fill-[#101012] text-[#101012]" fill="#101012" stroke="#101012" />}
                 <span>{isPlaying ? 'Pause' : 'Play'}</span>
               </button>
-              <span className="text-xs text-zinc-400 whitespace-nowrap ml-2 sm:ml-6" title={audioName}>{audioName}</span>
+              <span className="text-xs text-zinc-400 whitespace-nowrap ml-2 sm:ml-6">{audioName}</span>
             </div>
 
             <div
@@ -10482,7 +12368,6 @@ export default function App() {
                   footerPointerDownBlockedRef.current = false;
                   handleAddMarkerAtPlayhead();
                 }}
-                title={audioUrl ? 'Add Section Marker at current playhead timestamp' : 'Upload Main Instrumental to add markers'}
                 aria-label="Add Section Marker at playhead"
                 className="w-7 h-7 mr-2 sm:mr-4 rounded border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 hover:border-zinc-500 text-zinc-200 disabled:opacity-40 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed shrink-0"
               >
@@ -11227,7 +13112,7 @@ export default function App() {
               </div>
             );
           })()}
-          {/* LYRICIST PERSONA MODAL (SUNO CREATE LYRICIST WORKFLOW WITHOUT PINK "NEW" BADGE) */}
+          {/* LYRICIST PROFILE MODAL (FULL MULTIMODAL) */}
           {lyricistModalOpen && (
             <div
               onClick={closePreviewLyricistModal}
@@ -11239,8 +13124,12 @@ export default function App() {
               <div
                 onClick={(e) => e.stopPropagation()}
                 className={`relative w-full ${
-                  lyricistModalView === 'browse' ? 'max-w-[560px]' : 'max-w-[460px]'
-                } max-h-[86vh] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl px-[22px] pt-6 pb-[26px] shadow-2xl`}
+                  lyricistModalView === 'browse'
+                    ? 'max-w-[660px]'
+                    : lyricistModalView === 'import'
+                    ? 'max-w-[540px]'
+                    : 'max-w-[490px]'
+                } max-h-[88vh] overflow-y-auto bg-[#17171a] border border-[#2e2e34] rounded-2xl px-[22px] pt-6 pb-[26px] shadow-2xl`}
               >
                 <button
                   type="button"
@@ -11248,18 +13137,46 @@ export default function App() {
                   onClick={closePreviewLyricistModal}
                   className={
                     lyricistModalView === 'list'
-                      ? 'absolute top-3.5 right-3.5 w-[34px] h-[34px] rounded-full border border-zinc-600 text-zinc-50 hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer'
-                      : 'absolute top-[22px] right-[18px] w-7 h-7 rounded-full text-zinc-100 hover:bg-zinc-800 flex items-center justify-center cursor-pointer'
+                      ? 'absolute top-3.5 right-3.5 w-[34px] h-[34px] rounded-full border border-zinc-600 text-zinc-200 hover:text-white hover:bg-zinc-800 hover:border-zinc-400 flex items-center justify-center cursor-pointer transition-colors'
+                      : 'absolute top-[22px] right-[18px] w-7 h-7 rounded-full text-zinc-200 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer transition-colors'
                   }
                 >
                   <X className="w-4 h-4" />
                 </button>
 
+                {/* Hidden profile picture file picker shared by list & form */}
+                <input
+                  ref={lyricistAvatarInputRef}
+                  type="file"
+                  accept="image/*,.*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0] || null;
+                    e.target.value = '';
+                    if (!file) return;
+                    const tgt = avatarViewerTarget;
+                    await handleLyricistAvatarUpload(
+                      file,
+                      tgt ? tgt.lyricistId : editingLyricistId,
+                      tgt ? tgt.isDraft : lyricistModalView === 'form'
+                    );
+                  }}
+                />
+                {/* Hidden multi-file Lyricist JSON picker shared across modal views */}
+                <input
+                  ref={lyricistImportInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  multiple
+                  className="hidden"
+                  onChange={handleImportPreviewLyricistFile}
+                />
+
                 {lyricistModalView === 'list' ? (
                   <div key="lyricist-view-list" className="flex flex-col gap-4">
                     <div className="text-center px-8">
                       <h2 className="text-[17px] font-bold text-zinc-50">Lyricist</h2>
-                      <p className="text-xs text-zinc-400 mt-2">Save a lyrics persona to guide how AI writes.</p>
+                      <p className="text-xs text-zinc-400 mt-2">Save a multimodal Lyricist profile to guide how AI writes.</p>
                     </div>
 
                     <button
@@ -11269,34 +13186,30 @@ export default function App() {
                         background:
                           'linear-gradient(135deg, rgba(145, 62, 42, 0.30) 0%, rgba(56, 30, 25, 0.34) 55%, rgba(150, 66, 42, 0.32) 100%)',
                       }}
-                      className="w-full flex items-center gap-3 px-3.5 py-[13px] rounded-xl border border-[rgba(196,102,72,0.38)] hover:border-[rgba(220,125,92,0.65)] text-left cursor-pointer"
+                      className="group w-full flex items-center gap-3 px-3.5 py-[13px] rounded-xl border border-[rgba(196,102,72,0.38)] hover:border-[rgba(220,125,92,0.65)] text-left cursor-pointer transition-colors"
                     >
-                      <span className="w-[38px] h-[38px] shrink-0 rounded-full border border-zinc-600 text-zinc-50 text-xl font-normal flex items-center justify-center">
-                        +
+                      <span
+                        aria-hidden="true"
+                        className="w-[38px] h-[38px] shrink-0 rounded-full border border-zinc-600 text-zinc-300 group-hover:text-white group-hover:border-zinc-400 group-hover:bg-zinc-800/80 flex items-center justify-center transition-colors"
+                      >
+                        <Plus className="w-[18px] h-[18px] block" />
                       </span>
                       <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                         <span className="text-[13px] font-bold text-zinc-50">Create a Lyricist</span>
                         <span className="text-xs text-[#b4b4bc]">
-                          Build a Lyricist from lyrics that capture a voice
+                          Build a profile with personality, lyrics, audio, images &amp; videos
                         </span>
                       </span>
                       <span className="text-xl text-zinc-400 leading-none">&rsaquo;</span>
                     </button>
 
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-zinc-400">Cross-session continuity</span>
+                      <span className="text-[11px] text-zinc-400">Add from another session</span>
                       <div className="flex items-center gap-1.5">
-                        <input
-                          ref={lyricistImportInputRef}
-                          type="file"
-                          accept=".json,application/json"
-                          className="hidden"
-                          onChange={handleImportPreviewLyricistFile}
-                        />
                         <button
                           type="button"
-                          onClick={() => lyricistImportInputRef.current?.click()}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                          onClick={() => void openImportLyricistPicker()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 hover:bg-zinc-800 hover:text-white text-[11px] font-semibold text-zinc-200 cursor-pointer transition-colors"
                         >
                           <Upload className="w-3 h-3" />
                           <span>Import Lyricist</span>
@@ -11314,9 +13227,15 @@ export default function App() {
                       <div className="text-center py-7 text-[13px] text-zinc-400">No Lyricists yet</div>
                     ) : (
                       <div className="space-y-2">
-                        <div className="flex flex-col gap-2 max-h-[290px] overflow-y-auto">
+                        <div className="flex flex-col gap-2 max-h-[300px] overflow-y-auto pr-0.5">
                           {lyricists.map((lyr) => {
                             const isApplied = activeLyricistIds.includes(lyr.id);
+                            const avatarUrl = getLyricistAvatarDisplayUrl(lyr.profilePicture);
+                            const audioCount = lyr.audioFiles?.length || 0;
+                            const imageCount = lyr.imageFiles?.length || 0;
+                            const videoCount = lyr.videoFiles?.length || 0;
+                            const lyricsCount = lyr.referenceLyrics?.length || 0;
+                            const hasAnyCounts = lyricsCount > 0 || audioCount > 0 || imageCount > 0 || videoCount > 0;
                             return (
                               <div
                                 key={lyr.id}
@@ -11327,9 +13246,41 @@ export default function App() {
                                 }`}
                               >
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[13px] font-bold text-zinc-50 truncate">{lyr.name}</span>
+                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <button
+                                      type="button"
+                                      aria-label={`${lyr.name} profile picture`}
+                                      title="View or change profile picture"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        setAvatarViewerTarget({
+                                          lyricistId: lyr.id,
+                                          name: lyr.name,
+                                          avatar: lyr.profilePicture || null,
+                                          isDraft: false,
+                                        });
+                                      }}
+                                      className="w-8 h-8 rounded-full shrink-0 border border-zinc-700 bg-[#1e1e24] hover:border-zinc-400 overflow-hidden flex items-center justify-center cursor-pointer transition-colors"
+                                    >
+                                      {avatarUrl ? (
+                                        <img
+                                          src={avatarUrl}
+                                          alt={lyr.name}
+                                          draggable={false}
+                                          style={{
+                                            transform: getLyricistAvatarTransform(lyr.profilePicture),
+                                            transformOrigin: 'center center',
+                                          }}
+                                          className="w-full h-full object-cover pointer-events-none select-none"
+                                        />
+                                      ) : (
+                                        <User className="w-4 h-4 text-zinc-400" />
+                                      )}
+                                    </button>
+                                    <span className="text-[13px] font-bold text-zinc-50 truncate">{lyr.name}</span>
+                                  </div>
                                   <div className="flex items-center gap-1 shrink-0">
-                                      <button
+                                    <button
                                       type="button"
                                       onClick={() => {
                                         pushLyricsHistory();
@@ -11354,8 +13305,8 @@ export default function App() {
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => handleExportPreviewLyricist(lyr)}
-                                      title="Export Lyricist JSON for continuing training in another session"
+                                      onClick={() => void handleExportPreviewLyricist(lyr)}
+                                      title="Export full Lyricist profile bundle (all media & personality)"
                                       className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded cursor-pointer"
                                     >
                                       Export
@@ -11364,6 +13315,7 @@ export default function App() {
                                       type="button"
                                       onClick={() => {
                                         pushLyricsHistory();
+                                        void deleteAllMediaForLyricist(lyr);
                                         setLyricists((prev) => prev.filter((item) => item.id !== lyr.id));
                                         setActiveLyricistIds((prev) => prev.filter((id) => id !== lyr.id));
                                       }}
@@ -11373,25 +13325,167 @@ export default function App() {
                                     </button>
                                   </div>
                                 </div>
-                                <div className="text-[11px] text-zinc-400 leading-snug">
-                                  {lyr.personality || lyr.voiceProfile}
-                                </div>
-                                <div className="text-[11px] text-zinc-500 line-clamp-2 whitespace-pre-line">
-                                  {lyr.referenceLyrics.length > 0
-                                    ? `${lyr.referenceLyrics.length} reference lyric(s): ${lyr.referenceLyrics
-                                        .map((r) => r.title)
-                                        .join(', ')}${lyr.sampleLyrics ? ` — ${lyr.sampleLyrics}` : ''}`
-                                    : lyr.sampleLyrics || lyr.voiceProfile}
-                                </div>
+                                {lyr.personality?.trim() && (
+                                  <div className="text-[11px] text-zinc-400 leading-snug whitespace-pre-wrap line-clamp-3">
+                                    {lyr.personality}
+                                  </div>
+                                )}
+                                {hasAnyCounts && (
+                                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500 pt-0.5">
+                                    {lyricsCount > 0 && <span>{lyricsCount} lyrics</span>}
+                                    {audioCount > 0 && <span>{audioCount} audio</span>}
+                                    {imageCount > 0 && <span>{imageCount} image{imageCount === 1 ? '' : 's'}</span>}
+                                    {videoCount > 0 && <span>{videoCount} video{videoCount === 1 ? '' : 's'}</span>}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
                         </div>
                         <div className="text-center text-[11px] text-zinc-500">
-                          Apply 1 or multiple Lyricist personas at once (unlimited saved in library).
+                          Apply 1 or multiple Lyricist profiles at once (unlimited saved in library).
                         </div>
                       </div>
                     )}
+                  </div>
+                ) : lyricistModalView === 'import' ? (
+                  <div key="lyricist-view-import" className="flex flex-col gap-4">
+                    <div className="flex items-center justify-between pr-9">
+                      <button
+                        type="button"
+                        aria-label="Back"
+                        onClick={() => setLyricistModalView('list')}
+                        className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Import Lyricist</h2>
+                      <span className="w-7" />
+                    </div>
+
+                    <div className="rounded-xl border border-zinc-800 bg-[#121216] p-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-zinc-100">From PC / Device</div>
+                        <div className="text-[11px] text-zinc-400">
+                          Select one or multiple exported Lyricist or session .json files
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => lyricistImportInputRef.current?.click()}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-100 text-zinc-950 hover:bg-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Choose Files</span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-200">Add from another session</span>
+                        {importSessionCandidates.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allChecked = importSessionCandidates.every((c) => c.checked);
+                              setImportSessionCandidates((prev) => prev.map((c) => ({ ...c, checked: !allChecked })));
+                            }}
+                            className="text-[11px] text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                          >
+                            {importSessionCandidates.every((c) => c.checked) ? 'Clear all' : 'Select all'}
+                          </button>
+                        )}
+                      </div>
+
+                      {importSessionLoading ? (
+                        <div className="py-6 text-center text-xs text-zinc-400">Scanning saved sessions...</div>
+                      ) : importSessionCandidates.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-zinc-500 rounded-xl border border-zinc-800/80 bg-[#111114]">
+                          No Lyricists found in other saved sessions yet.
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-1.5 max-h-[260px] overflow-y-auto pr-0.5">
+                          {importSessionCandidates.map((cand) => {
+                            const lyr = cand.lyricist;
+                            const name = String(lyr.name || 'Lyricist');
+                            const pers = String(lyr.personality || lyr.styleNotes || '').trim();
+                            const counts = [
+                              Array.isArray(lyr.referenceLyrics) && lyr.referenceLyrics.length
+                                ? `${lyr.referenceLyrics.length} lyrics`
+                                : '',
+                              Array.isArray(lyr.audioFiles) && lyr.audioFiles.length
+                                ? `${lyr.audioFiles.length} audio`
+                                : '',
+                              Array.isArray(lyr.imageFiles) && lyr.imageFiles.length
+                                ? `${lyr.imageFiles.length} img`
+                                : '',
+                              Array.isArray(lyr.videoFiles) && lyr.videoFiles.length
+                                ? `${lyr.videoFiles.length} vid`
+                                : '',
+                            ].filter(Boolean);
+                            return (
+                              <label
+                                key={cand.key}
+                                className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                                  cand.checked
+                                    ? 'border-zinc-200 bg-[#202026]'
+                                    : 'border-zinc-800 bg-[#111114] hover:border-zinc-600'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={cand.checked}
+                                  onChange={() =>
+                                    setImportSessionCandidates((prev) =>
+                                      prev.map((c) => (c.key === cand.key ? { ...c, checked: !c.checked } : c))
+                                    )
+                                  }
+                                  className="mt-0.5 accent-zinc-100 cursor-pointer"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-zinc-100 truncate">{name}</span>
+                                    <span className="text-[10px] text-zinc-500 shrink-0 truncate max-w-[140px]">
+                                      {cand.sessionName}
+                                    </span>
+                                  </div>
+                                  {pers && <div className="text-[11px] text-zinc-400 truncate mt-0.5">{pers}</div>}
+                                  {counts.length > 0 && (
+                                    <div className="text-[10px] text-zinc-500 mt-0.5">{counts.join(' · ')}</div>
+                                  )}
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {lyricistImportStatus && (
+                      <div className="px-3 py-1.5 rounded-lg border border-zinc-700 bg-[#1c1c22] text-[11px] text-zinc-200">
+                        {lyricistImportStatus}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const selCount = importSessionCandidates.filter((c) => c.checked).length;
+                      return (
+                        <button
+                          type="button"
+                          disabled={selCount === 0}
+                          onClick={() => void handleImportSelectedSessionLyricists()}
+                          className={`w-full h-10 rounded-full text-xs font-bold transition-colors ${
+                            selCount > 0
+                              ? 'bg-[#f4f3ef] text-[#09090b] hover:bg-white cursor-pointer'
+                              : 'bg-[#27272c] text-[#71717a] cursor-not-allowed'
+                          }`}
+                        >
+                          {selCount > 0
+                            ? `Import ${selCount} Selected Lyricist${selCount === 1 ? '' : 's'}`
+                            : 'Select Lyricists to Import'}
+                        </button>
+                      );
+                    })()}
                   </div>
                 ) : lyricistModalView === 'form' ? (
                   <div key="lyricist-view-form" className="flex flex-col gap-4">
@@ -11404,28 +13498,127 @@ export default function App() {
                       >
                         <ChevronLeft className="w-4 h-4" />
                       </button>
-                      <h2 className="text-[16px] font-bold text-zinc-50">
-                        {editingLyricistId ? 'Edit Lyricist' : 'Create a Lyricist'}
-                      </h2>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Lyricist Profile</h2>
                       <span className="w-7" />
                     </div>
-                    <p className="text-center text-xs text-zinc-400 -mt-2">
-                      Save a lyrics persona to guide how AI writes.
-                    </p>
 
-                    <div className="flex flex-col gap-2">
-                      <label htmlFor="previewLyricistName" className="text-xs font-semibold text-zinc-200">
-                        Name
-                      </label>
+                    {/* Centered Large Zoomable Profile Picture Circle + Borderless Name */}
+                    <div className="flex flex-col items-center gap-2.5 pt-1">
+                      <div
+                        ref={avatarFormStageRef}
+                        role="button"
+                        tabIndex={0}
+                        aria-label="Upload or change Lyricist profile picture"
+                        title={
+                          getLyricistAvatarDisplayUrl(draftLyricistAvatar)
+                            ? 'Scroll to zoom, drag to crop, arrow keys while hovering, or click for fullscreen circle crop'
+                            : 'Profile picture — click to upload'
+                        }
+                        onMouseEnter={() => {
+                          avatarHoverTargetRef.current = 'form';
+                        }}
+                        onMouseLeave={() => {
+                          if (avatarHoverTargetRef.current === 'form') avatarHoverTargetRef.current = null;
+                        }}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0 || !getLyricistAvatarDisplayUrl(draftLyricistAvatar)) return;
+                          e.stopPropagation();
+                          avatarHoverTargetRef.current = 'form';
+                          const rect = avatarFormStageRef.current?.getBoundingClientRect();
+                          const bw = rect && rect.width > 0 ? rect.width : 112;
+                          const bh = rect && rect.height > 0 ? rect.height : bw;
+                          avatarDragRef.current = {
+                            dragging: true,
+                            moved: false,
+                            suppressClick: false,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            startPanX: avatarCropRef.current.panX,
+                            startPanY: avatarCropRef.current.panY,
+                            boxWidth: bw,
+                            boxHeight: bh,
+                          };
+                          if (avatarCropRef.current.zoom > 1) {
+                            setIsDraggingAvatar(true);
+                          }
+                        }}
+                        onTouchStart={(e) => {
+                          if (!e.touches.length || !getLyricistAvatarDisplayUrl(draftLyricistAvatar)) return;
+                          e.stopPropagation();
+                          avatarHoverTargetRef.current = 'form';
+                          const rect = avatarFormStageRef.current?.getBoundingClientRect();
+                          const bw = rect && rect.width > 0 ? rect.width : 112;
+                          const bh = rect && rect.height > 0 ? rect.height : bw;
+                          avatarDragRef.current = {
+                            dragging: true,
+                            moved: false,
+                            suppressClick: false,
+                            startX: e.touches[0].clientX,
+                            startY: e.touches[0].clientY,
+                            startPanX: avatarCropRef.current.panX,
+                            startPanY: avatarCropRef.current.panY,
+                            boxWidth: bw,
+                            boxHeight: bh,
+                          };
+                          if (avatarCropRef.current.zoom > 1) {
+                            setIsDraggingAvatar(true);
+                          }
+                        }}
+                        onClick={() => {
+                          if (avatarDragRef.current.suppressClick) return;
+                          setAvatarViewerTarget({
+                            lyricistId: editingLyricistId,
+                            name: lyricistNameDraft.trim() || 'Lyricist',
+                            avatar: draftLyricistAvatar,
+                            isDraft: true,
+                          });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setAvatarViewerTarget({
+                              lyricistId: editingLyricistId,
+                              name: lyricistNameDraft.trim() || 'Lyricist',
+                              avatar: draftLyricistAvatar,
+                              isDraft: true,
+                            });
+                          }
+                        }}
+                        className={`w-28 h-28 rounded-full border border-zinc-600 bg-[#27272c] hover:border-zinc-300 overflow-hidden flex items-center justify-center transition-colors select-none touch-none ${
+                          getLyricistAvatarDisplayUrl(draftLyricistAvatar)
+                            ? normalizeLyricistAvatarCrop(draftLyricistAvatar?.crop).zoom > 1
+                              ? isDraggingAvatar
+                                ? 'cursor-grabbing'
+                                : 'cursor-grab'
+                              : 'cursor-zoom-in'
+                            : 'cursor-pointer'
+                        }`}
+                      >
+                        {getLyricistAvatarDisplayUrl(draftLyricistAvatar) ? (
+                          <img
+                            src={getLyricistAvatarDisplayUrl(draftLyricistAvatar)}
+                            alt={lyricistNameDraft || 'Profile'}
+                            draggable={false}
+                            style={{
+                              transform: getLyricistAvatarTransform(draftLyricistAvatar),
+                              transformOrigin: 'center center',
+                            }}
+                            className="w-full h-full object-cover pointer-events-none select-none block"
+                          />
+                        ) : (
+                          <User className="w-11 h-11 text-zinc-400" />
+                        )}
+                      </div>
                       <input
                         id="previewLyricistName"
                         key="preview-lyricist-name"
                         type="text"
-                        maxLength={80}
+                        maxLength={120}
+                        aria-label="Lyricist name"
                         value={lyricistNameDraft ?? ''}
                         onChange={(e) => setLyricistNameDraft(e.target.value)}
                         placeholder="Name your Lyricist"
-                        className="w-full bg-[#27272c] border border-[#323238] focus:border-zinc-500 rounded-[10px] px-3.5 py-2.5 text-[13px] text-zinc-50 placeholder-zinc-400 focus:outline-none"
+                        className="w-full max-w-[320px] bg-transparent border-0 border-b border-transparent hover:border-zinc-700 focus:border-zinc-500 px-2 py-1 text-center text-[16px] font-bold text-zinc-50 placeholder-zinc-500 focus:outline-none transition-colors"
                       />
                     </div>
 
@@ -11445,39 +13638,38 @@ export default function App() {
                             ?
                           </button>
                         </div>
-                        <span className="text-[11px] text-zinc-400 tabular-nums">
-                          {lyricistPersonalityDraft.length}/240
+                        <span
+                          data-testid="lyricist-personality-count"
+                          className="text-[11px] text-zinc-400 tabular-nums"
+                        >
+                          {formatPersonalityCharCount(lyricistPersonalityDraft)}
                         </span>
                       </div>
                       {personalityHelpOpen && (
                         <div className="bg-[#111114] border border-zinc-800 rounded-lg px-2.5 py-2 text-[11px] text-zinc-400 leading-snug">
-                          Describe themes, tone, imagery rules, perspective, and stylistic references (up to 240 characters).
+                          Describe themes, tone, imagery rules, perspective, gender, age, tastes, style, and references (no character limit).
                         </div>
                       )}
                       <textarea
                         id="previewLyricistPersonality"
                         key="preview-lyricist-personality"
                         rows={4}
-                        maxLength={240}
                         value={lyricistPersonalityDraft ?? ''}
-                        onChange={(e) => setLyricistPersonalityDraft(e.target.value.slice(0, 240))}
-                        placeholder="Describe how this Lyricist should write, including themes, tone, references and rules"
+                        onChange={(e) => setLyricistPersonalityDraft(e.target.value)}
+                        placeholder="Describe how this Lyricist thinks, speaks, looks, and writes — unlimited detail"
                         className="w-full bg-[#27272c] border border-[#323238] focus:border-zinc-500 rounded-[10px] px-3.5 py-2.5 text-[13px] leading-relaxed text-zinc-50 placeholder-zinc-400 resize-y min-h-[104px] focus:outline-none"
                       />
                     </div>
 
                     <div className="flex flex-col gap-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-zinc-200">Add reference lyrics</span>
-                        {draftLyricistRefs.length > 0 && (
-                          <span className="text-[11px] text-zinc-400">{draftLyricistRefs.length} added</span>
-                        )}
+                        <span className="text-xs font-semibold text-zinc-200">Media &amp; References</span>
                       </div>
                       <div className="grid grid-cols-2 gap-2.5">
                         <button
                           type="button"
                           onClick={openPreviewBrowseView}
-                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-600 hover:bg-[#202026] text-xs font-semibold text-zinc-50 cursor-pointer"
+                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-500 hover:bg-[#222228] text-xs font-semibold text-zinc-50 cursor-pointer transition-colors"
                         >
                           <Search className="w-3.5 h-3.5" />
                           <span>Browse</span>
@@ -11485,7 +13677,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => openPreviewNewLyricsView(null)}
-                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-600 hover:bg-[#202026] text-xs font-semibold text-zinc-50 cursor-pointer"
+                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-full border border-[#35353c] bg-[#18181c] hover:border-zinc-500 hover:bg-[#222228] text-xs font-semibold text-zinc-50 cursor-pointer transition-colors"
                         >
                           <SquarePen className="w-3.5 h-3.5" />
                           <span>New lyrics</span>
@@ -11493,43 +13685,47 @@ export default function App() {
                       </div>
 
                       {draftLyricistRefs.length > 0 && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[170px] overflow-y-auto pt-1">
-                          {draftLyricistRefs.map((ref, idx) => (
-                            <div
-                              key={ref.id}
-                              className="relative flex items-center justify-between gap-2 pl-2.5 pr-7 py-2 rounded-[10px] bg-[#111114] border border-zinc-800"
-                            >
-                              <button
-                                type="button"
-                                aria-label={`Delete ${ref.title}`}
-                                title="Delete file from Lyricist"
-                                onClick={() =>
-                                  setDraftLyricistRefs((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                                className="absolute top-1 right-1 w-[18px] h-[18px] rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs leading-none flex items-center justify-center cursor-pointer"
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[140px] overflow-y-auto pt-1">
+                          {draftLyricistRefs.map((ref, idx) => {
+                            const refLines = ref.text
+                              .split(/\r?\n/)
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            const titleClean = (ref.title || '').trim();
+                            const previewLine =
+                              refLines.find(
+                                (ln) => ln.toLowerCase() !== titleClean.toLowerCase() && !titleClean.toLowerCase().startsWith(ln.toLowerCase())
+                              ) || (refLines[0] && refLines[0].toLowerCase() !== titleClean.toLowerCase() ? refLines[0] : '');
+                            return (
+                              <div
+                                key={ref.id}
+                                className="relative flex items-center justify-between gap-2 pl-2.5 pr-7 py-2 rounded-[10px] bg-[#111114] border border-zinc-800"
                               >
-                                &times;
-                              </button>
-                              {ref.source === 'image' && ref.imageUrl && (
-                                <img
-                                  src={ref.imageUrl}
-                                  alt={ref.title}
-                                  className="w-8 h-8 shrink-0 rounded object-cover border border-zinc-800"
-                                />
-                              )}
-                              <div className="min-w-0 flex-1">
-                                <div className="text-xs font-semibold text-zinc-100 truncate">
-                                  {ref.source === 'image'
-                                    ? ref.title
-                                    : `${ref.title} (${ref.lineCount} line${ref.lineCount === 1 ? '' : 's'})`}
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${ref.title}`}
+                                  title="Delete file from Lyricist"
+                                  onClick={() =>
+                                    setDraftLyricistRefs((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="absolute top-1 right-1 w-[18px] h-[18px] p-0 rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 leading-none flex items-center justify-center cursor-pointer"
+                                >
+                                  <X className="w-2.5 h-2.5 block" strokeWidth={2.5} />
+                                </button>
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-semibold text-zinc-100 truncate">
+                                    {ref.title}
+                                  </div>
+                                  {previewLine ? (
+                                    <div className="text-[11px] text-zinc-400 truncate">
+                                      {previewLine}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-zinc-500">
+                                      {ref.lineCount} line{ref.lineCount === 1 ? '' : 's'}
+                                    </div>
+                                  )}
                                 </div>
-                                <div className="text-[11px] text-zinc-400 truncate">
-                                  {ref.source === 'image'
-                                    ? ref.ocrText || ref.vibeSummary || ref.text
-                                    : ref.text.split(/\r?\n/).find((s) => s.trim()) || ''}
-                                </div>
-                              </div>
-                              {ref.source !== 'image' && (
                                 <button
                                   type="button"
                                   onClick={() => openPreviewNewLyricsView(idx, 'form', null)}
@@ -11537,9 +13733,9 @@ export default function App() {
                                 >
                                   Edit
                                 </button>
-                              )}
-                            </div>
-                          ))}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -11553,7 +13749,12 @@ export default function App() {
                     {(() => {
                       const isFormReady = Boolean(
                         lyricistNameDraft.trim() &&
-                          (lyricistPersonalityDraft.trim() || draftLyricistRefs.length > 0)
+                          (lyricistPersonalityDraft.trim() ||
+                            draftLyricistRefs.length > 0 ||
+                            draftLyricistAudioFiles.length > 0 ||
+                            draftLyricistImageFiles.length > 0 ||
+                            draftLyricistVideoFiles.length > 0 ||
+                            Boolean(draftLyricistAvatar))
                       );
                       return (
                         <button
@@ -11592,84 +13793,123 @@ export default function App() {
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={async (e) => {
                       e.preventDefault();
-                      if (e.dataTransfer.files?.length) {
-                        await ingestPreviewLyricistFiles(e.dataTransfer.files);
+                      const files = Array.from(e.dataTransfer.files || []);
+                      if (!files.length) return;
+                      if (browseTab === 'audio') {
+                        await ingestLyricistAudioFiles(files);
+                      } else if (browseTab === 'images') {
+                        await ingestLyricistImageFiles(files);
+                      } else if (browseTab === 'videos') {
+                        await ingestLyricistVideoFiles(files);
+                      } else {
+                        await ingestPreviewLyricistFiles(files);
                       }
                     }}
                   >
                     <div className="flex items-center justify-between pr-9">
                       <button
                         type="button"
-                        aria-label="Back to Create a Lyricist"
+                        aria-label="Back to Lyricist Profile"
                         onClick={() => setLyricistModalView('form')}
                         className="w-7 h-7 rounded-full text-zinc-200 hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
                       >
                         <ChevronLeft className="w-4 h-4" />
                       </button>
-                      <h2 className="text-[16px] font-bold text-zinc-50">Reference lyrics &amp; songs</h2>
+                      <h2 className="text-[16px] font-bold text-zinc-50">Lyricist Media</h2>
                       <span className="w-7" />
                     </div>
 
-                    <div className="grid grid-cols-2 p-1 rounded-full bg-[#222227] gap-1" role="tablist">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={browseTab === 'lyrics'}
-                        onClick={() => setBrowseTab('lyrics')}
-                        className={`h-8 rounded-full text-[13px] font-semibold cursor-pointer ${
-                          browseTab === 'lyrics' ? 'bg-[#17171a] text-zinc-50' : 'text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        Lyrics
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={browseTab === 'songs'}
-                        onClick={() => setBrowseTab('songs')}
-                        className={`h-8 rounded-full text-[13px] font-semibold cursor-pointer ${
-                          browseTab === 'songs' ? 'bg-[#17171a] text-zinc-50' : 'text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        Songs
-                      </button>
+                    {/* 4 dedicated tabs: Lyrics | Audio | Images | Videos */}
+                    <div className="grid grid-cols-4 p-1 rounded-full bg-[#222227] gap-1" role="tablist">
+                      {(
+                        [
+                          ['lyrics', 'Lyrics'],
+                          ['audio', 'Audio'],
+                          ['images', 'Images'],
+                          ['videos', 'Videos'],
+                        ] as const
+                      ).map(([tabKey, tabLabel]) => (
+                        <button
+                          key={tabKey}
+                          type="button"
+                          role="tab"
+                          aria-selected={browseTab === tabKey}
+                          onClick={() => setBrowseTab(tabKey)}
+                          className={`h-8 rounded-full text-[12px] font-semibold cursor-pointer transition-colors ${
+                            browseTab === tabKey
+                              ? 'bg-[#17171a] text-zinc-50'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {tabLabel}
+                        </button>
+                      ))}
                     </div>
 
-                    <div className="flex items-center gap-2.5">
-                      <button
-                        type="button"
-                        title="Upload lyric files (.txt, .md, .lrc, .srt, .rtf, any text) or images"
-                        aria-label="Upload lyric or image files from PC"
-                        onClick={() => browseFileInputRef.current?.click()}
-                        className="w-9 h-9 shrink-0 rounded-full bg-[#25252b] hover:bg-[#32323a] text-zinc-200 flex items-center justify-center cursor-pointer"
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                          <rect x="4" y="6" width="16" height="5" rx="2" />
-                          <rect x="4" y="13" width="16" height="5" rx="2" />
-                        </svg>
-                      </button>
+                    {/* Search bar (= upload button removed completely) */}
+                    <div className="flex items-center gap-2 h-9 px-3.5 rounded-full bg-[#25252b]">
+                      <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                       <input
-                        key="browse-file-input"
-                        ref={browseFileInputRef}
-                        type="file"
-                        accept=".txt,.md,.lrc,.srt,.vtt,.rtf,.csv,.json,.log,.html,.xml,text/*,image/*"
-                        multiple
-                        onChange={handlePreviewTxtFiles}
-                        className="hidden"
+                        key="browse-search-input"
+                        type="text"
+                        value={browseSearch ?? ''}
+                        onChange={(e) => setBrowseSearch(e.target.value)}
+                        placeholder={
+                          browseTab === 'audio'
+                            ? 'Search audio'
+                            : browseTab === 'images'
+                            ? 'Search images'
+                            : browseTab === 'videos'
+                            ? 'Search videos'
+                            : 'Search lyrics'
+                        }
+                        aria-label="Search Lyricist profile media"
+                        className="w-full bg-transparent text-[13px] text-zinc-50 placeholder-zinc-400 focus:outline-none"
                       />
-                      <div className="flex-1 flex items-center gap-2 h-9 px-3.5 rounded-full bg-[#25252b]">
-                        <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                        <input
-                          key="browse-search-input"
-                          type="text"
-                          value={browseSearch ?? ''}
-                          onChange={(e) => setBrowseSearch(e.target.value)}
-                          placeholder={browseTab === 'songs' ? 'Search songs' : 'Search lyrics'}
-                          aria-label="Search lyrics or songs"
-                          className="w-full bg-transparent text-[13px] text-zinc-50 placeholder-zinc-400 focus:outline-none"
-                        />
-                      </div>
                     </div>
+
+                    {/* Dedicated hidden inputs per column */}
+                    <input
+                      ref={browseFileInputRef}
+                      type="file"
+                      accept=".txt,.md,.lrc,.srt,.vtt,.rtf,.csv,.json,.log,.html,.xml,text/*"
+                      multiple
+                      onChange={handlePreviewTxtFiles}
+                      className="hidden"
+                    />
+                    <input
+                      ref={browseAudioInputRef}
+                      type="file"
+                      accept="audio/*,.*"
+                      multiple
+                      onChange={async (e) => {
+                        if (e.target.files?.length) await ingestLyricistAudioFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                    <input
+                      ref={browseImageInputRef}
+                      type="file"
+                      accept="image/*,.*"
+                      multiple
+                      onChange={async (e) => {
+                        if (e.target.files?.length) await ingestLyricistImageFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                    <input
+                      ref={browseVideoInputRef}
+                      type="file"
+                      accept="video/*,.*"
+                      multiple
+                      onChange={async (e) => {
+                        if (e.target.files?.length) await ingestLyricistVideoFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
 
                     {browseError && (
                       <div className="p-2 rounded border border-red-900 bg-red-950/40 text-xs text-red-300">
@@ -11679,111 +13919,360 @@ export default function App() {
 
                     {(() => {
                       const q = browseSearch.trim().toLowerCase();
-                      const matchQ = (c: PreviewBrowseCandidate) =>
-                        !q || `${c.title} ${c.text} ${c.vibeSummary || ''}`.toLowerCase().includes(q);
-                      const lyricItems = browseCandidates.filter((c) => c.source !== 'library' && matchQ(c));
-                      const songItems = browseCandidates.filter((c) => c.source === 'library' && matchQ(c));
 
-                      if (browseTab === 'songs') {
+                      if (browseTab === 'audio') {
+                        const items = draftLyricistAudioFiles.filter(
+                          (a) => !q || `${a.title} ${a.fileName} ${a.transcript || ''} ${a.notes || ''}`.toLowerCase().includes(q)
+                        );
                         return (
-                          <div className="min-h-[205px] max-h-[290px] overflow-y-auto">
-                            {songItems.length === 0 ? (
-                              <div className="text-center py-10 text-xs text-zinc-400">
-                                No saved song lyrics found yet.
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-3 gap-2.5">
-                                {songItems.map((cand) => (
-                                  <div
-                                    key={cand.id}
-                                    onClick={() =>
-                                      setBrowseCandidates((prev) =>
-                                        prev.map((c) => (c.id === cand.id ? { ...c, checked: !c.checked } : c))
+                          <div className="min-h-[215px] max-h-[310px] overflow-y-auto pr-0.5">
+                            <div className={items.length === 0 ? 'flex justify-center py-2' : 'grid grid-cols-2 gap-2.5'}>
+                              <button
+                                type="button"
+                                onClick={() => browseAudioInputRef.current?.click()}
+                                className={`${
+                                  items.length === 0 ? 'w-[180px] min-h-[175px]' : 'w-full min-h-[150px]'
+                                } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer transition-colors`}
+                              >
+                                <Music className="w-5 h-5 text-zinc-300" />
+                                <span className="text-xs font-medium text-zinc-200 leading-snug">
+                                  + Add any audio file(s)
+                                </span>
+                              </button>
+
+                              {items.map((a) => (
+                                <div
+                                  key={a.id}
+                                  className="relative p-3 rounded-[14px] border border-[#2e2e36] bg-[#1f1f24] flex flex-col gap-2"
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete ${a.title}`}
+                                    onClick={() => {
+                                      if (a.mediaKey) void deleteLyricistMediaBlob(a.mediaKey);
+                                      setDraftLyricistAudioFiles((prev) => prev.filter((x) => x.id !== a.id));
+                                    }}
+                                    className="absolute top-2 right-2 w-5 h-5 rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs flex items-center justify-center cursor-pointer"
+                                  >
+                                    &times;
+                                  </button>
+                                  <div className="pr-6">
+                                    <div className="text-xs font-bold text-zinc-50 truncate">{a.title}</div>
+                                    <div className="text-[10px] text-zinc-400">
+                                      {[formatMediaDuration(a.durationSec), formatFileSize(a.sizeBytes)].filter(Boolean).join(' · ') || 'Audio'}
+                                    </div>
+                                  </div>
+                                  {(a.mediaKey && lyricistMediaPreviewUrls[a.mediaKey]) || a.dataUrl ? (
+                                    <audio
+                                      controls
+                                      preload="metadata"
+                                      src={(a.mediaKey && lyricistMediaPreviewUrls[a.mediaKey]) || a.dataUrl}
+                                      className="w-full h-7"
+                                    />
+                                  ) : null}
+                                  <input
+                                    type="text"
+                                    value={a.notes || ''}
+                                    onChange={(e) =>
+                                      setDraftLyricistAudioFiles((prev) =>
+                                        prev.map((x) => (x.id === a.id ? { ...x, notes: e.target.value } : x))
                                       )
                                     }
-                                    className={`min-h-[140px] p-3 rounded-[14px] border flex flex-col justify-between gap-1.5 cursor-pointer ${
-                                      cand.checked
-                                        ? 'border-[#f4f3ef] bg-[#27272d]'
-                                        : 'border-[#2e2e36] bg-[#1f1f24] hover:border-zinc-600'
-                                    }`}
-                                  >
-                                    <div className="text-xs font-bold text-zinc-50 truncate">{cand.title}</div>
-                                    <div className="text-[11px] text-zinc-400 line-clamp-3">{cand.text}</div>
-                                    <div className="text-[10px] text-zinc-400 mt-auto">Song · {cand.lineCount}L</div>
+                                    placeholder="Optional note for AI (mood, vocals, flow...)"
+                                    className="w-full bg-[#141417] border border-zinc-800 focus:border-zinc-500 rounded-md px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 focus:outline-none"
+                                  />
+                                  <div className="text-[10px] text-zinc-400 line-clamp-2">
+                                    {a.transcribing
+                                      ? 'Transcribing audio for AI...'
+                                      : a.transcript
+                                      ? `Transcript: ${a.transcript}`
+                                      : 'Attached for AI analysis'}
                                   </div>
-                                ))}
-                              </div>
-                            )}
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         );
                       }
 
+                      if (browseTab === 'images') {
+                        const items = draftLyricistImageFiles.filter(
+                          (im) => !q || `${im.title} ${im.fileName} ${im.note || ''} ${im.vibeSummary || ''}`.toLowerCase().includes(q)
+                        );
+                        return (
+                          <div className="min-h-[215px] max-h-[310px] overflow-y-auto pr-0.5">
+                            <div className={items.length === 0 ? 'flex justify-center py-2' : 'grid grid-cols-2 gap-2.5'}>
+                              <button
+                                type="button"
+                                onClick={() => browseImageInputRef.current?.click()}
+                                className={`${
+                                  items.length === 0 ? 'w-[180px] min-h-[175px]' : 'w-full min-h-[180px]'
+                                } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer transition-colors`}
+                              >
+                                <ImageIcon className="w-5 h-5 text-zinc-300" />
+                                <span className="text-xs font-medium text-zinc-200 leading-snug">
+                                  + Add any image(s)
+                                </span>
+                              </button>
+
+                              {items.map((im) => {
+                                const src = (im.mediaKey && lyricistMediaPreviewUrls[im.mediaKey]) || im.dataUrl || '';
+                                return (
+                                  <div
+                                    key={im.id}
+                                    className="relative p-2.5 rounded-[14px] border border-[#2e2e36] bg-[#1f1f24] flex flex-col gap-2"
+                                  >
+                                    <button
+                                      type="button"
+                                      aria-label={`Delete ${im.title}`}
+                                      onClick={() => {
+                                        if (im.mediaKey) void deleteLyricistMediaBlob(im.mediaKey);
+                                        setDraftLyricistImageFiles((prev) => prev.filter((x) => x.id !== im.id));
+                                      }}
+                                      className="absolute top-2 right-2 z-10 w-5 h-5 rounded-full border border-zinc-700 bg-[#18181c]/90 text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs flex items-center justify-center cursor-pointer"
+                                    >
+                                      &times;
+                                    </button>
+                                    {src && (
+                                      <img
+                                        src={src}
+                                        alt={im.title}
+                                        className="w-full h-24 rounded-lg object-cover border border-zinc-800"
+                                      />
+                                    )}
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[11px] font-semibold text-zinc-100 truncate">{im.title}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setDraftLyricistAvatar({
+                                            fileName: im.fileName,
+                                            mimeType: im.mimeType,
+                                            sizeBytes: im.sizeBytes,
+                                            mediaKey: im.mediaKey,
+                                            dataUrl: im.dataUrl,
+                                            vibeSummary: im.vibeSummary,
+                                            updatedAt: new Date().toISOString(),
+                                          });
+                                        }}
+                                        className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                                      >
+                                        Use as Pic
+                                      </button>
+                                    </div>
+                                    <textarea
+                                      rows={2}
+                                      value={im.note || ''}
+                                      onChange={(e) =>
+                                        setDraftLyricistImageFiles((prev) =>
+                                          prev.map((x) => (x.id === im.id ? { ...x, note: e.target.value } : x))
+                                        )
+                                      }
+                                      placeholder="Notes for AI about this image (style, vibe, who this is...)"
+                                      className="w-full bg-[#141417] border border-zinc-800 focus:border-zinc-500 rounded-md px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 resize-none focus:outline-none"
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (browseTab === 'videos') {
+                        const items = draftLyricistVideoFiles.filter(
+                          (v) => !q || `${v.title} ${v.fileName} ${v.transcript || ''} ${v.note || ''}`.toLowerCase().includes(q)
+                        );
+                        return (
+                          <div className="min-h-[215px] max-h-[310px] overflow-y-auto pr-0.5">
+                            <div className={items.length === 0 ? 'flex justify-center py-2' : 'grid grid-cols-2 gap-2.5'}>
+                              <button
+                                type="button"
+                                onClick={() => browseVideoInputRef.current?.click()}
+                                className={`${
+                                  items.length === 0 ? 'w-[180px] min-h-[175px]' : 'w-full min-h-[180px]'
+                                } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer transition-colors`}
+                              >
+                                <VideoIcon className="w-5 h-5 text-zinc-300" />
+                                <span className="text-xs font-medium text-zinc-200 leading-snug">
+                                  + Add any video(s)
+                                </span>
+                              </button>
+
+                              {items.map((v) => {
+                                const src = (v.mediaKey && lyricistMediaPreviewUrls[v.mediaKey]) || v.dataUrl || '';
+                                return (
+                                  <div
+                                    key={v.id}
+                                    className="relative p-2.5 rounded-[14px] border border-[#2e2e36] bg-[#1f1f24] flex flex-col gap-2"
+                                  >
+                                    <button
+                                      type="button"
+                                      aria-label={`Delete ${v.title}`}
+                                      onClick={() => {
+                                        if (v.mediaKey) void deleteLyricistMediaBlob(v.mediaKey);
+                                        setDraftLyricistVideoFiles((prev) => prev.filter((x) => x.id !== v.id));
+                                      }}
+                                      className="absolute top-2 right-2 z-10 w-5 h-5 rounded-full border border-zinc-700 bg-[#18181c]/90 text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs flex items-center justify-center cursor-pointer"
+                                    >
+                                      &times;
+                                    </button>
+                                    {src && (
+                                      <video
+                                        controls
+                                        preload="metadata"
+                                        src={src}
+                                        className="w-full h-24 rounded-lg object-cover bg-black border border-zinc-800"
+                                      />
+                                    )}
+                                    <div className="pr-5">
+                                      <div className="text-[11px] font-semibold text-zinc-100 truncate">{v.title}</div>
+                                      <div className="text-[10px] text-zinc-400">
+                                        {[
+                                          formatMediaDuration(v.durationSec),
+                                          formatFileSize(v.sizeBytes),
+                                          v.hasAudio === false ? 'Silent' : 'With audio',
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      </div>
+                                    </div>
+                                    <textarea
+                                      rows={2}
+                                      value={v.note || ''}
+                                      onChange={(e) =>
+                                        setDraftLyricistVideoFiles((prev) =>
+                                          prev.map((x) => (x.id === v.id ? { ...x, note: e.target.value } : x))
+                                        )
+                                      }
+                                      placeholder="Notes for AI about this video..."
+                                      className="w-full bg-[#141417] border border-zinc-800 focus:border-zinc-500 rounded-md px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 resize-none focus:outline-none"
+                                    />
+                                    <div className="text-[10px] text-zinc-400 line-clamp-2">
+                                      {v.transcribing
+                                        ? 'Transcribing video audio...'
+                                        : v.transcript
+                                        ? `Transcript: ${v.transcript}`
+                                        : 'Attached for AI analysis'}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      // Default: Lyrics tab
+                      const matchQ = (c: PreviewBrowseCandidate) =>
+                        !q || `${c.title} ${c.text} ${c.vibeSummary || ''}`.toLowerCase().includes(q);
+                      const lyricItems = browseCandidates.filter((c) => c.source !== 'image' && matchQ(c));
                       return (
-                        <div className="min-h-[205px] max-h-[290px] overflow-y-auto">
+                        <div className="min-h-[215px] max-h-[310px] overflow-y-auto pr-0.5">
                           <div
                             className={
                               lyricItems.length === 0
-                                ? 'flex justify-center py-1.5'
+                                ? 'flex justify-center py-2'
                                 : 'grid grid-cols-3 gap-2.5'
                             }
                           >
-                            <button
-                              type="button"
-                              onClick={() => openPreviewNewLyricsView(null, 'browse', null)}
-                              className={`${
-                                lyricItems.length === 0 ? 'w-[160px] min-h-[175px]' : 'w-full min-h-[140px]'
-                              } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer`}
-                            >
-                              <span className="text-xl font-normal text-zinc-200 leading-none">+</span>
-                              <span className="text-xs font-medium text-zinc-200 leading-snug">
-                                Add or write new lyrics
-                              </span>
-                            </button>
-
-                            {lyricItems.map((cand) => (
+                            {lyricsAddChoiceOpen ? (
                               <div
-                                key={cand.id}
-                                onClick={() =>
-                                  setBrowseCandidates((prev) =>
-                                    prev.map((c) => (c.id === cand.id ? { ...c, checked: !c.checked } : c))
-                                  )
-                                }
-                                className={`relative min-h-[140px] pl-3 pr-6 py-2.5 rounded-[14px] border flex flex-col justify-between gap-1.5 cursor-pointer ${
-                                  cand.checked
-                                    ? 'border-[#f4f3ef] bg-[#27272d]'
-                                    : 'border-[#2e2e36] bg-[#1f1f24] hover:border-zinc-600'
-                                }`}
+                                className={`${
+                                  lyricItems.length === 0 ? 'w-[220px] min-h-[175px]' : 'w-full min-h-[140px]'
+                                } p-3 rounded-[14px] border border-zinc-600 bg-[#18181d] flex flex-col items-stretch justify-center gap-2`}
                               >
                                 <button
                                   type="button"
-                                  aria-label={`Delete ${cand.title}`}
-                                  title="Delete file"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    handleDeletePreviewBrowseCandidate(cand.id);
+                                  onClick={() => {
+                                    setLyricsAddChoiceOpen(false);
+                                    openPreviewNewLyricsView(null, 'browse', null);
                                   }}
-                                  className="absolute top-1.5 right-1.5 w-[18px] h-[18px] rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 text-xs leading-none flex items-center justify-center cursor-pointer"
+                                  className="w-full py-2 px-3 rounded-lg bg-[#23232a] hover:bg-zinc-700 text-xs font-semibold text-zinc-100 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                                 >
-                                  &times;
+                                  <SquarePen className="w-3.5 h-3.5" />
+                                  <span>Add lyrics</span>
                                 </button>
-                                {cand.source === 'image' && cand.imageUrl && (
-                                  <img
-                                    src={cand.imageUrl}
-                                    alt={cand.title}
-                                    className="w-full h-[54px] rounded-lg object-cover border border-zinc-800"
-                                  />
-                                )}
-                                <div className="text-xs font-bold text-zinc-50 truncate">{cand.title}</div>
-                                <div className="text-[11px] text-zinc-400 line-clamp-3">
-                                  {cand.source === 'image' ? cand.ocrText || cand.vibeSummary || cand.text : cand.text}
-                                </div>
-                                <div className="flex items-center justify-between gap-1.5 mt-auto text-[10px] text-zinc-400">
-                                  <span>
-                                    {cand.source === 'image'
-                                      ? 'Image'
-                                      : `${cand.lineCount} line${cand.lineCount === 1 ? '' : 's'}`}
-                                  </span>
-                                  {cand.source !== 'image' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setLyricsAddChoiceOpen(false);
+                                    browseFileInputRef.current?.click();
+                                  }}
+                                  className="w-full py-2 px-3 rounded-lg bg-[#23232a] hover:bg-zinc-700 text-xs font-semibold text-zinc-100 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                                >
+                                  <Upload className="w-3.5 h-3.5" />
+                                  <span>Upload .txt file(s)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setLyricsAddChoiceOpen(false)}
+                                  className="text-only-hover-btn text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer pt-0.5"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setLyricsAddChoiceOpen(true)}
+                                className={`${
+                                  lyricItems.length === 0 ? 'w-[180px] min-h-[175px]' : 'w-full min-h-[140px]'
+                                } p-4 rounded-[14px] border border-dashed border-[#3a3a42] bg-[#141417] hover:border-zinc-500 hover:bg-[#1c1c21] flex flex-col items-center justify-center gap-2.5 text-center cursor-pointer transition-colors`}
+                              >
+                                <span className="text-xl font-normal text-zinc-200 leading-none">+</span>
+                                <span className="text-xs font-medium text-zinc-200 leading-snug">
+                                  Add or write new lyrics
+                                </span>
+                              </button>
+                            )}
+
+                            {lyricItems.map((cand) => {
+                              const bodyLines = cand.text
+                                .split(/\r?\n/)
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              const titleClean = (cand.title || '').trim();
+                              const distinctBody = bodyLines
+                                .filter((ln) => ln.toLowerCase() !== titleClean.toLowerCase())
+                                .join('\n');
+                              const isTitleSameAsBody = !distinctBody && titleClean.toLowerCase() === (bodyLines[0] || '').toLowerCase();
+                              return (
+                                <div
+                                  key={cand.id}
+                                  onClick={() =>
+                                    setBrowseCandidates((prev) =>
+                                      prev.map((c) => (c.id === cand.id ? { ...c, checked: !c.checked } : c))
+                                    )
+                                  }
+                                  className={`relative min-h-[140px] pl-3 pr-6 py-2.5 rounded-[14px] border flex flex-col justify-between gap-1.5 cursor-pointer ${
+                                    cand.checked
+                                      ? 'border-[#f4f3ef] bg-[#27272d]'
+                                      : 'border-[#2e2e36] bg-[#1f1f24] hover:border-zinc-600'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete ${cand.title}`}
+                                    title="Delete file"
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      handleDeletePreviewBrowseCandidate(cand.id);
+                                    }}
+                                    className="absolute top-1.5 right-1.5 w-[18px] h-[18px] p-0 rounded-full border border-zinc-700 bg-[#18181c] text-zinc-300 hover:bg-[#f4f3ef] hover:text-zinc-950 leading-none flex items-center justify-center cursor-pointer"
+                                  >
+                                    <X className="w-2.5 h-2.5 block" strokeWidth={2.5} />
+                                  </button>
+                                  <div className="text-xs font-bold text-zinc-50 truncate">{cand.title}</div>
+                                  {!isTitleSameAsBody && (
+                                    <div className="text-[11px] text-zinc-400 line-clamp-3 whitespace-pre-wrap">
+                                      {distinctBody || cand.text}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-1.5 mt-auto text-[10px] text-zinc-400">
+                                    <span>
+                                      {cand.lineCount} line{cand.lineCount === 1 ? '' : 's'}
+                                    </span>
                                     <button
                                       type="button"
                                       onClick={(ev) => {
@@ -11794,46 +14283,58 @@ export default function App() {
                                     >
                                       Edit
                                     </button>
-                                  )}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       );
                     })()}
 
-                    {(() => {
-                      const hasSelection = browseCandidates.some((c) => c.checked);
-                      return (
+                    <div className="flex items-center gap-2">
+                      {browseTab === 'lyrics' ? (
+                        (() => {
+                          const hasSelection = browseCandidates.some((c) => c.checked);
+                          return (
+                            <button
+                              type="button"
+                              onClick={handleConfirmPreviewBrowseApply}
+                              style={
+                                hasSelection
+                                  ? {
+                                      backgroundColor: '#f4f3ef',
+                                      color: '#09090b',
+                                      colorScheme: 'only light',
+                                      forcedColorAdjust: 'none',
+                                    }
+                                  : {
+                                      backgroundColor: '#27272c',
+                                      color: '#71717a',
+                                      colorScheme: 'dark',
+                                      forcedColorAdjust: 'none',
+                                    }
+                              }
+                              className={`w-full h-11 rounded-full text-sm font-bold ${
+                                hasSelection
+                                  ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
+                                  : 'bg-[#27272c] text-[#71717a] cursor-default'
+                              }`}
+                            >
+                              Apply
+                            </button>
+                          );
+                        })()
+                      ) : (
                         <button
                           type="button"
-                          onClick={handleConfirmPreviewBrowseApply}
-                          style={
-                            hasSelection
-                              ? {
-                                  backgroundColor: '#f4f3ef',
-                                  color: '#09090b',
-                                  colorScheme: 'only light',
-                                  forcedColorAdjust: 'none',
-                                }
-                              : {
-                                  backgroundColor: '#27272c',
-                                  color: '#71717a',
-                                  colorScheme: 'dark',
-                                  forcedColorAdjust: 'none',
-                                }
-                          }
-                          className={`w-full h-11 rounded-full text-sm font-bold ${
-                            hasSelection
-                              ? 'bg-[#f4f3ef] text-[#09090b] cursor-pointer'
-                              : 'bg-[#27272c] text-[#71717a] cursor-default'
-                          }`}
+                          onClick={() => setLyricistModalView('form')}
+                          className="w-full h-11 rounded-full bg-[#f4f3ef] text-[#09090b] hover:bg-white text-sm font-bold cursor-pointer"
                         >
-                          Apply
+                          Done
                         </button>
-                      );
-                    })()}
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div
@@ -11866,6 +14367,18 @@ export default function App() {
                       <h2 className="text-[16px] font-bold text-zinc-50">Add lyrics</h2>
                       <span className="w-7" />
                     </div>
+
+                    {!editingAudioRefId && (
+                      <input
+                        key="add-lyrics-title-input"
+                        type="text"
+                        aria-label="Lyrics title"
+                        value={newRefTitleDraft ?? ''}
+                        onChange={(e) => setNewRefTitleDraft(e.target.value)}
+                        placeholder="Title (song title)"
+                        className="w-full bg-[#232328] border border-[#323238] focus:border-zinc-500 rounded-xl px-4 py-2.5 text-[13px] font-semibold text-zinc-50 placeholder-zinc-400 focus:outline-none"
+                      />
+                    )}
 
                     <textarea
                       key="add-lyrics-textarea"
@@ -11929,6 +14442,168 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {/* Fullscreen Circle Crop Profile Picture Viewer / Upload / Change / Remove Overlay */}
+              {avatarViewerTarget && (() => {
+                const viewerUrl = getLyricistAvatarDisplayUrl(avatarViewerTarget.avatar);
+                const viewerCrop = normalizeLyricistAvatarCrop(avatarViewerTarget.avatar?.crop);
+                return (
+                  <div
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      avatarHoverTargetRef.current = null;
+                      setAvatarViewerTarget(null);
+                    }}
+                    className="fixed inset-0 z-[60] bg-black/90 flex flex-col items-center justify-center gap-4 p-5"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Profile Picture Circle Crop Preview"
+                  >
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="w-full max-w-[min(72vh,84vw)] flex items-center justify-between gap-3"
+                    >
+                      <span className="text-sm font-bold text-zinc-50 truncate">{avatarViewerTarget.name}</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {viewerUrl && (
+                          <span className="text-[11px] font-medium text-zinc-300 tabular-nums">
+                            {viewerCrop.zoom.toFixed(2)}x
+                          </span>
+                        )}
+                        {viewerUrl && viewerCrop.zoom > 1.001 && (
+                          <button
+                            type="button"
+                            onClick={() => applyAvatarCrop({ zoom: 1, panX: 0, panY: 0 })}
+                            className="px-2.5 py-1 rounded-full border border-zinc-700 bg-[#1f1f24] hover:border-zinc-500 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                          >
+                            Reset Crop
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Close profile picture viewer"
+                          onClick={() => {
+                            avatarHoverTargetRef.current = null;
+                            setAvatarViewerTarget(null);
+                          }}
+                          className="w-8 h-8 rounded-full text-zinc-300 hover:text-white hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      ref={avatarFullStageRef}
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseEnter={() => {
+                        avatarHoverTargetRef.current = 'full';
+                      }}
+                      onMouseLeave={() => {
+                        if (avatarHoverTargetRef.current === 'full') avatarHoverTargetRef.current = null;
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.button !== 0 || !viewerUrl) return;
+                        e.stopPropagation();
+                        avatarHoverTargetRef.current = 'full';
+                        const rect = avatarFullStageRef.current?.getBoundingClientRect();
+                        const bw = rect && rect.width > 0 ? rect.width : 520;
+                        const bh = rect && rect.height > 0 ? rect.height : bw;
+                        avatarDragRef.current = {
+                          dragging: true,
+                          moved: false,
+                          suppressClick: false,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          startPanX: avatarCropRef.current.panX,
+                          startPanY: avatarCropRef.current.panY,
+                          boxWidth: bw,
+                          boxHeight: bh,
+                        };
+                        if (avatarCropRef.current.zoom > 1) {
+                          setIsDraggingAvatar(true);
+                        }
+                      }}
+                      onTouchStart={(e) => {
+                        if (!e.touches.length || !viewerUrl) return;
+                        e.stopPropagation();
+                        avatarHoverTargetRef.current = 'full';
+                        const rect = avatarFullStageRef.current?.getBoundingClientRect();
+                        const bw = rect && rect.width > 0 ? rect.width : 520;
+                        const bh = rect && rect.height > 0 ? rect.height : bw;
+                        avatarDragRef.current = {
+                          dragging: true,
+                          moved: false,
+                          suppressClick: false,
+                          startX: e.touches[0].clientX,
+                          startY: e.touches[0].clientY,
+                          startPanX: avatarCropRef.current.panX,
+                          startPanY: avatarCropRef.current.panY,
+                          boxWidth: bw,
+                          boxHeight: bh,
+                        };
+                        if (avatarCropRef.current.zoom > 1) {
+                          setIsDraggingAvatar(true);
+                        }
+                      }}
+                      title={
+                        viewerUrl
+                          ? 'Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering'
+                          : 'Click Upload Picture below to add a profile picture'
+                      }
+                      className={`relative aspect-square w-[min(68vh,78vw)] h-[min(68vh,78vw)] shrink-0 rounded-full border-2 border-zinc-500/70 bg-zinc-950 overflow-hidden shadow-[0_0_0_1px_rgba(255,255,255,0.12),0_20px_60px_rgba(0,0,0,0.75)] flex items-center justify-center select-none touch-none ${
+                        viewerUrl
+                          ? viewerCrop.zoom > 1
+                            ? isDraggingAvatar
+                              ? 'cursor-grabbing'
+                              : 'cursor-grab'
+                            : 'cursor-zoom-in'
+                          : ''
+                      }`}
+                    >
+                      {viewerUrl ? (
+                        <img
+                          src={viewerUrl}
+                          alt={avatarViewerTarget.name}
+                          draggable={false}
+                          style={{
+                            transform: getLyricistAvatarTransform(avatarViewerTarget.avatar),
+                            transformOrigin: 'center center',
+                          }}
+                          className="w-full h-full object-cover pointer-events-none select-none block"
+                        />
+                      ) : (
+                        <User className="w-28 h-28 text-zinc-500" />
+                      )}
+                    </div>
+
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="w-full max-w-[360px] flex items-center gap-2.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => lyricistAvatarInputRef.current?.click()}
+                        className="flex-1 h-10 rounded-full bg-[#f4f3ef] text-[#09090b] hover:bg-white text-xs font-bold cursor-pointer"
+                      >
+                        {avatarViewerTarget.avatar ? 'Change Picture' : 'Upload Picture'}
+                      </button>
+                      {avatarViewerTarget.avatar && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleRemoveLyricistAvatar(avatarViewerTarget.lyricistId, avatarViewerTarget.isDraft)
+                          }
+                          className="h-10 px-4 rounded-full border border-zinc-700 bg-[#222228] text-zinc-200 hover:border-red-500/60 hover:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -12199,58 +14874,19 @@ export default function App() {
             setDashboardTab(tab);
             setDashboardOpen(true);
           }}
+          sessionId={activeSessionRecord.sessionId}
+          sessionVocab={buildActiveSessionVocab()}
+          onSendTranscriptToLyrics={(text) => {
+            insertTextAtActiveSheetCursor(text);
+            setActiveTab('preview');
+          }}
         />
       )}
 
       {/* TAB 1C: SESSION-ISOLATED CHATGPT/GROK-STYLE AI WORKSPACE */}
       {activeTab === 'ai' && (
         <AiWorkspace
-          sessionSnapshot={{
-            sessionId: activeSessionRecord.sessionId,
-            sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled (Unsaved)',
-            isSaved: activeSessionRecord.mode === 'saved',
-            title: titleDraft || preview.title || '',
-            bpm: manualBpmDraft || preview.manualBpm || (detectedBpm ? String(detectedBpm) : ''),
-            musicalKey: manualKeyDraft || preview.manualKey || detectedKey || '',
-            subject: preview.subject || '',
-            perspective: preview.perspective || 'First person (I)',
-            emotionalDirection: preview.emotionalDirection || '',
-            emotionalIntensity: preview.emotionalIntensity || 'Medium',
-            syllableTarget: preview.syllableTarget || 8,
-            sheets: sheets.map((s) => ({
-              id: s.id,
-              sheetNumber: s.sheetNumber,
-              title: s.title ?? null,
-              lyricsText: s.lyricsText,
-              lockedLines: s.lockedLines,
-            })),
-            mainInstrumental: {
-              name: audioName || 'No instrumental loaded',
-              vibe: detectedInstVibe || '',
-              detectedLyrics: mainInstDetectedLyrics || '',
-            },
-            audioReferences: audioRefs.map((r) => ({
-              id: r.id,
-              name: r.name,
-              vibeSummary: r.vibeSummary || '',
-              estimatedBpm: r.estimatedBpm ?? null,
-              estimatedKey: r.estimatedKey || '',
-              lyricsText: r.lyricsText || '',
-            })),
-            imageReferences: imageRefs.map((im) => ({
-              id: im.id,
-              name: im.name,
-              description: im.description || '',
-              vibeSummary: im.vibeSummary || '',
-            })),
-            availablePlugins: [...BUILTIN_PRO_TOOLS_PLUGINS, ...osInstalledPlugins, ...browserLoadedPlugins].map((p) => ({
-              id: p.id,
-              name: p.name,
-              category: p.category,
-              format: p.format,
-            })),
-            dawSession: (dawStateSnapshotRef.current as unknown as AiSessionSnapshotInput['dawSession']) || null,
-          }}
+          sessionSnapshot={buildActiveAiSessionSnapshot()}
           threads={aiWorkspaceThreads}
           activeThreadId={aiWorkspaceActiveThreadId}
           libraryItems={aiWorkspaceLibraryItems}
@@ -12310,228 +14946,7 @@ export default function App() {
             }
             return null;
           }}
-          onExecuteStudioActions={async (actions: AiStudioAction[]) => {
-            const results: AiExecutedActionSummary[] = [];
-            const allPlugins: AudioPluginDescriptor[] = [
-              ...BUILTIN_PRO_TOOLS_PLUGINS,
-              ...osInstalledPlugins,
-              ...browserLoadedPlugins,
-            ];
-            let dawWorking: DawSessionState | null = dawStateSnapshotRef.current
-              ? (JSON.parse(JSON.stringify(dawStateSnapshotRef.current)) as DawSessionState)
-              : null;
-            let dawChanged = false;
-
-            const ensureDawSession = (): DawSessionState => {
-              if (dawWorking) return dawWorking;
-              dawWorking = {
-                sessionName: activeSessionRecord.mode === 'saved' ? activeSessionRecord.sessionName : 'Untitled',
-                bpm: Number(manualBpmDraft || preview.manualBpm || detectedBpm) || 120,
-                musicalKey: manualKeyDraft || preview.manualKey || detectedKey || 'C',
-                sampleRate: activeSessionRecord.manifest.sampleRate || 48000,
-                bitDepth: activeSessionRecord.manifest.bitDepth || 24,
-                bufferSize: 512,
-                theme: 'dark',
-                viewMode: 'edit',
-                narrowMix: false,
-                showInsertsAE: true,
-                showInsertsFJ: false,
-                showSendsAE: true,
-                showSendsFJ: false,
-                showIO: true,
-                buses: [{ id: 'bus-reverb', name: 'Bus 1-2 (Reverb)', width: 'stereo' }],
-                tracks: [],
-                memoryLocations: [],
-              };
-              return dawWorking;
-            };
-
-            const makeEmptyDawInserts = (): DawInsertSlot[] =>
-              ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((lbl, idx) => ({
-                slotIndex: idx,
-                slotLabel: lbl,
-                plugin: null,
-                format: 'stereo',
-                bypassed: false,
-                params: { ...DEFAULT_PLUGIN_PARAMS },
-              }));
-
-            for (const act of actions) {
-              try {
-                if (act.type === 'set_lyrics') {
-                  const targetNum = Number(act.sheetNumber) || 1;
-                  setSheets((prev) =>
-                    prev.map((s) => (s.sheetNumber === targetNum ? { ...s, lyricsText: String(act.text || '') } : s))
-                  );
-                  results.push({ type: act.type, summary: `Updated Sheet ${targetNum} lyrics`, ok: true });
-                } else if (act.type === 'append_lyrics') {
-                  const targetNum = Number(act.sheetNumber) || 1;
-                  const addText = String(act.text || '');
-                  setSheets((prev) =>
-                    prev.map((s) =>
-                      s.sheetNumber === targetNum
-                        ? { ...s, lyricsText: `${s.lyricsText}${s.lyricsText.trim() ? '\n\n' : ''}${addText}` }
-                        : s
-                    )
-                  );
-                  results.push({ type: act.type, summary: `Appended lyrics to Sheet ${targetNum}`, ok: true });
-                } else if (act.type === 'replace_lyrics') {
-                  const targetNum = Number(act.sheetNumber) || 1;
-                  setSheets((prev) =>
-                    prev.map((s) =>
-                      s.sheetNumber === targetNum
-                        ? { ...s, lyricsText: s.lyricsText.split(act.find).join(act.replace) }
-                        : s
-                    )
-                  );
-                  results.push({ type: act.type, summary: `Edited text on Sheet ${targetNum}`, ok: true });
-                } else if (act.type === 'update_brief') {
-                  if (typeof act.title === 'string') setTitleDraft(act.title);
-                  setPreview((prev) => ({
-                    ...prev,
-                    ...(typeof act.title === 'string' ? { title: act.title } : {}),
-                    ...(typeof act.subject === 'string' ? { subject: act.subject } : {}),
-                    ...(typeof act.perspective === 'string' ? { perspective: act.perspective } : {}),
-                    ...(typeof act.emotionalDirection === 'string' ? { emotionalDirection: act.emotionalDirection } : {}),
-                    ...(act.emotionalIntensity === 'Low' || act.emotionalIntensity === 'Medium' || act.emotionalIntensity === 'High'
-                      ? { emotionalIntensity: act.emotionalIntensity }
-                      : {}),
-                    ...(typeof act.syllableTarget === 'number' ? { syllableTarget: act.syllableTarget } : {}),
-                  }));
-                  results.push({ type: act.type, summary: 'Updated Song Setup brief', ok: true });
-                } else if (act.type === 'update_bpm_key') {
-                  if (act.bpm !== undefined && act.bpm !== '') {
-                    const bpmStr = String(act.bpm);
-                    setManualBpmDraft(bpmStr);
-                    setPreview((prev) => ({ ...prev, manualBpm: bpmStr }));
-                    const bpmNum = Number(bpmStr);
-                    if (Number.isFinite(bpmNum) && bpmNum > 0) {
-                      ensureDawSession().bpm = bpmNum;
-                      dawChanged = true;
-                    }
-                  }
-                  if (typeof act.musicalKey === 'string' && act.musicalKey.trim()) {
-                    setManualKeyDraft(act.musicalKey.trim());
-                    setPreview((prev) => ({ ...prev, manualKey: act.musicalKey!.trim() }));
-                    ensureDawSession().musicalKey = act.musicalKey.trim();
-                    dawChanged = true;
-                  }
-                  results.push({ type: act.type, summary: `Updated BPM/Key`, ok: true });
-                } else if (act.type === 'update_main_inst_notes') {
-                  if (typeof act.notes === 'string') setMainInstNotes(act.notes);
-                  if (typeof act.vibe === 'string') setDetectedInstVibe(act.vibe);
-                  results.push({ type: act.type, summary: 'Updated Main Instrumental notes', ok: true });
-                } else if (act.type === 'daw_create_track') {
-                  const daw = ensureDawSession();
-                  const existing = daw.tracks.find((t) => t.name.toLowerCase() === act.name.toLowerCase());
-                  if (!existing) {
-                    const newTrack: DawTrack = {
-                      id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-                      name: act.name,
-                      type: act.trackType || 'audio',
-                      channelFormat: act.channelFormat || 'stereo',
-                      color: act.color || '#3b82f6',
-                      heightPx: 92,
-                      inputSource: act.trackType === 'instrument' ? 'midi:all' : 'mic:1',
-                      midiInputPort: 'all',
-                      instrumentPreset: 'piano',
-                      outputBusId: 'master',
-                      volumeDb: typeof act.volumeDb === 'number' ? act.volumeDb : 0,
-                      pan: typeof act.pan === 'number' ? act.pan : 0,
-                      panRight: 1,
-                      muted: false,
-                      solo: false,
-                      soloSafe: false,
-                      recordArm: false,
-                      recordSafe: false,
-                      inputMonitor: false,
-                      inserts: makeEmptyDawInserts(),
-                      sends: [],
-                      clips: [],
-                    };
-                    daw.tracks.push(newTrack);
-                    dawChanged = true;
-                    results.push({ type: act.type, summary: `Created DAW track "${act.name}"`, ok: true });
-                  } else {
-                    results.push({ type: act.type, summary: `Track "${act.name}" already exists`, ok: true });
-                  }
-                } else if (act.type === 'daw_add_plugin') {
-                  const daw = ensureDawSession();
-                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
-                  if (!trk) {
-                    results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
-                    continue;
-                  }
-                  const query = act.pluginName.toLowerCase();
-                  const foundPlugin =
-                    allPlugins.find((p) => p.name.toLowerCase() === query) ||
-                    allPlugins.find((p) => p.name.toLowerCase().includes(query) || p.category.toLowerCase().includes(query));
-                  if (!foundPlugin) {
-                    results.push({ type: act.type, summary: `Plugin "${act.pluginName}" not found`, ok: false });
-                    continue;
-                  }
-                  if (!Array.isArray(trk.inserts) || trk.inserts.length === 0) trk.inserts = makeEmptyDawInserts();
-                  const targetSlot =
-                    typeof act.slotIndex === 'number' && act.slotIndex >= 0 && act.slotIndex < trk.inserts.length
-                      ? trk.inserts[act.slotIndex]
-                      : trk.inserts.find((sl) => !sl.plugin) || trk.inserts[0];
-                  targetSlot.plugin = foundPlugin;
-                  targetSlot.bypassed = Boolean(act.bypassed);
-                  targetSlot.params = { ...DEFAULT_PLUGIN_PARAMS, ...(targetSlot.params || {}), ...(act.params || {}) };
-                  dawChanged = true;
-                  results.push({
-                    type: act.type,
-                    summary: `Inserted ${foundPlugin.name} on "${trk.name}" (Slot ${targetSlot.slotLabel})`,
-                    ok: true,
-                  });
-                } else if (act.type === 'daw_update_plugin') {
-                  const daw = ensureDawSession();
-                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
-                  const slot = trk?.inserts.find(
-                    (sl) =>
-                      (typeof act.slotIndex === 'number' && sl.slotIndex === act.slotIndex) ||
-                      (act.pluginName && sl.plugin?.name.toLowerCase().includes(act.pluginName.toLowerCase()))
-                  );
-                  if (!slot) {
-                    results.push({ type: act.type, summary: `Plugin slot not found on "${act.trackName}"`, ok: false });
-                    continue;
-                  }
-                  if (typeof act.bypassed === 'boolean') slot.bypassed = act.bypassed;
-                  if (act.params) slot.params = { ...slot.params, ...act.params };
-                  dawChanged = true;
-                  results.push({ type: act.type, summary: `Updated plugin on "${trk!.name}"`, ok: true });
-                } else if (act.type === 'daw_update_track') {
-                  const daw = ensureDawSession();
-                  const trk = daw.tracks.find((t) => t.name.toLowerCase() === act.trackName.toLowerCase());
-                  if (!trk) {
-                    results.push({ type: act.type, summary: `Track "${act.trackName}" not found`, ok: false });
-                    continue;
-                  }
-                  if (typeof act.newName === 'string' && act.newName.trim()) trk.name = act.newName.trim();
-                  if (typeof act.volumeDb === 'number') trk.volumeDb = Math.max(-60, Math.min(12, act.volumeDb));
-                  if (typeof act.pan === 'number') trk.pan = Math.max(-1, Math.min(1, act.pan));
-                  if (typeof act.muted === 'boolean') trk.muted = act.muted;
-                  if (typeof act.solo === 'boolean') trk.solo = act.solo;
-                  dawChanged = true;
-                  results.push({ type: act.type, summary: `Updated track "${trk.name}"`, ok: true });
-                }
-              } catch (e) {
-                results.push({
-                  type: act.type,
-                  summary: `Failed ${act.type}: ${e instanceof Error ? e.message : String(e)}`,
-                  ok: false,
-                });
-              }
-            }
-
-            if (dawChanged && dawWorking) {
-              dawStateSnapshotRef.current = dawWorking;
-              setLoadedDawSession(dawWorking);
-              setSessionLoadToken((t) => t + 1);
-              setDawDirtyTick((t) => t + 1);
-            }
-            return results;
-          }}
+          onExecuteStudioActions={async (actions: AiStudioAction[]) => executeStudioActionsInApp(actions)}
           onUseLibraryImageAsReference={async (item, blob) => {
             const file = blob instanceof File
               ? blob
@@ -12890,6 +15305,26 @@ export default function App() {
         }}
       />
 
+      <LiveVoiceCallOverlay
+        open={lyricsVoiceOpen}
+        onClose={() => {
+          setLyricsVoiceOpen(false);
+          void lyricsSpeechQueueRef.current.stop();
+        }}
+        voiceSettings={lyricsVoiceSettings}
+        selectedAudioInput={selectedLyricsAudioInput}
+        selectedInputChannel={lyricsSelectedChannel}
+        sessionVocabPrompt={buildActiveSessionVocab()}
+        sessionId={activeSessionRecord.sessionId}
+        contextLabel="Lyrics Co-Writer · Voice Call"
+        speechQueue={lyricsSpeechQueueRef.current}
+        onSubmitVoiceTurn={runLyricsVoiceTurn}
+        onOpenVoiceSettings={() => {
+          setLyricsVoiceOpen(false);
+          setActiveTab('ai');
+        }}
+      />
+
       <VirtualFolderInspectorModal
         open={folderInspectorOpen}
         record={activeSessionRecord}
@@ -13124,6 +15559,7 @@ export default function App() {
       )}
 
       <GlobalSaveToastBanner message={globalSaveToast} />
+      <StudioTooltipLayer />
     </div>
   );
 }

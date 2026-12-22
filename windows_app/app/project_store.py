@@ -3012,7 +3012,7 @@ class ProjectStore:
     ) -> tuple[str, str, list[dict[str, Any]], str]:
         clean_name = str(name or "").strip()[:80]
         raw_personality = personality if str(personality or "").strip() else style_notes
-        clean_personality = str(raw_personality or "").strip()[:240]
+        clean_personality = str(raw_personality or "").strip()
 
         normalized_refs: list[dict[str, Any]] = []
         if isinstance(reference_lyrics, list):
@@ -3272,7 +3272,7 @@ class ProjectStore:
         items = self._read_lyricists_raw()
         for item in items:
             if "personality" not in item:
-                item["personality"] = str(item.get("styleNotes") or "")[:240]
+                item["personality"] = str(item.get("styleNotes") or "")
             if "referenceLyrics" not in item and str(item.get("sampleLyrics") or "").strip():
                 txt = str(item.get("sampleLyrics") or "").strip()
                 item["referenceLyrics"] = [
@@ -3585,7 +3585,7 @@ class ProjectStore:
             clean_name = str(item.get("name") or "").strip()[:80]
             if not clean_name:
                 continue
-            raw_pers = str(item.get("personality") or item.get("styleNotes") or "").strip()[:240]
+            raw_pers = str(item.get("personality") or item.get("styleNotes") or "").strip()
             raw_refs = item.get("referenceLyrics") if isinstance(item.get("referenceLyrics"), list) else []
             norm_refs: list[dict[str, Any]] = []
             for idx, r in enumerate(raw_refs):

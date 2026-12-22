@@ -19,12 +19,12 @@
         <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
         <button class="nav-btn" data-tab="daw" type="button">Studio</button>
         <button class="nav-btn" data-tab="ai" type="button">AI</button>
-        <button class="nav-btn" data-tab="diagnostics" type="button">Diagnostics</button>
+        <button class="nav-btn" data-tab="diagnostics" type="button" title="Run app checks and view diagnostics">Diagnostics</button>
       </nav>
     </div>
 
     <div class="topbar-right">
-      <button id="btnCopyDiagTop" class="btn btn-ghost btn-compact" type="button">Copy Diagnostic Report</button>
+      <button id="btnCopyDiagTop" class="btn btn-ghost btn-compact" type="button" title="Copy diagnostic report to clipboard">Copy Diagnostic Report</button>
     </div>
   </header>
 
@@ -45,7 +45,7 @@
         <div id="rhymeInputWrap" class="rhyme-input-wrap">
           <span id="rhymeInputMirror" class="rhyme-input-mirror" aria-hidden="true">word or phrase...</span>
           <input id="rhymeQueryInput" class="rhyme-query-input" type="text" placeholder="word or phrase..." aria-label="Word or phrase to find contextual rhymes for" />
-          <button id="btnRhymeRefresh" class="rhyme-refresh-btn hidden" type="button" title="Refresh for a brand-new set of contextual rhyme suggestions" aria-label="Refresh rhyme suggestions">&#x21bb;</button>
+          <button id="btnRhymeRefresh" class="rhyme-refresh-btn hidden" type="button" aria-label="Refresh rhyme suggestions">&#x21bb;</button>
         </div>
         <span id="rhymeTargetSylBadge" class="rhyme-syl-badge hidden"></span>
         <div id="rhymeResultsInline" class="rhyme-results-inline"></div>
@@ -58,13 +58,13 @@
       <aside id="panelSetup" class="panel-left" aria-label="Setup">
         <div class="panel-head-row">
           <span class="group-title">Setup</span>
-          <button id="btnCloseSetup" class="btn btn-ghost btn-compact" type="button">Hide</button>
+          <button id="btnCloseSetup" class="btn btn-ghost btn-compact" type="button" title="Hide">Hide</button>
         </div>
 
         <section class="setup-group">
           <div class="group-head">
             <h2 class="group-title">Project</h2>
-            <button id="btnNewProject" class="btn btn-secondary btn-compact" type="button">New</button>
+            <button id="btnNewProject" class="btn btn-secondary btn-compact" type="button" title="Create a new song project">New</button>
           </div>
           <select id="projectSelect" class="control" aria-label="Select project"></select>
           <div id="projectError" class="alert-box hidden"></div>
@@ -283,7 +283,7 @@
                   id="btnAddLyricSheet"
                   class="ref-lyrics-btn"
                   type="button"
-                  title="Manifest or restore lyrics sheet (up to 3 side-by-side)"
+                  title="Add lyrics sheet"
                   aria-label="Add or restore lyrics sheet"
                 >
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
@@ -292,9 +292,9 @@
               </div>
 
               <div class="lyric-header-right">
-                <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Preview displayed lyrics sheets fullscreen">Preview</button>
+                <button id="btnLyricsPreview" class="btn btn-ghost btn-compact lyric-preview-btn" type="button" aria-pressed="false" title="Lyrics fullscreen">Preview</button>
                 <span id="saveStatus" class="meta-text">Saved locally</span>
-                <button id="btnSave" class="btn btn-done" type="button">Save</button>
+                <button id="btnSave" class="btn btn-done" type="button" title="Save current project and lyrics">Save</button>
                 <button id="btnExportTxt" class="btn btn-ghost btn-compact lyric-export-btn" type="button">Export</button>
               </div>
             </div>
@@ -305,11 +305,11 @@
         <div id="lyricColumn" class="lyric-column">
           <div id="sheetsStage" class="sheets-stage single-sheet">
             <div id="sheetCard-sheet-1" class="sheet-card active" data-sheet-id="sheet-1">
-              <div id="sheetBar-sheet-1" class="sheet-card-bar" title="Click title to edit or delete (Enter or click outside to save)">
-                <button class="sheet-card-title" data-sheet-id="sheet-1" type="button" title="Click to edit or clear sheet title">Sheet 1</button>
+              <div id="sheetBar-sheet-1" class="sheet-card-bar">
+                <button class="sheet-card-title" data-sheet-id="sheet-1" type="button">Sheet 1</button>
                 <div class="sheet-card-actions">
-                  <button class="sheet-card-btn sheet-min-btn" data-sheet-id="sheet-1" type="button" title="Minimize sheet" aria-label="Minimize Sheet 1">&minus;</button>
-                  <button class="sheet-card-btn sheet-del-btn" data-sheet-id="sheet-1" type="button" title="Delete sheet" aria-label="Delete Sheet 1">&times;</button>
+                  <button class="sheet-card-btn sheet-min-btn" data-sheet-id="sheet-1" type="button" aria-label="Minimize Sheet 1">&minus;</button>
+                  <button class="sheet-card-btn sheet-del-btn" data-sheet-id="sheet-1" type="button" aria-label="Delete Sheet 1">&times;</button>
                 </div>
               </div>
               <!-- Clean Dominant Lyric Editor -->
@@ -327,7 +327,6 @@
                   class="lyric-width-resize-handle"
                   data-sheet-id="sheet-1"
                   type="button"
-                  title="Drag left/right to resize Sheet 1 width, or up/down to resize all sheets' height"
                   aria-label="Resize Sheet 1 width"
                 >
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -397,8 +396,8 @@
               id="btnMinimizeDock"
               class="dock-minimize-x"
               type="button"
-              title="Minimize AI bar to floating magic circle"
-              aria-label="Minimize AI bar"
+              title="Minimize"
+              aria-label="Minimize"
             >&times;</button>
             <div class="dock-top-strip">
               <div id="dockChipsRow" class="dock-chips-row">
@@ -412,7 +411,7 @@
                 <span id="dockCustomChips" class="dock-custom-chips"></span>
               </div>
               <span id="llamaBadge" class="dock-status meta-text">Checking...</span>
-              <button id="btnToggleCowriterDropdown" class="dock-chevron-btn" type="button" aria-expanded="false" title="Create a custom AI button" aria-label="Create a custom AI button">&rsaquo;</button>
+              <button id="btnToggleCowriterDropdown" class="dock-chevron-btn" type="button" aria-expanded="false" title="Create AI button" aria-label="Create AI button">&rsaquo;</button>
             </div>
 
             <div id="dockScrollTrack" class="dock-scroll-track" role="scrollbar" aria-controls="dockChipsRow" aria-orientation="horizontal" aria-label="Drag left or right to browse all AI buttons">
@@ -426,7 +425,7 @@
                 type="text"
                 placeholder="Ask AI to write or change lyrics..."
               />
-              <button id="btnDockSend" class="dock-send-btn" type="button" title="Run AI Lyricist" aria-label="Generate">&#8593;</button>
+              <button id="btnDockSend" class="dock-send-btn" type="button" title="Generate" aria-label="Generate">&#8593;</button>
             </div>
           </div>
 
@@ -504,12 +503,12 @@
   <main id="tab-ai" class="ai-workspace-shell hidden" aria-label="AI Workspace">
     <aside id="aiSidebar" class="ai-sidebar" aria-label="AI Session History and Library">
       <div class="ai-sidebar-top">
-        <button id="btnAiNewChat" class="ai-new-chat-btn" type="button">
+        <button id="btnAiNewChat" class="ai-new-chat-btn" type="button" title="Start a new chat">
           <span aria-hidden="true">+</span>
           <span>New chat</span>
         </button>
         <div class="ai-search-wrap">
-          <input id="aiSearchInput" class="ai-search-input" type="search" placeholder="Search session chats..." aria-label="Search session chats" />
+          <input id="aiSearchInput" class="ai-search-input" type="search" placeholder="Search session chats..." aria-label="Search session chats" title="Search saved chats in this session" />
         </div>
       </div>
 
@@ -541,27 +540,33 @@
         </div>
         <div class="ai-topbar-right">
           <button id="btnAiStopSpeaking" class="btn btn-compact ai-stop-speaking-btn hidden" type="button" title="Stop Voice playback">Stop Speaking</button>
-          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button" aria-haspopup="menu" aria-expanded="false">Settings &darr;</button>
+          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button" aria-haspopup="menu" aria-expanded="false" title="Open Voice and AI Model settings">Settings &darr;</button>
           <div id="aiSettingsPopover" class="ai-settings-popover hidden" role="menu" aria-label="AI Workspace Settings">
-            <button id="btnAiOpenVoiceSettings" class="ai-settings-pop-item" type="button" role="menuitem">
+            <button id="btnAiOpenVoiceSettings" class="ai-settings-pop-item" type="button" role="menuitem" title="Configure voice, speed, personality, and custom voices">
               <strong>Voice</strong>
               <span>Speed, Personality, Create Voice</span>
             </button>
-            <button id="btnAiOpenModelsSettings" class="ai-settings-pop-item" type="button" role="menuitem">
+            <button id="btnAiOpenModelsSettings" class="ai-settings-pop-item" type="button" role="menuitem" title="Configure per-task AI model routing">
               <strong>AI Models</strong>
               <span>Model-Agnostic Router (D:\SongwriterAI\models)</span>
             </button>
           </div>
-          <button id="btnAiTempToggle" class="ai-temp-toggle-btn" type="button" title="Temporary Chat (RAM only, never saved to AI Data)" aria-label="Temporary Chat" aria-pressed="false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          <button id="btnAiTempToggle" class="ai-temp-toggle-btn" type="button" title="Temporary chat" aria-label="Temporary chat" aria-pressed="false" data-temp-chat-state="off">
+            <svg class="ai-temp-icon-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.4 9.5l.8-4.5a1.6 1.6 0 0 1 1.6-1.3h4.4a1.6 1.6 0 0 1 1.6 1.3l.8 4.5" />
+              <path d="M3.6 11.1c2.4-1.2 5.3-1.8 8.4-1.8s6 .6 8.4 1.8" />
+              <circle cx="8" cy="16.7" r="3.1" />
+              <circle cx="16" cy="16.7" r="3.1" />
+              <path d="M11.1 16.7h1.8" />
+            </svg>
+            <svg class="ai-temp-icon-on hidden" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M7.3 4.8C7.5 3.8 8.3 3.2 9.3 3.2h5.4c1 0 1.8.6 2 1.6l.8 4.2c1.4.3 2.7.9 3.6 1.6.5.4.3 1.1-.3 1.1-.4 0-.9-.1-1.3-.2-2-.5-4.7-.8-7.5-.8s-5.5.3-7.5.8c-.4.1-.9.2-1.3.2-.6 0-.8-.7-.3-1.1.9-.7 2.2-1.3 3.6-1.6l.8-4.2Z" />
+              <circle cx="8" cy="16.7" r="3.1" />
+              <circle cx="16" cy="16.7" r="3.1" />
+              <rect x="10.5" y="15.8" width="3" height="1.8" rx="0.9" />
             </svg>
           </button>
         </div>
-      </div>
-
-      <div id="aiTempBanner" class="ai-temp-banner hidden">
-        Temporary Chat — Messages stay strictly in RAM and will NOT be saved to this session's AI Data\, Recents, Search, or Library.
       </div>
 
       <div id="aiMessagesList" class="ai-messages-list"></div>
@@ -607,7 +612,7 @@
               <button id="btnAiMentionBtn" class="ai-icon-btn" type="button" title="Mention session asset (@)" aria-label="Mention session asset">@</button>
             </div>
             <div class="ai-composer-right">
-              <button id="btnAiMic" class="ai-icon-btn" type="button" title="Dictation Microphone" aria-label="Microphone dictation">
+              <button id="btnAiMic" class="ai-icon-btn" type="button" title="Dictate" aria-label="Microphone dictation">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
               </button>
               <button id="btnAiStartVoice" class="ai-voice-circle-btn" type="button" title="Start Voice" aria-label="Start Voice">
@@ -734,9 +739,9 @@
           <div class="ai-voice-block">
             <div class="ai-voice-head-row">
               <label for="rangeVoiceSpeed" class="field-label">Speed</label>
-              <span id="valVoiceSpeed" class="mono">1.00x</span>
+              <span id="valVoiceSpeed" class="mono">1.25x</span>
             </div>
-            <input id="rangeVoiceSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+            <input id="rangeVoiceSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.25" />
             <div id="voiceSpeedEngineNote" class="meta-text">Kokoro uses native ONNX inference speed; Chatterbox Nano uses time-scale DSP.</div>
           </div>
 
@@ -783,7 +788,43 @@
               <span>Auto-Speak AI Replies sentence-by-sentence</span>
             </label>
 
+            <div class="field" style="margin-top:8px">
+              <div class="ai-voice-head-row">
+                <label for="rangeParalinguisticRate" class="field-label">Expressive Paralinguistic Cues</label>
+                <span id="valParalinguisticRate" class="mono">45%</span>
+              </div>
+              <input id="rangeParalinguisticRate" type="range" min="0" max="100" step="1" value="45" />
+              <div class="meta-text">Naturally performs laughs, chuckles, sighs, gasps, hmm, throat clears, coughs, and custom cues across every voice and engine (never read aloud as words). 0% turns cues off.</div>
+            </div>
+
             <div class="ai-voice-tags-row" id="voiceParalinguisticTags"></div>
+
+            <div class="field" style="margin-top:8px">
+              <div class="field-label">Custom Paralinguistic Cues</div>
+              <div id="customParalinguisticList" class="ai-voice-tags-row"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+                <input id="inputCustomCueTag" class="control" type="text" placeholder="[woo]" style="flex:1;min-width:90px" />
+                <select id="selectCustomCueStyle" class="control" style="flex:1;min-width:110px">
+                  <option value="chuckle">Chuckle</option>
+                  <option value="laugh">Laugh</option>
+                  <option value="giggle">Giggle</option>
+                  <option value="sigh">Sigh</option>
+                  <option value="gasp">Gasp</option>
+                  <option value="hmm">Hmm</option>
+                  <option value="clear_throat">Clear throat</option>
+                  <option value="cough">Cough</option>
+                  <option value="hum">Hum</option>
+                  <option value="cheer">Cheer</option>
+                  <option value="phew">Phew</option>
+                  <option value="whoa">Whoa</option>
+                  <option value="groan">Groan</option>
+                  <option value="scoff">Scoff</option>
+                  <option value="yawn">Yawn</option>
+                </select>
+                <input id="inputCustomCueTriggers" class="control" type="text" placeholder="Triggers (comma-sep)" style="flex:2;min-width:130px" />
+                <button id="btnAddCustomParalinguistic" class="btn btn-secondary btn-compact" type="button">Add</button>
+              </div>
+            </div>
           </div>
 
           <!-- CUSTOM VOICE LIBRARY -->
@@ -947,7 +988,7 @@
       <div id="lyricistFormView" class="lyricist-view hidden">
         <div class="lyricist-form-head">
           <button id="btnLyricistBack" class="lyricist-back-icon-btn" type="button" aria-label="Back">&lsaquo;</button>
-          <h2 id="lyricistFormTitle" class="lyricist-form-title">Create a Lyricist</h2>
+          <h2 id="lyricistFormTitle" class="lyricist-form-title">Lyricist Profile</h2>
           <span class="lyricist-form-spacer"></span>
         </div>
         <p class="lyricist-form-subtitle">Save a lyrics persona to guide how AI writes.</p>
@@ -963,24 +1004,22 @@
               <label for="inputLyricistPersonality" class="lyricist-field-label">Personality</label>
               <button id="btnPersonalityHelp" class="lyricist-help-btn" type="button" title="Personality tips" aria-label="Personality help">?</button>
             </span>
-            <span id="personalityCharCount" class="lyricist-char-count tabular-nums">0/240</span>
+            <span id="personalityCharCount" class="lyricist-char-count tabular-nums">0 chars</span>
           </div>
           <div id="personalityHelpBox" class="lyricist-help-box hidden">
-            Describe themes, tone, imagery rules, perspective, and stylistic references (up to 240 characters).
+            Describe themes, tone, imagery rules, perspective, gender, age, style, and references (unlimited length).
           </div>
           <textarea
             id="inputLyricistPersonality"
             class="lyricist-personality-input"
             rows="4"
-            maxlength="240"
             placeholder="Describe how this Lyricist should write, including themes, tone, references and rules"
           ></textarea>
         </div>
 
         <div class="lyricist-field-block">
           <div class="lyricist-field-head">
-            <span class="lyricist-field-label">Add reference lyrics</span>
-            <span id="lyricistRefsCount" class="lyricist-char-count hidden">0 added</span>
+            <span class="lyricist-field-label">Media &amp; References</span>
           </div>
           <div class="lyricist-ref-btn-row">
             <button id="btnBrowseLyricist" class="lyricist-pill-action-btn" type="button">
@@ -1004,38 +1043,21 @@
       <div id="lyricistBrowseView" class="lyricist-view hidden">
         <div class="lyricist-form-head">
           <button id="btnBrowseBack" class="lyricist-back-icon-btn" type="button" aria-label="Back to Create a Lyricist">&lsaquo;</button>
-          <h2 class="lyricist-form-title">Reference lyrics &amp; songs</h2>
+          <h2 class="lyricist-form-title">Lyricist Media</h2>
           <span class="lyricist-form-spacer"></span>
         </div>
 
         <div class="browse-tabs" role="tablist" aria-label="Reference source type">
           <button id="btnBrowseTabLyrics" class="browse-tab active" type="button" role="tab" aria-selected="true">Lyrics</button>
-          <button id="btnBrowseTabSongs" class="browse-tab" type="button" role="tab" aria-selected="false">Songs</button>
+          <button id="btnBrowseTabSongs" class="browse-tab" type="button" role="tab" aria-selected="false">Audio</button>
+          <button id="btnBrowseTabImages" class="browse-tab" type="button" role="tab" aria-selected="false">Images</button>
+          <button id="btnBrowseTabVideos" class="browse-tab" type="button" role="tab" aria-selected="false">Videos</button>
         </div>
 
         <div class="browse-search-row">
-          <button
-            id="btnBrowseUploadFiles"
-            class="browse-upload-circle-btn"
-            type="button"
-            title="Upload lyric files (.txt, .md, .lrc, .srt, .rtf, any text) or images"
-            aria-label="Upload lyric or image files from PC"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <rect x="4" y="6" width="16" height="5" rx="2"/>
-              <rect x="4" y="13" width="16" height="5" rx="2"/>
-            </svg>
-          </button>
-          <input
-            id="inputLyricistTxtFiles"
-            class="browse-hidden-file-input"
-            type="file"
-            accept=".txt,.md,.lrc,.srt,.vtt,.rtf,.csv,.json,.log,.html,.xml,text/*,image/*"
-            multiple
-          />
           <div class="browse-search-wrap">
             <svg class="browse-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-            <input id="inputBrowseSearch" class="browse-search-input" type="text" placeholder="Search lyrics" aria-label="Search lyrics or songs" />
+            <input id="inputBrowseSearch" class="browse-search-input" type="text" placeholder="Search lyrics" aria-label="Search Lyricist profile files" />
           </div>
         </div>
 

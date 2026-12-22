@@ -1260,6 +1260,15 @@ export async function migrateOrSaveAsCloudSession(params: {
   return created;
 }
 
+export async function peekCloudSessionRecordById(sessionId: string): Promise<CloudSessionRecord | null> {
+  if (!sessionId) return null;
+  try {
+    return await readRecord(sessionId);
+  } catch {
+    return null;
+  }
+}
+
 export async function openCloudSessionById(sessionId: string): Promise<CloudSessionRecord> {
   const found = await readRecord(sessionId);
   if (!found) {

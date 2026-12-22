@@ -176,7 +176,23 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
     await stop();
     const token = activeToken;
     const requestedVoiceId = String(settings.voiceId || '').trim();
-    const sentences = splitSpeechSentencesClient(text);
+    const {
+      DEFAULT_PARALINGUISTIC_RATE,
+      applyParalinguisticRateToText,
+      clampParalinguisticRate,
+      createParalinguisticRateState,
+      normalizeCustomParalinguisticCues,
+    } = await import('./paralinguisticCues');
+    const paralinguisticRate = clampParalinguisticRate(
+      settings.paralinguisticRate,
+      DEFAULT_PARALINGUISTIC_RATE
+    );
+    const customCues = normalizeCustomParalinguisticCues(settings.customParalinguisticCues || []);
+    const rateState = createParalinguisticRateState();
+    const rawSentences = splitSpeechSentencesClient(text);
+    const sentences = rawSentences
+      .map((s) => applyParalinguisticRateToText(s, paralinguisticRate, customCues, rateState))
+      .filter(Boolean);
     if (sentences.length === 0) {
       onProgress?.({ phase: 'done', sentenceIndex: 0, total: 0, voiceId: requestedVoiceId });
       return;
@@ -203,6 +219,8 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
             speed: settings.speed,
             volume: settings.volume,
             dtype,
+            paralinguisticRate,
+            customParalinguisticCues: customCues,
             bypassCache: Boolean(options?.bypassCache),
           });
           if (token !== activeToken) {
@@ -240,6 +258,8 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
             enginePreference: settings.enginePreference,
             speed: settings.speed,
             expressiveness: settings.expressiveness,
+            paralinguisticRate,
+            customParalinguisticCues: customCues,
             volume: settings.volume,
             cpuThreads: settings.cpuThreads,
             bypassCache: Boolean(options?.bypassCache),

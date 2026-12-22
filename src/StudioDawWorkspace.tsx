@@ -44,6 +44,13 @@ import {
 } from './StudioDawExtraPanels';
 import { PRO_TOOLS_SHORTCUTS_CATALOG, matchProToolsShortcut } from './dawShortcuts';
 import {
+  TranscriptSegment,
+  formatLrcFromSegments,
+  formatShortTimestamp,
+  formatSrtFromSegments,
+  transcribeAudioBlob,
+} from './audioInputAndTranscribe';
+import {
   DAW_DEFAULT_TRACK_HEIGHT,
   DAW_INSTRUMENT_PRESETS,
   DAW_MAX_TRACK_HEIGHT,
@@ -221,6 +228,9 @@ export interface StudioDawWorkspaceProps {
   onRequestSaveSession?: () => void;
   onRequestSaveAsSession?: () => void;
   onRequestOpenDashboard?: (tab?: 'create' | 'recent' | 'open') => void;
+  sessionId?: string;
+  sessionVocab?: string;
+  onSendTranscriptToLyrics?: (text: string) => void;
 }
 
 const MAX_AUDIO_TRACKS = 256;
@@ -585,6 +595,9 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
   onRequestSaveSession,
   onRequestSaveAsSession,
   onRequestOpenDashboard,
+  sessionId,
+  sessionVocab,
+  onSendTranscriptToLyrics,
 }) => {
   const [session, setSession] = useState<DawSessionState>(() => {
     if (initialDawSession && Array.isArray(initialDawSession.tracks) && initialDawSession.tracks.length > 0) {
@@ -894,6 +907,14 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
   const [newMarkerName, setNewMarkerName] = useState<string>('Verse');
   const [audioSuiteModalOpen, setAudioSuiteModalOpen] = useState<boolean>(false);
   const [audioSuiteOp, setAudioSuiteOp] = useState<AudioSuiteOperation>('normalize');
+  const [transcribeModalOpen, setTranscribeModalOpen] = useState<boolean>(false);
+  const [transcribeTargetClip, setTranscribeTargetClip] = useState<{ trackId: string; clipId: string; name: string; startSec: number } | null>(null);
+  const [transcribeIsolateVocals, setTranscribeIsolateVocals] = useState<boolean>(false);
+  const [transcribeLoading, setTranscribeLoading] = useState<boolean>(false);
+  const [transcribeError, setTranscribeError] = useState<string | null>(null);
+  const [transcribeSegments, setTranscribeSegments] = useState<TranscriptSegment[]>([]);
+  const [transcribeFullText, setTranscribeFullText] = useState<string>('');
+  const [transcribeMeta, setTranscribeMeta] = useState<string>('');
   const [marketplaceModalOpen, setMarketplaceModalOpen] = useState<boolean>(false);
   const [sessionSetupModalOpen, setSessionSetupModalOpen] = useState<boolean>(false);
   const [systemUsageModalOpen, setSystemUsageModalOpen] = useState<boolean>(false);
@@ -2638,6 +2659,94 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
     [getTargetClip, mutateSession]
   );
 
+  const downloadDawTranscriptFile = useCallback((filename: string, content: string) => {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const runTranscribeOnClip = useCallback(
+    async (explicitTrackId?: string, explicitClipId?: string, isolateOverride?: boolean) => {
+      let targetTrack = explicitTrackId
+        ? sessionRef.current.tracks.find((t) => t.id === explicitTrackId)
+        : null;
+      let targetClip = targetTrack && explicitClipId
+        ? targetTrack.clips.find((c) => c.id === explicitClipId)
+        : null;
+      if (!targetClip || !targetTrack) {
+        const found = getTargetClip();
+        if (found) {
+          targetTrack = found.track;
+          targetClip = found.clip;
+        }
+      }
+      if (!targetClip || !targetTrack || targetClip.kind === 'midi') {
+        setTranscribeError('Select an audio clip on a track before transcribing.');
+        setTranscribeModalOpen(true);
+        return;
+      }
+      const srcBuf = buffersRef.current.get(targetClip.bufferKey);
+      if (!srcBuf) {
+        setTranscribeError(`Audio buffer for "${targetClip.name}" is not loaded yet.`);
+        setTranscribeTargetClip({ trackId: targetTrack.id, clipId: targetClip.id, name: targetClip.name, startSec: targetClip.startSec });
+        setTranscribeModalOpen(true);
+        return;
+      }
+
+      const useIsolate = isolateOverride ?? transcribeIsolateVocals;
+      setTranscribeTargetClip({ trackId: targetTrack.id, clipId: targetClip.id, name: targetClip.name, startSec: targetClip.startSec });
+      setTranscribeModalOpen(true);
+      setTranscribeLoading(true);
+      setTranscribeError(null);
+      setTranscribeSegments([]);
+      setTranscribeFullText('');
+      setTranscribeMeta('');
+
+      try {
+        const wavBytes = encodeWavBytes(srcBuf, 16);
+        const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+        const tx = await transcribeAudioBlob(wavBlob, {
+          filename: `${targetClip.name.replace(/[^\w.-]+/g, '_')}.wav`,
+          sessionVocab: sessionVocab || '',
+          isolateVocals: useIsolate,
+          sessionId,
+          saveToSession: Boolean(sessionId),
+        });
+        if (!tx.ok || !tx.text) {
+          setTranscribeError(tx.technicalReason || tx.error || 'Transcription returned no text.');
+          return;
+        }
+        const offset = Number(targetClip.startSec) || 0;
+        const timelineSegs: TranscriptSegment[] = (tx.segments || []).map((s) => ({
+          ...s,
+          start: s.start + offset,
+          end: s.end + offset,
+        }));
+        setTranscribeSegments(
+          timelineSegs.length > 0
+            ? timelineSegs
+            : [{ start: offset, end: offset + srcBuf.duration, text: tx.text }]
+        );
+        setTranscribeFullText(tx.text);
+        setTranscribeMeta(
+          [tx.engine, tx.model, tx.vocalsIsolated ? 'Vocals isolated' : ''].filter(Boolean).join(' · ')
+        );
+        setStatusBanner(`Transcribed "${targetClip.name}" (${timelineSegs.length || 1} line(s)).`);
+      } catch (err) {
+        setTranscribeError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTranscribeLoading(false);
+      }
+    },
+    [getTargetClip, sessionId, sessionVocab, transcribeIsolateVocals]
+  );
+
   // Offline Audio-to-MIDI (YIN CMNDF) -> creates MIDI clip on new Instrument track or target MIDI track
   const convertClipAudioToMidi = useCallback(
     (trackId: string, clipId: string, destinationTrackId?: string) => {
@@ -4156,6 +4265,10 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
                   onClick: () => firstMidiTrack && convertClipAudioToMidi(trk.id, clip.id, firstMidiTrack.id),
                 },
                 {
+                  label: 'Transcribe Clip (Timestamps / LRC / Lyrics)...',
+                  onClick: () => void runTranscribeOnClip(trk.id, clip.id),
+                },
+                {
                   label: 'AudioSuite 64-Bit Processor...',
                   dividerAfter: true,
                   onClick: () => setAudioSuiteModalOpen(true),
@@ -5169,6 +5282,14 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
             )}
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void runTranscribeOnClip()}
+              title="Transcribe selected audio clip with clickable timestamps, .lrc/.srt export, and Send to Lyrics"
+              className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white font-semibold cursor-pointer"
+            >
+              Transcribe
+            </button>
             <button
               type="button"
               onClick={() => setAudioSuiteModalOpen(true)}
@@ -7740,6 +7861,142 @@ export const StudioDawWorkspace: React.FC<StudioDawWorkspaceProps> = ({
         onChangeOp={setAudioSuiteOp}
         onRender={executeAudioSuiteOnClip}
       />
+
+      {transcribeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setTranscribeModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-lg border shadow-2xl overflow-hidden text-zinc-100"
+            style={{ background: themePalette.panel, borderColor: themePalette.border }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-4 py-2.5 border-b flex items-center justify-between gap-2"
+              style={{ background: themePalette.bgDeep, borderColor: themePalette.border }}
+            >
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold truncate">
+                  Transcribe Clip{transcribeTargetClip ? ` — ${transcribeTargetClip.name}` : ''}
+                </h3>
+                {transcribeMeta && (
+                  <p className="text-[10px] text-zinc-400 truncate">{transcribeMeta}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTranscribeModalOpen(false)}
+                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={transcribeIsolateVocals}
+                    onChange={(e) => setTranscribeIsolateVocals(e.target.checked)}
+                  />
+                  <span>Isolate Vocals First (recommended for full songs / beats)</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={transcribeLoading || !transcribeTargetClip}
+                  onClick={() =>
+                    transcribeTargetClip &&
+                    void runTranscribeOnClip(
+                      transcribeTargetClip.trackId,
+                      transcribeTargetClip.clipId,
+                      transcribeIsolateVocals
+                    )
+                  }
+                  className="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                >
+                  {transcribeLoading ? 'Transcribing...' : 'Run Transcription'}
+                </button>
+              </div>
+
+              {transcribeError && (
+                <div className="p-2.5 rounded border border-red-800 bg-red-950/50 text-xs text-red-200">
+                  {transcribeError}
+                </div>
+              )}
+
+              <div
+                className="max-h-72 overflow-y-auto rounded border p-2 space-y-1 text-xs"
+                style={{ background: themePalette.bgDeep, borderColor: themePalette.border }}
+              >
+                {transcribeLoading ? (
+                  <p className="text-zinc-400 p-2">Transcribing audio clip with session vocabulary biasing...</p>
+                ) : transcribeSegments.length === 0 ? (
+                  <p className="text-zinc-500 p-2">No transcript lines yet.</p>
+                ) : (
+                  transcribeSegments.map((seg, idx) => (
+                    <button
+                      key={`${seg.start}-${idx}`}
+                      type="button"
+                      onClick={() => setPlayheadSec(Math.max(0, seg.start))}
+                      className="w-full text-left px-2 py-1.5 rounded hover:bg-zinc-800 flex items-start gap-2.5 cursor-pointer"
+                      title="Jump DAW playhead to this timestamp"
+                    >
+                      <span className="font-mono text-[11px] text-emerald-400 shrink-0">
+                        [{formatShortTimestamp(seg.start)}]
+                      </span>
+                      <span className="text-zinc-100 leading-snug">{seg.text}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={transcribeSegments.length === 0}
+                    onClick={() => {
+                      const stem = (transcribeTargetClip?.name || 'clip').replace(/[^\w.-]+/g, '_');
+                      downloadDawTranscriptFile(
+                        `${stem}.lrc`,
+                        formatLrcFromSegments(transcribeSegments, transcribeTargetClip?.name || '')
+                      );
+                    }}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs font-medium cursor-pointer"
+                  >
+                    Download .LRC
+                  </button>
+                  <button
+                    type="button"
+                    disabled={transcribeSegments.length === 0}
+                    onClick={() => {
+                      const stem = (transcribeTargetClip?.name || 'clip').replace(/[^\w.-]+/g, '_');
+                      downloadDawTranscriptFile(`${stem}.srt`, formatSrtFromSegments(transcribeSegments));
+                    }}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs font-medium cursor-pointer"
+                  >
+                    Download .SRT
+                  </button>
+                </div>
+                {onSendTranscriptToLyrics && (
+                  <button
+                    type="button"
+                    disabled={!transcribeFullText.trim()}
+                    onClick={() => {
+                      onSendTranscriptToLyrics(transcribeFullText);
+                      setTranscribeModalOpen(false);
+                    }}
+                    className="px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Send to Lyrics Sheet
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <OfflineMarketplaceModal
         open={marketplaceModalOpen}

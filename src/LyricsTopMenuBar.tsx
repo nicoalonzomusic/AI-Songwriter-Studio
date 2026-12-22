@@ -555,6 +555,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           />
           <button
             type="button"
+            title="Replace the next matching text"
             onClick={() => {
               const count = onFindReplaceApply(findQuery, replaceQuery, false);
               setFindStatus(count > 0 ? 'Replaced next match.' : 'No match found.');
@@ -565,6 +566,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           </button>
           <button
             type="button"
+            title="Replace all matching text in the active sheet"
             onClick={() => {
               const count = onFindReplaceApply(findQuery, replaceQuery, true);
               setFindStatus(`Replaced ${count} match(es).`);
@@ -577,6 +579,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
           <button
             type="button"
             onClick={() => onSetFindReplaceOpen(false)}
+            title="Close Find and Replace"
             aria-label="Close Find and Replace"
             className="ml-auto text-zinc-400 hover:text-white cursor-pointer"
           >
@@ -619,7 +622,6 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                   y: Math.min(e.clientY, window.innerHeight - 100),
                 });
               }}
-              title="Right-click for Rhyme Zone options"
             >
               <span className="text-xs font-semibold text-zinc-300 shrink-0">Rhyme Zone:</span>
               <div
@@ -667,7 +669,6 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                     type="button"
                     disabled={rhymeLoading}
                     onClick={() => void fetchAiRhymes(enteredRhymeText, { isRefresh: rhymeSuggestions.length > 0 && rhymeCurrentTargetRef.current === enteredRhymeText.toLowerCase() })}
-                    title="Refresh for a brand-new set of contextual rhyme suggestions"
                     aria-label="Refresh rhyme suggestions"
                     className="absolute right-0.5 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-sm text-zinc-400 hover:text-white hover:bg-[#2a2e38] disabled:opacity-50 cursor-pointer"
                   >
@@ -678,7 +679,6 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
               {showEnteredSyllables && estimatedTargetSyllables && enteredRhymeText && (
                 <span
                   className="px-1 py-0.5 rounded-sm border border-[#2f343f] bg-[#1a1d24] font-mono tabular-nums text-[10px] text-zinc-400 shrink-0"
-                  title={`Estimated syllables for "${enteredRhymeText}"`}
                 >
                   {rhymeTargetSyllables ?? estimatedTargetSyllables} syl
                 </span>
@@ -687,7 +687,7 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                 <span className="text-[11px] text-zinc-400 italic">Finding contextual rhymes...</span>
               )}
               {rhymeError && (
-                <span className="text-[11px] text-red-400" title={rhymeError}>
+                <span className="text-[11px] text-red-400">
                   {rhymeError}
                 </span>
               )}
@@ -697,9 +697,6 @@ export const LyricsTopMenuBar: React.FC<LyricsMenuBarProps> = ({
                     key={`${item.text}-${item.syllables}`}
                     type="button"
                     onClick={() => onInsertRhymeWord(item.text)}
-                    title={`Insert "${item.text}"${
-                      showGeneratedSyllables ? ` · ${item.syllables} syl` : ''
-                    } · ${item.rhymeType}${item.whyItFits ? ` — ${item.whyItFits}` : ''}`}
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-zinc-200 cursor-pointer hover:bg-[#3a6ea5] hover:border-[#5b8ec4] hover:text-white ${
                       item.rhymeType === 'exact-syllable'
                         ? 'border-[#4a6a8a] bg-[#1d2b3a]'

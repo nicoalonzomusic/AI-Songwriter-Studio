@@ -572,8 +572,18 @@ class OfflineVoiceEngine:
         volume: float,
         variant: str,
         cpu_threads: int,
+        paralinguistic_rate: int = 45,
+        custom_cues: list[dict[str, Any]] | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         import numpy as np  # type: ignore
+        from .paralinguistic_cues import (
+            apply_paralinguistic_rate_to_text,
+            clamp_paralinguistic_rate,
+            parse_text_with_paralinguistic_cues,
+            splice_pcm_chunks,
+            strip_all_paralinguistic_tags,
+            synthesize_paralinguistic_cue_pcm,
+        )
 
         if not any(v["id"] == voice_id for v in KOKORO_BUILTIN_VOICES):
             raise ValueError(
@@ -587,24 +597,56 @@ class OfflineVoiceEngine:
                 f"Kokoro voice embedding '{k_voice}.bin' is missing from '{kdir}'. The application has not substituted another speaker."
             )
 
+        rate = clamp_paralinguistic_rate(paralinguistic_rate)
+        gated_text = apply_paralinguistic_rate_to_text(sentence, rate, custom_cues)
+        segments = (
+            [{"kind": "text", "text": strip_all_paralinguistic_tags(gated_text, custom_cues)}]
+            if rate <= 0
+            else parse_text_with_paralinguistic_cues(gated_text, custom_cues)
+        )
+
         voices = np.fromfile(str(v_path), dtype=np.float32).reshape(-1, 1, 256)
         lang_code = "en-gb" if k_voice.startswith("b") else "en-us"
-        tokens = self._text_to_kokoro_tokens(sentence, vocab, language=lang_code)
-        idx = min(max(len(tokens) - 2, 0), voices.shape[0] - 1)
-        ref_s = voices[idx]
-        spd = max(0.5, min(2.0, float(speed or 1.0)))
+        spd = max(0.5, min(2.0, float(speed or 1.25)))
 
         t0 = time.perf_counter()
-        raw_audio = sess.run(
-            None,
-            {
-                "input_ids": np.array([tokens], dtype=np.int64),
-                "style": ref_s.astype(np.float32),
-                "speed": np.array([spd], dtype=np.float32),
-            },
-        )[0]
+        pcm_chunks: list[list[float]] = []
+        for si, seg in enumerate(segments):
+            if seg["kind"] == "cue":
+                if rate > 0:
+                    pcm_chunks.append(
+                        synthesize_paralinguistic_cue_pcm(
+                            seg["style"],
+                            SAMPLE_RATE_HZ,
+                            k_voice,
+                            max(0.25, min(1.0, float(volume or 1.0))),
+                            custom_cues,
+                            1000 + si * 97 + len(seg["key"]) * 13,
+                        )
+                    )
+            else:
+                spoken_only = strip_all_paralinguistic_tags(seg["text"], custom_cues)
+                if not spoken_only:
+                    continue
+                tokens = self._text_to_kokoro_tokens(spoken_only, vocab, language=lang_code)
+                idx = min(max(len(tokens) - 2, 0), voices.shape[0] - 1)
+                ref_s = voices[idx]
+                raw_audio = sess.run(
+                    None,
+                    {
+                        "input_ids": np.array([tokens], dtype=np.int64),
+                        "style": ref_s.astype(np.float32),
+                        "speed": np.array([spd], dtype=np.float32),
+                    },
+                )[0]
+                chunk_arr = apply_post_processing_dsp(
+                    raw_audio, speed=1.0, volume=volume, apply_speed_resample=False
+                )
+                pcm_chunks.append([float(x) for x in chunk_arr.reshape(-1)])
+
         elapsed = time.perf_counter() - t0
-        arr = apply_post_processing_dsp(raw_audio, speed=1.0, volume=volume, apply_speed_resample=False)
+        spliced = splice_pcm_chunks(pcm_chunks, SAMPLE_RATE_HZ, gap_ms=38)
+        arr = np.array(spliced, dtype=np.float32)
         duration_sec = float(arr.size) / SAMPLE_RATE_HZ
         wav_bytes = _pcm_float_to_wav_bytes(arr, SAMPLE_RATE_HZ)
         metrics = {
@@ -616,6 +658,7 @@ class OfflineVoiceEngine:
             "rtf": round(elapsed / max(0.001, duration_sec), 4),
             "cpuThreads": cpu_threads,
             "nativeSpeedApplied": True,
+            "paralinguisticRate": rate,
         }
         return wav_bytes, metrics
 
@@ -696,8 +739,16 @@ class OfflineVoiceEngine:
         expressiveness: float | None = None,
         volume: float | None = None,
         cpu_threads: int | None = None,
+        paralinguistic_rate: int | None = None,
+        custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Synthesize one text chunk locally using Chatterbox Nano primary -> Kokoro ONNX rapid fallback."""
+        from .paralinguistic_cues import (
+            apply_paralinguistic_rate_to_text,
+            clamp_paralinguistic_rate,
+            normalize_custom_paralinguistic_cues,
+        )
+
         settings = self.library.get_settings()
         eff_voice = str(voice_id or settings["voiceId"] or "chatterbox_default")
         eff_engine = str(engine_preference or settings["enginePreference"] or "auto")
@@ -705,6 +756,14 @@ class OfflineVoiceEngine:
         eff_expr = float(expressiveness if expressiveness is not None else settings["expressiveness"])
         eff_vol = float(volume if volume is not None else settings["volume"])
         eff_threads = int(cpu_threads if cpu_threads in (4, 6, 8) else settings["cpuThreads"])
+        eff_rate = clamp_paralinguistic_rate(
+            paralinguistic_rate if paralinguistic_rate is not None else settings.get("paralinguisticRate")
+        )
+        eff_custom = normalize_custom_paralinguistic_cues(
+            custom_paralinguistic_cues
+            if custom_paralinguistic_cues is not None
+            else settings.get("customParalinguisticCues")
+        )
 
         clean_text = normalize_speech_text(text)
         if not clean_text:
@@ -723,20 +782,24 @@ class OfflineVoiceEngine:
                 volume=eff_vol,
                 variant=variant,
                 cpu_threads=eff_threads,
+                paralinguistic_rate=eff_rate,
+                custom_cues=eff_custom,
             )
             self._last_metrics = meta
             return wav_bytes, meta
 
         # Primary: Chatterbox Nano (custom cloned voices & chatterbox_default)
+        gated_text = apply_paralinguistic_rate_to_text(clean_text, eff_rate, eff_custom)
         try:
             wav_bytes, meta = self._synthesize_with_chatterbox_nano(
-                clean_text,
+                gated_text,
                 voice_id=eff_voice,
                 speed=eff_speed,
                 expressiveness=eff_expr,
                 volume=eff_vol,
                 cpu_threads=eff_threads,
             )
+            meta["paralinguisticRate"] = eff_rate
             self._last_metrics = meta
             return wav_bytes, meta
         except Exception as primary_err:

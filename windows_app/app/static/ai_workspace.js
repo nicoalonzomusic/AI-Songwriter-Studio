@@ -5,8 +5,10 @@
   const DEFAULT_VOICE_SETTINGS = {
     voiceId: "chatterbox_default",
     enginePreference: "auto",
-    speed: 1.0,
+    speed: 1.25,
     expressiveness: 0.8,
+    paralinguisticRate: 45,
+    customParalinguisticCues: [],
     volume: 1.0,
     personalityPreset: "natural",
     personalityInstructions:
@@ -45,12 +47,11 @@
   ];
 
   const PARALINGUISTIC_TAGS = [
-    "[laugh]",
-    "[chuckle]",
-    "[sigh]",
-    "[clear throat]",
-    "[gasp]",
-    "[cough]",
+    "[laugh]", "[chuckle]", "[giggle]", "[snicker]", "[sigh]", "[heavy sigh]",
+    "[exhale]", "[inhale]", "[gasp]", "[sharp gasp]", "[hmm]", "[uh-huh]",
+    "[mhm]", "[clear throat]", "[cough]", "[sniff]", "[snort]", "[yawn]",
+    "[groan]", "[scoff]", "[whisper]", "[pause]", "[long pause]", "[shush]",
+    "[smack]", "[tsks]", "[hum]", "[pant]", "[sob]", "[whoa]", "[cheer]", "[phew]",
   ];
 
   const FALLBACK_KOKORO_VOICES = [
@@ -518,13 +519,16 @@
     }
 
     const tempBtn = el("btnAiTempToggle");
-    const tempBanner = el("aiTempBanner");
+    const isTemp = Boolean(aiState.temporaryChat);
     if (tempBtn) {
-      tempBtn.classList.toggle("active", Boolean(aiState.temporaryChat));
-      tempBtn.setAttribute("aria-pressed", aiState.temporaryChat ? "true" : "false");
-    }
-    if (tempBanner) {
-      tempBanner.classList.toggle("hidden", !aiState.temporaryChat);
+      const tipText = isTemp ? "Turn off temporary chat" : "Temporary chat";
+      tempBtn.classList.toggle("active", isTemp);
+      tempBtn.setAttribute("aria-pressed", isTemp ? "true" : "false");
+      tempBtn.setAttribute("aria-label", tipText);
+      tempBtn.setAttribute("title", tipText);
+      tempBtn.setAttribute("data-temp-chat-state", isTemp ? "on" : "off");
+      tempBtn.querySelector(".ai-temp-icon-off")?.classList.toggle("hidden", isTemp);
+      tempBtn.querySelector(".ai-temp-icon-on")?.classList.toggle("hidden", !isTemp);
     }
 
     const searchResEl = el("aiSearchResults");
@@ -708,7 +712,7 @@
     const thr = getActiveThreadObject();
     if (titleEl) {
       titleEl.textContent = aiState.temporaryChat
-        ? "Temporary Chat"
+        ? "AI Workspace"
         : thr?.title || "AI Workspace";
     }
 
@@ -717,13 +721,20 @@
     if (msgs.length === 0) {
       const empty = document.createElement("div");
       empty.className = "ai-welcome-empty";
-      const sessLabel = aiState.sessionEntry?.isUnsaved
-        ? "Untitled (Unsaved)"
-        : aiState.sessionEntry?.sessionName || "Active Session";
-      empty.innerHTML = `
-        <h2 class="ai-welcome-title">What are we building in ${escHtml(sessLabel)}?</h2>
-        <p class="ai-welcome-sub">Session-isolated AI workspace. Mention any @Lyrics sheet, @DAW track, @BPM & Key, or @Reference directly below.</p>
-      `;
+      if (aiState.temporaryChat) {
+        empty.innerHTML = `
+          <h2 class="ai-welcome-title">Temporary chat</h2>
+          <p class="ai-welcome-sub">This chat won't appear in history, Recents, or Library. Messages exist only in RAM until you turn it off.</p>
+        `;
+      } else {
+        const sessLabel = aiState.sessionEntry?.isUnsaved
+          ? "Untitled (Unsaved)"
+          : aiState.sessionEntry?.sessionName || "Active Session";
+        empty.innerHTML = `
+          <h2 class="ai-welcome-title">What are we building in ${escHtml(sessLabel)}?</h2>
+          <p class="ai-welcome-sub">Session-isolated AI workspace. Mention any @Lyrics sheet, @DAW track, @BPM & Key, or @Reference directly below.</p>
+        `;
+      }
       box.appendChild(empty);
       return;
     }
@@ -894,9 +905,7 @@
 
   function setTemporaryChat(on) {
     aiState.temporaryChat = Boolean(on);
-    if (aiState.temporaryChat) {
-      aiState.tempThread = { id: "temp_thread", title: "Temporary Chat", messages: [] };
-    }
+    aiState.tempThread = { id: "temp_thread", title: "Temporary Chat", messages: [] };
     renderSidebarState();
   }
 
@@ -1011,8 +1020,8 @@
     }
 
     const rSpeed = el("rangeVoiceSpeed");
-    if (rSpeed) rSpeed.value = String(cfg.speed ?? 1.0);
-    if (el("valVoiceSpeed")) el("valVoiceSpeed").textContent = `${Number(cfg.speed ?? 1.0).toFixed(2)}x`;
+    if (rSpeed) rSpeed.value = String(cfg.speed ?? 1.25);
+    if (el("valVoiceSpeed")) el("valVoiceSpeed").textContent = `${Number(cfg.speed ?? 1.25).toFixed(2)}x`;
     const isKokoro = kokoroVoices.some((v) => v.id === cfg.voiceId) ||
       cfg.enginePreference === "kokoro_q8" ||
       cfg.enginePreference === "kokoro_fp32";
@@ -1063,18 +1072,37 @@
     const chkAuto = el("chkAutoSpeakReplies");
     if (chkAuto) chkAuto.checked = Boolean(cfg.autoSpeakReplies);
 
+    const rPara = el("rangeParalinguisticRate");
+    const paraRate = Math.max(0, Math.min(100, Math.round(Number(cfg.paralinguisticRate ?? 45))));
+    if (rPara) rPara.value = String(paraRate);
+    if (el("valParalinguisticRate")) {
+      el("valParalinguisticRate").textContent = paraRate === 0 ? "0% (Off)" : `${paraRate}%`;
+    }
+
+    const customList = el("customParalinguisticList");
+    if (customList) {
+      customList.innerHTML = "";
+      const items = Array.isArray(cfg.customParalinguisticCues) ? cfg.customParalinguisticCues : [];
+      items.forEach((cc) => {
+        const chip = document.createElement("span");
+        chip.className = "ai-voice-tag-btn";
+        chip.textContent = `${cc.tag} (${cc.style}) ×`;
+        chip.addEventListener("click", () => {
+          const next = items.filter((x) => x.id !== cc.id);
+          scheduleSaveVoiceSettings({ customParalinguisticCues: next });
+          renderVoiceSettingsUI(state);
+        });
+        customList.appendChild(chip);
+      });
+    }
+
     const tagsWrap = el("voiceParalinguisticTags");
     if (tagsWrap && tagsWrap.childElementCount === 0) {
-      PARALINGUISTIC_TAGS.forEach((tag) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "ai-voice-tag-btn";
-        b.textContent = tag;
-        b.addEventListener("click", () => {
-          const inp = el("inputVoicePreviewText");
-          if (inp) inp.value = `${inp.value.trim()} ${tag}`.trim();
-        });
-        tagsWrap.appendChild(b);
+      PARALINGUISTIC_TAGS.slice(0, 18).forEach((tag) => {
+        const s = document.createElement("span");
+        s.className = "ai-voice-tag-btn";
+        s.textContent = tag;
+        tagsWrap.appendChild(s);
       });
     }
 
@@ -1655,7 +1683,11 @@
           project: proj,
           dawSession: dawSess,
           temporaryChat: aiState.temporaryChat,
+          voiceId: aiState.voiceSettings.voiceId || "",
           voicePersonality: aiState.voiceSettings.personalityInstructions || "",
+          paralinguisticRate: aiState.voiceSettings.paralinguisticRate ?? 45,
+          customParalinguisticCues: aiState.voiceSettings.customParalinguisticCues || [],
+          voiceCallMode: Boolean(sendChatMessage._voiceCallMode),
         }),
       });
 
@@ -1922,31 +1954,68 @@
       }).catch(() => {});
     }
 
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SR) {
+    const startVoiceRecLoop = () => {
+      if (!aiState.voiceActive) return;
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return;
+      if (aiState.speechRec) {
+        try { aiState.speechRec.stop(); } catch {}
+        aiState.speechRec = null;
+      }
       try {
         const rec = new SR();
         rec.lang = "en-US";
+        rec.continuous = true;
+        rec.interimResults = true;
         rec.onresult = async (ev) => {
-          const raw = Array.from(ev.results || []).map((r) => r[0]?.transcript || "").join(" ").trim();
+          if (!aiState.voiceActive) return;
+          let interim = "";
+          let finalized = "";
+          for (let i = ev.resultIndex || 0; i < (ev.results?.length || 0); i++) {
+            const r = ev.results[i];
+            const txt = String(r?.[0]?.transcript || "").trim();
+            if (!txt) continue;
+            if (r?.isFinal) finalized += (finalized ? " " : "") + txt;
+            else interim += (interim ? " " : "") + txt;
+          }
+          if (aiState.voicePhase === "speaking" && (interim.length >= 3 || finalized.length >= 2)) {
+            await stopAllSpeech(true);
+            aiState.voicePhase = "listening";
+            if (el("aiVoiceStatus")) el("aiVoiceStatus").textContent = "Listening...";
+          }
+          const transcriptRaw = finalized.trim();
           const transcript = aiState.voiceSettings.dictationRefinement !== false
-            ? refineDictatedTextClient(raw)
-            : raw;
-          if (transcript && aiState.voiceActive) {
+            ? refineDictatedTextClient(transcriptRaw)
+            : transcriptRaw;
+          if (transcript && aiState.voiceActive && aiState.voicePhase !== "thinking") {
             await handleVoiceTurn(transcript);
+          }
+        };
+        rec.onend = () => {
+          aiState.speechRec = null;
+          if (aiState.voiceActive && aiState.voicePhase !== "thinking") {
+            setTimeout(startVoiceRecLoop, 180);
           }
         };
         aiState.speechRec = rec;
         rec.start();
       } catch {}
-    }
+    };
+    startVoiceRecLoop();
   }
 
   async function handleVoiceTurn(spokenText) {
     if (!aiState.voiceActive || !spokenText.trim()) return;
+    await stopAllSpeech(true);
     aiState.voicePhase = "thinking";
     if (el("aiVoiceStatus")) el("aiVoiceStatus").textContent = `Thinking on: "${spokenText.trim()}"`;
-    const reply = await sendChatMessage(spokenText.trim());
+    sendChatMessage._voiceCallMode = true;
+    let reply = "";
+    try {
+      reply = await sendChatMessage(spokenText.trim());
+    } finally {
+      sendChatMessage._voiceCallMode = false;
+    }
     if (aiState.voiceActive && reply) {
       aiState.voicePhase = "speaking";
       await speakStreaming(reply, {
@@ -2234,6 +2303,33 @@
       const val = Number(ev.target.value || 0.8);
       if (el("valVoiceExpressiveness")) el("valVoiceExpressiveness").textContent = val.toFixed(2);
       scheduleSaveVoiceSettings({ expressiveness: val });
+    });
+
+    el("rangeParalinguisticRate")?.addEventListener("input", (ev) => {
+      const val = Math.max(0, Math.min(100, Math.round(Number(ev.target.value || 0))));
+      if (el("valParalinguisticRate")) {
+        el("valParalinguisticRate").textContent = val === 0 ? "0% (Off)" : `${val}%`;
+      }
+      scheduleSaveVoiceSettings({ paralinguisticRate: val });
+    });
+
+    el("btnAddCustomParalinguistic")?.addEventListener("click", () => {
+      const rawTag = String(el("inputCustomCueTag")?.value || "").trim().replace(/^\[+|\]+$/g, "").toLowerCase();
+      if (!rawTag) return;
+      const style = String(el("selectCustomCueStyle")?.value || "chuckle");
+      const triggers = String(el("inputCustomCueTriggers")?.value || "")
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      const id = `custom_${rawTag.replace(/[^a-z0-9]+/g, "_")}`;
+      const prev = Array.isArray(aiState.voiceSettings.customParalinguisticCues)
+        ? aiState.voiceSettings.customParalinguisticCues.filter((c) => c.id !== id)
+        : [];
+      const next = [...prev, { id, tag: `[${rawTag}]`, style, triggers }].slice(0, 40);
+      scheduleSaveVoiceSettings({ customParalinguisticCues: next });
+      if (el("inputCustomCueTag")) el("inputCustomCueTag").value = "";
+      if (el("inputCustomCueTriggers")) el("inputCustomCueTriggers").value = "";
+      renderVoiceSettingsUI(aiState.voiceState || {});
     });
 
     el("rangeVoiceVolume")?.addEventListener("input", (ev) => {

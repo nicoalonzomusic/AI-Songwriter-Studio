@@ -20,6 +20,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { LiveVoiceCallOverlay } from './LiveVoiceCallOverlay';
 import {
   AiBotCapabilities,
   AiBotDefinition,
@@ -52,6 +53,17 @@ import {
   createVoiceSpeechQueueController,
   refineDictatedTextClient,
 } from './voiceAudioUtils';
+import {
+  RankedAudioInputDevice,
+  buildSessionVocabularyPrompt,
+  formatSessionMemoryForPrompt,
+  formatShortTimestamp,
+  listBrowserAudioInputs,
+  loadCloudSessionMemory,
+  selectPreferredAudioInput,
+  transcribeAudioBlob,
+  updateCloudSessionMemory,
+} from './audioInputAndTranscribe';
 
 export interface AiWorkspaceProps {
   sessionSnapshot: AiSessionSnapshotInput;
@@ -246,28 +258,72 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   // Mic & Start Voice state
   const [recordingMic, setRecordingMic] = useState(false);
+  const [transcribingAudio, setTranscribingAudio] = useState(false);
+  const [audioInputs, setAudioInputs] = useState<RankedAudioInputDevice[]>([]);
+  const [autoInputMode, setAutoInputMode] = useState(true);
+  const [selectedAudioInputId, setSelectedAudioInputId] = useState<string>('');
+  const [selectedInputChannel, setSelectedInputChannel] = useState<'Input 1' | 'Input 2' | 'Stereo (1+2)'>('Input 1');
+  const [micLevel, setMicLevel] = useState(0);
   const [voiceOpen, setVoiceOpen] = useState(false);
-  const [voiceStatus, setVoiceStatus] = useState('Listening...');
-  const [voiceTurnDraft, setVoiceTurnDraft] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const speechRecRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const voiceCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const voiceAnimRef = useRef<number>(0);
-  const voiceAnalyserRef = useRef<AnalyserNode | null>(null);
-  const voiceAudioCtxRef = useRef<AudioContext | null>(null);
-  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micLevelRafRef = useRef<number>(0);
+  const shouldSpeakNextReplyRef = useRef<boolean>(false);
+
+  const selectedAudioInput = useMemo(
+    () => selectPreferredAudioInput(audioInputs, selectedAudioInputId, autoInputMode),
+    [audioInputs, selectedAudioInputId, autoInputMode]
+  );
+
+  const sessionVocabPrompt = useMemo(
+    () =>
+      buildSessionVocabularyPrompt({
+        songTitle: sessionSnapshot.title || sessionSnapshot.sessionName,
+        subject: sessionSnapshot.subject,
+        lyricsTexts: (sessionSnapshot.sheets || []).map((s) => s.lyricsText || ''),
+      }),
+    [sessionSnapshot]
+  );
+
+  const refreshAudioInputs = useCallback(async () => {
+    try {
+      const list = await listBrowserAudioInputs();
+      setAudioInputs(list);
+      if (autoInputMode && list[0]) {
+        setSelectedAudioInputId(list[0].deviceId);
+      }
+    } catch {}
+  }, [autoInputMode]);
+
+  useEffect(() => {
+    void refreshAudioInputs();
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
+    const onChange = () => {
+      void refreshAudioInputs();
+    };
+    navigator.mediaDevices.addEventListener('devicechange', onChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', onChange);
+    };
+  }, [refreshAudioInputs]);
 
   const refreshVoiceState = useCallback(async () => {
     try {
       const resp = await fetch('/api/voice/state');
       const data = await resp.json().catch(() => null);
       if (data && data.settings) {
+        const normalized = normalizeAiVoiceBehaviorSettings(data.settings);
         setVoiceState(data as AiVoiceSystemState);
-        setVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+        setVoiceSettings(normalized);
+        try {
+          window.localStorage.setItem('songwriter_ai_voice_settings', JSON.stringify(normalized));
+        } catch {}
       }
     } catch {}
   }, []);
@@ -277,6 +333,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       const nextLocal = normalizeAiVoiceBehaviorSettings({ ...voiceSettings, ...patch });
       setVoiceSettings(nextLocal);
       try {
+        window.localStorage.setItem('songwriter_ai_voice_settings', JSON.stringify(nextLocal));
+        window.dispatchEvent(new CustomEvent('songwriter-voice-settings-updated', { detail: nextLocal }));
+      } catch {}
+      try {
         const resp = await fetch('/api/voice/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -284,8 +344,13 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         });
         const data = await resp.json().catch(() => null);
         if (data && data.settings) {
+          const synced = normalizeAiVoiceBehaviorSettings(data.settings);
           setVoiceState(data as AiVoiceSystemState);
-          setVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+          setVoiceSettings(synced);
+          try {
+            window.localStorage.setItem('songwriter_ai_voice_settings', JSON.stringify(synced));
+            window.dispatchEvent(new CustomEvent('songwriter-voice-settings-updated', { detail: synced }));
+          } catch {}
         }
       } catch {}
     },
@@ -565,6 +630,9 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
     for (const file of Array.from(files)) {
       const id = `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const isImg = file.type.startsWith('image/');
+      const isAudio =
+        file.type.startsWith('audio/') ||
+        /\.(wav|mp3|flac|m4a|ogg|oga|opus|aac|webm)$/i.test(file.name);
       const isText = file.type.startsWith('text/') || /\.(txt|md|json|lrc|csv|srt)$/i.test(file.name);
       const safeName = sanitizeMediaFilename(file.name, isImg ? 'image.png' : 'attachment.bin');
       const relPath = isImg ? `Images/${safeName}` : `AI Data/attachments/${safeName}`;
@@ -586,6 +654,28 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           rd.readAsDataURL(file);
         });
         const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        let autoTranscriptBlock = '';
+        if (isAudio) {
+          setTranscribingAudio(true);
+          try {
+            const tx = await transcribeAudioBlob(file, {
+              filename: file.name,
+              sessionVocab: sessionVocabPrompt,
+              sessionId: sessionSnapshot.sessionId,
+              saveToSession: !temporaryChat,
+            });
+            if (tx.ok && tx.text) {
+              const formattedLines = tx.segments.length
+                ? tx.segments.map((s) => `[${formatShortTimestamp(s.start)}] ${s.text}`).join('\n')
+                : tx.text;
+              autoTranscriptBlock = `[Auto-Transcript — ${file.name}]\n${formattedLines}`;
+            }
+          } catch {
+            // Audio attachment still uploads cleanly even if offline STT is unavailable in Cloud Preview
+          } finally {
+            setTranscribingAudio(false);
+          }
+        }
         newAtts.push({
           id,
           name: file.name,
@@ -594,6 +684,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           base64,
           url: dataUrl,
           isImage: isImg,
+          textContent: autoTranscriptBlock || undefined,
           sizeBytes: file.size,
         });
 
@@ -747,7 +838,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
     };
   };
 
-  const sendMessage = async (overrideText?: string, opts?: { skipAutoSpeak?: boolean }): Promise<string> => {
+  const sendMessage = async (
+    overrideText?: string,
+    opts?: { skipAutoSpeak?: boolean; voiceCallMode?: boolean }
+  ): Promise<string> => {
     const text = (overrideText !== undefined ? overrideText : inputText).trim();
     if ((!text && pendingAttachments.length === 0) || sending) return '';
 
@@ -880,20 +974,31 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       });
       const resolvedModel = resolveOptimalAiModelForTask(taskHint, effectiveSettings);
 
+      const sessionMemoryPrompt = temporaryChat
+        ? ''
+        : formatSessionMemoryForPrompt(loadCloudSessionMemory(sessionSnapshot.sessionId));
+      const fullSnapshotText = [buildAiSessionSnapshotText(sessionSnapshot), sessionMemoryPrompt]
+        .filter(Boolean)
+        .join('\n\n');
+
       const resp = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
           history: historyForApi.map((m) => ({ role: m.role, content: m.content })),
-          sessionSnapshotText: buildAiSessionSnapshotText(sessionSnapshot),
+          sessionSnapshotText: fullSnapshotText,
           mentions: usedMentions,
           attachments: multimodalAtts,
           activeSlots: effectiveSettings,
           modelSettings: effectiveSettings,
           taskHint,
           model: resolvedModel,
+          voiceId: voiceSettings.voiceId,
           voicePersonality: voiceSettings.personalityInstructions,
+          paralinguisticRate: voiceSettings.paralinguisticRate,
+          customParalinguisticCues: voiceSettings.customParalinguisticCues,
+          voiceCallMode: Boolean(opts?.voiceCallMode),
           activeBot: activeBot
             ? {
                 name: activeBot.name,
@@ -911,6 +1016,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         data.assistantText ||
         data.error ||
         'Could not obtain a response from the AI service.';
+
+      if (!temporaryChat && text && assistantText) {
+        updateCloudSessionMemory(sessionSnapshot.sessionId, text, assistantText, false);
+      }
 
       // Execute any structured studio actions returned by the assistant / active bot
       const actions: AiStudioAction[] = Array.isArray(data.studioActions) ? data.studioActions : [];
@@ -953,11 +1062,14 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         executedActions: executedSummaries.length > 0 ? executedSummaries : undefined,
         attachments: generatedAtts.length > 0 ? generatedAtts : undefined,
       });
-      if (!opts?.skipAutoSpeak && voiceSettings.autoSpeakReplies && assistantText) {
+      const forceSpeakFromMic = shouldSpeakNextReplyRef.current;
+      shouldSpeakNextReplyRef.current = false;
+      if (!opts?.skipAutoSpeak && (voiceSettings.autoSpeakReplies || forceSpeakFromMic) && assistantText) {
         void speakReplyOut(assistantText);
       }
       return assistantText;
     } catch (err) {
+      shouldSpeakNextReplyRef.current = false;
       const errMsg = `AI request failed: ${err instanceof Error ? err.message : String(err)}`;
       pushAssistantMessage({
         id: `err_${Date.now().toString(36)}`,
@@ -973,6 +1085,11 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   const stopDictation = () => {
     setRecordingMic(false);
+    setMicLevel(0);
+    if (micLevelRafRef.current) {
+      cancelAnimationFrame(micLevelRafRef.current);
+      micLevelRafRef.current = 0;
+    }
     if (speechRecRef.current) {
       try { speechRecRef.current.stop(); } catch {}
       speechRecRef.current = null;
@@ -981,16 +1098,85 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       try { mediaRecorderRef.current.stop(); } catch {}
       mediaRecorderRef.current = null;
     }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      try { void micAudioCtxRef.current.close(); } catch {}
+      micAudioCtxRef.current = null;
+    }
   };
 
-  const handleMicToggle = () => {
+  const openPreferredMicStream = async (): Promise<MediaStream | null> => {
+    if (!navigator.mediaDevices?.getUserMedia) return null;
+    const prefId = selectedAudioInput?.deviceId;
+    try {
+      if (prefId && prefId !== 'default') {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: { exact: prefId },
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+      }
+    } catch {
+      // Fallback to default OS input if the previously preferred device disconnected
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      return null;
+    }
+  };
+
+  const startMicLevelMeter = (stream: MediaStream) => {
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      micAudioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!micAudioCtxRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / Math.max(1, data.length));
+        setMicLevel(Math.min(1, rms * 3.8));
+        micLevelRafRef.current = requestAnimationFrame(tick);
+      };
+      micLevelRafRef.current = requestAnimationFrame(tick);
+    } catch {}
+  };
+
+  const handleMicToggle = async () => {
     if (recordingMic) {
       stopDictation();
       return;
     }
     void speechQueueRef.current.stop();
     setSpeakingActive(false);
+    // Speaking into AI Workspace ALWAYS replies with both text & spoken audio in the selected voiceId
+    shouldSpeakNextReplyRef.current = true;
     setRecordingMic(true);
+
+    const stream = await openPreferredMicStream();
+    if (stream) {
+      micStreamRef.current = stream;
+      startMicLevelMeter(stream);
+      void refreshAudioInputs();
+    }
+
     const w = window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any };
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (SR) {
@@ -998,6 +1184,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         const rec = new SR();
         rec.lang = 'en-US';
         rec.interimResults = true;
+        rec.continuous = true;
         rec.onresult = (ev: any) => {
           const transcript = Array.from(ev.results || [])
             .map((r: any) => r[0]?.transcript || '')
@@ -1021,178 +1208,65 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
       } catch {}
     }
 
-    if (navigator.mediaDevices?.getUserMedia) {
-      navigator.mediaDevices
-        .getUserMedia({ audio: true })
-        .then((stream) => {
-          const mr = new MediaRecorder(stream);
-          mediaRecorderRef.current = mr;
-          const chunks: Blob[] = [];
-          mr.ondataavailable = (e) => {
-            if (e.data.size > 0) chunks.push(e.data);
-          };
-          mr.onstop = async () => {
-            stream.getTracks().forEach((t) => t.stop());
-            const blob = new Blob(chunks, { type: 'audio/webm' });
-            const dataUrl = await new Promise<string>((res) => {
-              const rd = new FileReader();
-              rd.onload = () => res(String(rd.result || ''));
-              rd.readAsDataURL(blob);
+    if (stream && typeof MediaRecorder !== 'undefined') {
+      try {
+        const mr = new MediaRecorder(stream);
+        mediaRecorderRef.current = mr;
+        const chunks: Blob[] = [];
+        mr.ondataavailable = (e) => {
+          if (e.data.size > 0) chunks.push(e.data);
+        };
+        mr.onstop = async () => {
+          const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+          if (blob.size <= 0) return;
+          setTranscribingAudio(true);
+          try {
+            const tx = await transcribeAudioBlob(blob, {
+              filename: 'mic_dictation.webm',
+              sessionVocab: sessionVocabPrompt,
+              sessionId: sessionSnapshot.sessionId,
+              saveToSession: false,
             });
-            const b64 = dataUrl.split(',')[1] || '';
-            const r = await fetch('/api/ai/stt', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                audioBase64: b64,
-                mimeType: 'audio/webm',
-                dictationRefinement: voiceSettings.dictationRefinement,
-              }),
-            });
-            const d = await r.json().catch(() => ({}));
-            if (d.ok && d.text) {
+            if (tx.ok && tx.text) {
               const textOut = voiceSettings.dictationRefinement
-                ? refineDictatedTextClient(d.text)
-                : d.text;
+                ? refineDictatedTextClient(tx.text)
+                : tx.text;
               setInputText((prev) => `${prev} ${textOut}`.trim());
             }
-          };
-          mr.start();
-        })
-        .catch(() => stopDictation());
+          } finally {
+            setTranscribingAudio(false);
+          }
+        };
+        mr.start();
+      } catch {
+        stopDictation();
+      }
     } else {
       stopDictation();
     }
   };
 
-  useEffect(() => {
-    if (!voiceOpen) return;
-    let alive = true;
-    const draw = () => {
-      if (!alive || !voiceCanvasRef.current) return;
-      const canvas = voiceCanvasRef.current;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        const bars = 26;
-        const bw = Math.floor((canvas.width - 32) / bars);
-        const t = Date.now() * 0.005;
-        let lvl = voiceStatus.startsWith('Speaking') ? 0.65 : 0.4;
-        if (voiceAnalyserRef.current) {
-          const arr = new Uint8Array(voiceAnalyserRef.current.frequencyBinCount);
-          voiceAnalyserRef.current.getByteFrequencyData(arr);
-          const avg = arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
-          lvl = Math.max(0.2, Math.min(1, avg / 90));
-        }
-        ctx.fillStyle = '#e4e4e7';
-        for (let i = 0; i < bars; i++) {
-          const amp = (0.3 + 0.7 * Math.abs(Math.sin(t + i * 0.45))) * lvl * (canvas.height * 0.76);
-          const bh = Math.max(6, amp);
-          ctx.fillRect(16 + i * bw + 2, (canvas.height - bh) / 2, Math.max(3, bw - 4), bh);
-        }
-      }
-      voiceAnimRef.current = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => {
-      alive = false;
-      cancelAnimationFrame(voiceAnimRef.current);
-    };
-  }, [voiceOpen, voiceStatus]);
-
   const speakReplyOut = async (replyText: string) => {
     setSpeakingActive(true);
-    setVoiceStatus(`Speaking via ${voiceSettings.voiceId}...`);
     try {
-      await speechQueueRef.current.speakStreaming(replyText, voiceSettings, (info) => {
-        if (info.phase === 'synthesizing') {
-          setVoiceStatus(`Synthesizing ${info.voiceId || voiceSettings.voiceId} (${info.sentenceIndex + 1}/${info.total})...`);
-        } else if (info.phase === 'speaking') {
-          setVoiceStatus(
-            `Speaking ${info.voiceId || voiceSettings.voiceId} (${info.sentenceIndex + 1}/${info.total}, ${info.engine || 'Kokoro-82M'})...`
-          );
-        } else if (info.phase === 'error' && info.error) {
-          setVoiceStatus(info.error);
-        }
-      });
-    } catch (err) {
-      setVoiceStatus(err instanceof Error ? err.message : String(err));
+      await speechQueueRef.current.speakStreaming(replyText, voiceSettings);
+    } catch {
+      // Errors surfaced inline during explicit tests or voice overlay
     } finally {
       setSpeakingActive(false);
     }
   };
 
-  const handleVoiceTurn = async (spokenText: string) => {
-    const clean = voiceSettings.dictationRefinement
-      ? refineDictatedTextClient(spokenText.trim())
-      : spokenText.trim();
-    if (!clean) return;
-    await speechQueueRef.current.stop();
-    setSpeakingActive(false);
-    setVoiceStatus(`Thinking on "${clean}"...`);
-    const reply = await sendMessage(clean, { skipAutoSpeak: true });
-    if (reply) await speakReplyOut(reply);
-    setVoiceStatus('Listening...');
-  };
-
   const handleStartVoice = () => {
+    stopDictation();
     void speechQueueRef.current.stop();
+    setSpeakingActive(false);
     setVoiceOpen(true);
-    setVoiceStatus('Listening...');
-    if (navigator.mediaDevices?.getUserMedia) {
-      navigator.mediaDevices
-        .getUserMedia({ audio: true })
-        .then((stream) => {
-          voiceStreamRef.current = stream;
-          const AC = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AC) {
-            const ac = new AC();
-            const src = ac.createMediaStreamSource(stream);
-            const an = ac.createAnalyser();
-            an.fftSize = 64;
-            src.connect(an);
-            voiceAudioCtxRef.current = ac;
-            voiceAnalyserRef.current = an;
-          }
-        })
-        .catch(() => {});
-    }
-    const w = window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any };
-    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (SR) {
-      try {
-        const rec = new SR();
-        rec.lang = 'en-US';
-        rec.onresult = (ev: any) => {
-          const transcript = Array.from(ev.results || [])
-            .map((r: any) => r[0]?.transcript || '')
-            .join(' ')
-            .trim();
-          if (transcript) void handleVoiceTurn(transcript);
-        };
-        speechRecRef.current = rec;
-        rec.start();
-      } catch {}
-    }
   };
 
   const handleStopVoice = () => {
     setVoiceOpen(false);
     setSpeakingActive(false);
-    cancelAnimationFrame(voiceAnimRef.current);
-    if (speechRecRef.current) {
-      try { speechRecRef.current.stop(); } catch {}
-      speechRecRef.current = null;
-    }
-    if (voiceStreamRef.current) {
-      voiceStreamRef.current.getTracks().forEach((t) => t.stop());
-      voiceStreamRef.current = null;
-    }
-    if (voiceAudioCtxRef.current) {
-      try { voiceAudioCtxRef.current.close(); } catch {}
-      voiceAudioCtxRef.current = null;
-      voiceAnalyserRef.current = null;
-    }
     void speechQueueRef.current.stop();
   };
 
@@ -1322,6 +1396,59 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               Cloud Preview uses Gemini fallback. Offline <code className="text-zinc-400">stable-diffusion.cpp</code> (FLUX.2 [klein] 4B / FLUX.3 Klein) runs free &amp; unlimited in <code className="text-zinc-400">windows_app/</code>.
             </div>
           </div>
+          <div className="border-t border-zinc-800 mt-1 pt-1.5 px-2 pb-1 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Microphone Input</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoInputMode((v) => !v);
+                  void refreshAudioInputs();
+                }}
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                  autoInputMode
+                    ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                    : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                }`}
+                title="Auto-detects Apollo Twin USB first, then pro interfaces, USB mics, and built-in mic"
+              >
+                Auto {autoInputMode ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <select
+              value={selectedAudioInput?.deviceId || ''}
+              onChange={(e) => {
+                setAutoInputMode(false);
+                setSelectedAudioInputId(e.target.value);
+              }}
+              aria-label="Microphone or audio interface"
+              className="w-full bg-[#101013] border border-zinc-700 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+            >
+              {audioInputs.length === 0 ? (
+                <option value="">Default System Mic (auto)</option>
+              ) : (
+                audioInputs.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.isApollo ? `★ ${d.label}` : d.label}
+                  </option>
+                ))
+              )}
+            </select>
+            {selectedAudioInput?.isProInterface && (
+              <select
+                value={selectedInputChannel}
+                onChange={(e) => setSelectedInputChannel(e.target.value as 'Input 1' | 'Input 2' | 'Stereo (1+2)')}
+                aria-label="Audio interface input channel"
+                className="w-full bg-[#101013] border border-zinc-700 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+              >
+                {selectedAudioInput.channels.map((ch) => (
+                  <option key={ch} value={ch}>
+                    {ch}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
       )}
 
@@ -1365,6 +1492,49 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           >
             Cancel
           </button>
+        </div>
+      )}
+
+      {(recordingMic || transcribingAudio) && (
+        <div
+          className="mb-2 px-3 py-1.5 rounded-lg border border-zinc-700 bg-[#18181c] flex items-center justify-between gap-3 text-xs text-zinc-200"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                recordingMic ? 'bg-red-500 animate-pulse' : 'bg-amber-400 animate-pulse'
+              }`}
+            />
+            <span className="truncate font-medium">
+              {transcribingAudio
+                ? 'Transcribing audio...'
+                : `Listening · ${selectedAudioInput?.label || 'Default Mic'}${
+                    selectedAudioInput?.isProInterface ? ` (${selectedInputChannel})` : ''
+                  }`}
+            </span>
+          </div>
+          {recordingMic && (
+            <div className="flex items-center gap-2 shrink-0">
+              <div
+                className="w-20 h-1.5 rounded-full bg-zinc-800 overflow-hidden"
+                aria-label="Live microphone input level"
+              >
+                <div
+                  className="h-full bg-emerald-400 transition-[width] duration-75"
+                  style={{ width: `${Math.round(micLevel * 100)}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={stopDictation}
+                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-red-900/70 border border-zinc-600 text-[11px] font-semibold text-zinc-100 cursor-pointer"
+              >
+                Stop
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1482,16 +1652,17 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
           <button
             type="button"
-            onClick={handleMicToggle}
+            onClick={() => void handleMicToggle()}
+            title="Dictate"
             aria-label="Microphone dictation"
-            title="Dictate speech"
+            aria-pressed={recordingMic}
             className={`w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer ${
               recordingMic
                 ? 'bg-red-950/70 border border-red-500 text-red-300'
                 : 'text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100'
             }`}
           >
-            <Mic className="w-4 h-4" />
+            {recordingMic ? <Square className="w-3.5 h-3.5 fill-current" /> : <Mic className="w-4 h-4" />}
           </button>
 
           {/* White Start Voice button directly to the right of Mic */}
@@ -1579,6 +1750,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             <button
               type="button"
               onClick={handleNewChat}
+              title="Start a new chat"
               className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl bg-[#202024]/80 hover:bg-[#27272c] border border-zinc-700/70 text-xs font-medium text-zinc-100 cursor-pointer"
             >
               <Plus className="w-4 h-4 text-zinc-200" />
@@ -1591,6 +1763,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setLibraryModalOpen(true)}
+              title="Open session images and media library"
               className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-[#202024] text-xs text-zinc-300 hover:text-zinc-100 cursor-pointer"
             >
               <ImageIcon className="w-4 h-4 text-zinc-400" />
@@ -1634,6 +1807,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={openCreateBotModal}
+                    title="Create a custom session bot"
                     className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#202024] text-xs text-zinc-300 hover:text-zinc-100 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5 text-zinc-400" />
@@ -1715,6 +1889,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setActiveProjectId(null)}
+                    title="Show all chats in this session"
                     className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer ${
                       activeProjectId === null
                         ? 'text-zinc-100 bg-[#202024]/60'
@@ -1866,7 +2041,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               </button>
             )}
             <span className="text-xs font-semibold text-zinc-200 truncate">
-              {temporaryChat ? 'Temporary Chat' : activeThread?.title || 'AI Workspace'}
+              {temporaryChat ? 'AI Workspace' : activeThread?.title || 'AI Workspace'}
             </span>
           </div>
 
@@ -1906,36 +2081,58 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
             <button
               type="button"
+              id="btnAiTempToggle"
               onClick={() => {
                 setTemporaryChat((v) => {
                   const next = !v;
-                  if (next) setTempMessages([]);
+                  setTempMessages([]);
                   return next;
                 });
               }}
-              aria-label="Temporary Chat"
+              aria-label={temporaryChat ? 'Turn off temporary chat' : 'Temporary chat'}
               aria-pressed={temporaryChat}
-              title="Private / Temporary Chat (RAM only — never written to AI Data\\, Recents, Search, or Library)"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer ${
+              title={temporaryChat ? 'Turn off temporary chat' : 'Temporary chat'}
+              data-temp-chat-state={temporaryChat ? 'on' : 'off'}
+              className={`p-1.5 rounded-md inline-flex items-center justify-center hover:bg-[#141417] cursor-pointer ${
                 temporaryChat
-                  ? 'bg-zinc-800 border-zinc-300 text-zinc-50'
-                  : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-[#141417]'
+                  ? 'text-zinc-50 hover:text-zinc-100'
+                  : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeDasharray="3 2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              </svg>
-              <span>Private</span>
+              {temporaryChat ? (
+                <svg
+                  data-icon="temp-chat-on"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path d="M7.3 4.8C7.5 3.8 8.3 3.2 9.3 3.2h5.4c1 0 1.8.6 2 1.6l.8 4.2c1.4.3 2.7.9 3.6 1.6.5.4.3 1.1-.3 1.1-.4 0-.9-.1-1.3-.2-2-.5-4.7-.8-7.5-.8s-5.5.3-7.5.8c-.4.1-.9.2-1.3.2-.6 0-.8-.7-.3-1.1.9-.7 2.2-1.3 3.6-1.6l.8-4.2Z" />
+                  <circle cx="8" cy="16.7" r="3.1" />
+                  <circle cx="16" cy="16.7" r="3.1" />
+                  <rect x="10.5" y="15.8" width="3" height="1.8" rx="0.9" />
+                </svg>
+              ) : (
+                <svg
+                  data-icon="temp-chat-off"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M7.4 9.5l.8-4.5a1.6 1.6 0 0 1 1.6-1.3h4.4a1.6 1.6 0 0 1 1.6 1.3l.8 4.5" />
+                  <path d="M3.6 11.1c2.4-1.2 5.3-1.8 8.4-1.8s6 .6 8.4 1.8" />
+                  <circle cx="8" cy="16.7" r="3.1" />
+                  <circle cx="16" cy="16.7" r="3.1" />
+                  <path d="M11.1 16.7h1.8" />
+                </svg>
+              )}
             </button>
 
             <button
@@ -1957,6 +2154,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                     setSettingsSectionTab('voice');
                     setModelsModalOpen(true);
                   }}
+                  title="Configure voice, speed, personality, and custom voices"
                   className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
                 >
                   <AudioWaveform className="w-3.5 h-3.5 text-zinc-300" />
@@ -1972,6 +2170,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                     setSettingsSectionTab('models');
                     setModelsModalOpen(true);
                   }}
+                  title="Configure per-task AI model routing"
                   className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
                 >
                   <Sliders className="w-3.5 h-3.5 text-zinc-300" />
@@ -1985,18 +2184,17 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           </div>
         </div>
 
-        {temporaryChat && (
-          <div className="bg-[#18181b] border-y border-zinc-700 px-4 py-1.5 text-xs text-zinc-200 text-center shrink-0">
-            Temporary Chat — Messages exist strictly in RAM and will NOT be saved to this session&apos;s AI Data\, Recents, Search, or Library.
-          </div>
-        )}
-
         {/* Grok-style centered empty state OR scrollable chat transcript */}
         {isCenteredEmpty ? (
           <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center px-6 pt-8 pb-16">
-            <h2 className="mt-auto text-2xl font-semibold text-zinc-100 tracking-tight mb-6 text-center">
-              {temporaryChat ? 'Private chat' : activeBot ? activeBot.name : "What's on the agenda today?"}
+            <h2 className={`mt-auto text-2xl font-semibold text-zinc-100 tracking-tight text-center ${temporaryChat ? 'mb-2' : 'mb-6'}`}>
+              {temporaryChat ? 'Temporary chat' : activeBot ? activeBot.name : "What's on the agenda today?"}
             </h2>
+            {temporaryChat && (
+              <p className="text-xs text-zinc-400 text-center max-w-md mb-6">
+                This chat won&apos;t appear in history, Recents, or Library. Messages exist only in RAM until you turn it off.
+              </p>
+            )}
 
             {renderComposer(true)}
 
@@ -2008,6 +2206,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('/imagine ');
                   composerRef.current?.focus();
                 }}
+                title="Insert /imagine prompt for image generation"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <ImageIcon className="w-4 h-4 text-zinc-400" />
@@ -2019,6 +2218,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('Add a Lead Vocal track in Studio DAW with EQ3 7-Band and Dyn3 Compressor/Limiter inserted.');
                   composerRef.current?.focus();
                 }}
+                title="Fill a Studio DAW editing prompt"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <Sliders className="w-4 h-4 text-zinc-400" />
@@ -2030,6 +2230,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('Write or polish lyrics on Sheet 1 matching our current BPM, key, and vibe.');
                   composerRef.current?.focus();
                 }}
+                title="Fill a lyrics writing or editing prompt"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <Pencil className="w-4 h-4 text-zinc-400" />
@@ -2155,52 +2356,25 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         )}
       </div>
 
-      {/* Live Hands-Free Voice Conversation Overlay */}
-      {voiceOpen && (
-        <div className="absolute inset-0 z-50 bg-[#0e0e10]/95 flex items-center justify-center p-6">
-          <div className="w-full max-w-md bg-[#141417] border border-zinc-700 rounded-2xl p-6 flex flex-col items-center gap-4">
-            <canvas ref={voiceCanvasRef} width={320} height={110} className="w-full" />
-            <div className="text-xs font-medium text-zinc-200 text-center">{voiceStatus}</div>
-            <div className="w-full flex gap-2">
-              <input
-                type="text"
-                value={voiceTurnDraft}
-                onChange={(e) => setVoiceTurnDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && voiceTurnDraft.trim()) {
-                    const t = voiceTurnDraft;
-                    setVoiceTurnDraft('');
-                    void handleVoiceTurn(t);
-                  }
-                }}
-                placeholder="Or type a voice turn..."
-                className="flex-1 bg-[#0e0e10] border border-zinc-700 rounded px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  if (voiceTurnDraft.trim()) {
-                    const t = voiceTurnDraft;
-                    setVoiceTurnDraft('');
-                    void handleVoiceTurn(t);
-                  }
-                }}
-                className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-100 cursor-pointer"
-              >
-                Speak
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={handleStopVoice}
-              className="inline-flex items-center gap-2 px-5 py-2 rounded-full bg-[#e4e4e7] text-[#09090b] text-xs font-bold cursor-pointer"
-            >
-              <Square className="w-3.5 h-3.5" />
-              <span>Stop Voice</span>
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Live Hands-Free Phone-Call Voice Conversation Overlay */}
+      <LiveVoiceCallOverlay
+        open={voiceOpen}
+        onClose={handleStopVoice}
+        voiceSettings={voiceSettings}
+        selectedAudioInput={selectedAudioInput}
+        selectedInputChannel={selectedInputChannel}
+        sessionVocabPrompt={sessionVocabPrompt}
+        sessionId={sessionSnapshot.sessionId}
+        contextLabel={activeBot ? `${activeBot.name} · Voice Call` : 'AI Workspace · Voice Call'}
+        speechQueue={speechQueueRef.current}
+        onSubmitVoiceTurn={(spoken) => sendMessage(spoken, { skipAutoSpeak: true, voiceCallMode: true })}
+        onSpeakingChange={setSpeakingActive}
+        onOpenVoiceSettings={() => {
+          setVoiceOpen(false);
+          setSettingsSectionTab('voice');
+          setModelsModalOpen(true);
+        }}
+      />
 
       {/* Session Library Gallery Modal */}
       {libraryModalOpen && (
@@ -2409,6 +2583,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setSettingsSectionTab('voice')}
+                    title="Open Voice settings"
                     className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                       settingsSectionTab === 'voice'
                         ? 'bg-[#202024] text-zinc-100'
@@ -2420,6 +2595,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setSettingsSectionTab('models')}
+                    title="Open AI Models routing settings"
                     className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                       settingsSectionTab === 'models'
                         ? 'bg-[#202024] text-zinc-100'
@@ -2435,12 +2611,15 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onUpdateModelSettings({ ...DEFAULT_AI_SESSION_MODEL_SETTINGS })}
+                    title="Reset all model slots to Auto"
                     className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
                   >Reset to Default</button>
                 )}
                 <button
                   type="button"
                   onClick={() => setModelsModalOpen(false)}
+                  title="Close settings"
+                  aria-label="Close settings"
                   className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
                 >
                   <X className="w-4 h-4" />

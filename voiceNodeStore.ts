@@ -2,11 +2,21 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import {
+  CustomParalinguisticCue,
+  DEFAULT_PARALINGUISTIC_RATE,
+  SUPPORTED_PARALINGUISTIC_TAG_STRINGS,
+  clampParalinguisticRate,
+  normalizeCustomParalinguisticCues,
+} from './src/paralinguisticCues';
+
 export interface NodeVoiceBehaviorSettings {
   voiceId: string;
   enginePreference: 'auto' | 'chatterbox_nano' | 'kokoro_q8' | 'kokoro_fp32';
   speed: number;
   expressiveness: number;
+  paralinguisticRate: number;
+  customParalinguisticCues: CustomParalinguisticCue[];
   volume: number;
   personalityPreset: string;
   personalityInstructions: string;
@@ -18,8 +28,10 @@ export interface NodeVoiceBehaviorSettings {
 export const DEFAULT_NODE_VOICE_SETTINGS: NodeVoiceBehaviorSettings = {
   voiceId: 'af_heart',
   enginePreference: 'auto',
-  speed: 1.0,
+  speed: 1.25,
   expressiveness: 0.8,
+  paralinguisticRate: DEFAULT_PARALINGUISTIC_RATE,
+  customParalinguisticCues: [],
   volume: 1.0,
   personalityPreset: 'natural',
   personalityInstructions: 'Speak naturally, warmly, and conversationally with clear pacing.',
@@ -53,17 +65,7 @@ export const CHATTERBOX_VOICES_CATALOG = [
   },
 ];
 
-export const SUPPORTED_PARALINGUISTIC_TAGS = [
-  '[laugh]',
-  '[chuckle]',
-  '[sigh]',
-  '[gasp]',
-  '[cough]',
-  '[clear throat]',
-  '[groan]',
-  '[sniff]',
-  '[shush]',
-];
+export const SUPPORTED_PARALINGUISTIC_TAGS = [...SUPPORTED_PARALINGUISTIC_TAG_STRINGS];
 
 export function sanitizeVoiceName(raw: string, fallback = 'Custom Voice'): string {
   const cleaned = String(raw || '')
@@ -272,8 +274,10 @@ export class LocalNodeVoiceStore {
         }
       } catch {}
     }
-    cfg.speed = Math.max(0.5, Math.min(2.0, Number(cfg.speed) || 1.0));
+    cfg.speed = Math.max(0.5, Math.min(2.0, Number(cfg.speed) || 1.25));
     cfg.expressiveness = Math.max(0.4, Math.min(1.2, Number(cfg.expressiveness) || 0.8));
+    cfg.paralinguisticRate = clampParalinguisticRate(cfg.paralinguisticRate, DEFAULT_PARALINGUISTIC_RATE);
+    cfg.customParalinguisticCues = normalizeCustomParalinguisticCues(cfg.customParalinguisticCues);
     cfg.volume = Math.max(0.0, Math.min(1.5, Number(cfg.volume ?? 1.0)));
     cfg.cpuThreads = cfg.cpuThreads === 4 || cfg.cpuThreads === 6 || cfg.cpuThreads === 8 ? cfg.cpuThreads : 6;
     cfg.dictationRefinement = Boolean(cfg.dictationRefinement);
@@ -346,7 +350,7 @@ export class LocalNodeVoiceStore {
       isCustom: true,
       sourceType: opts.sourceType === 'recorded' ? 'recorded' : 'imported',
       permissionConfirmed: true,
-      speed: Math.max(0.5, Math.min(2.0, Number(opts.speed) || 1.0)),
+      speed: Math.max(0.5, Math.min(2.0, Number(opts.speed) || 1.25)),
       expressiveness: Math.max(0.4, Math.min(1.2, Number(opts.expressiveness) || 0.8)),
       volume: Math.max(0.0, Math.min(1.5, Number(opts.volume ?? 1.0))),
       validation,
@@ -379,7 +383,7 @@ export class LocalNodeVoiceStore {
     if (typeof patch.name === 'string' && patch.name.trim()) {
       profile.name = sanitizeVoiceName(patch.name, profile.name);
     }
-    if (patch.speed !== undefined) profile.speed = Math.max(0.5, Math.min(2.0, Number(patch.speed) || 1.0));
+    if (patch.speed !== undefined) profile.speed = Math.max(0.5, Math.min(2.0, Number(patch.speed) || 1.25));
     if (patch.expressiveness !== undefined) profile.expressiveness = Math.max(0.4, Math.min(1.2, Number(patch.expressiveness) || 0.8));
     if (patch.volume !== undefined) profile.volume = Math.max(0.0, Math.min(1.5, Number(patch.volume ?? 1.0)));
     profile.updatedAt = new Date().toISOString();

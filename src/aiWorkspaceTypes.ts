@@ -298,6 +298,18 @@ export interface AiSessionSnapshotInput {
   };
   audioReferences: Array<{ id: string; name: string; vibeSummary: string; estimatedBpm?: number | null; estimatedKey?: string; lyricsText?: string }>;
   imageReferences: Array<{ id: string; name: string; description: string; vibeSummary: string }>;
+  activeLyricists?: Array<{
+    id?: string;
+    name: string;
+    personality?: string;
+    voiceProfile?: string;
+    referenceLyrics?: Array<{ title?: string; text?: string }>;
+    audioFiles?: Array<{ title?: string; fileName?: string; durationSec?: number | null; transcript?: string; vibeSummary?: string; notes?: string }>;
+    imageFiles?: Array<{ title?: string; fileName?: string; note?: string; vibeSummary?: string; ocrText?: string }>;
+    videoFiles?: Array<{ title?: string; fileName?: string; durationSec?: number | null; hasAudio?: boolean; transcript?: string; note?: string; vibeSummary?: string }>;
+    hasProfilePicture?: boolean;
+    profilePictureVibe?: string;
+  }>;
   availablePlugins?: Array<{ id: string; name: string; category: string; format: string }>;
   dawSession?: {
     sampleRate?: number;
@@ -412,6 +424,49 @@ export function buildAiSessionSnapshotText(snap: AiSessionSnapshotInput): string
       lines.push(`  - ${ir.name}: desc=${ir.description || ir.vibeSummary || 'n/a'}`);
     }
   }
+  if (snap.activeLyricists && snap.activeLyricists.length > 0) {
+    lines.push(
+      `ACTIVE LYRICIST PROFILES (${snap.activeLyricists.length} — synthesize identity, personality, appearance, voice, mood, tempo, tastes, and style):`
+    );
+    for (let i = 0; i < snap.activeLyricists.length; i++) {
+      const l = snap.activeLyricists[i];
+      lines.push(`  [${i + 1}] Lyricist: ${l.name}`);
+      if (l.personality?.trim()) lines.push(`      Personality (full): ${l.personality.trim()}`);
+      if (l.hasProfilePicture) {
+        lines.push(`      Profile Picture: uploaded${l.profilePictureVibe ? ` (${l.profilePictureVibe})` : ''}`);
+      }
+      if (l.referenceLyrics && l.referenceLyrics.length > 0) {
+        lines.push(`      Reference Lyrics (${l.referenceLyrics.length}):`);
+        for (const r of l.referenceLyrics) {
+          lines.push(`        * ${r.title || 'Ref'}: ${(r.text || '').trim().slice(0, 1200)}`);
+        }
+      }
+      if (l.audioFiles && l.audioFiles.length > 0) {
+        lines.push(`      Audio Files (${l.audioFiles.length}):`);
+        for (const a of l.audioFiles) {
+          lines.push(
+            `        * ${a.title || a.fileName || 'Audio'}${a.vibeSummary ? ` | Vibe: ${a.vibeSummary}` : ''}${a.notes ? ` | Notes: ${a.notes}` : ''}${a.transcript ? ` | Transcript: ${a.transcript.slice(0, 1200)}` : ''}`
+          );
+        }
+      }
+      if (l.imageFiles && l.imageFiles.length > 0) {
+        lines.push(`      Images (${l.imageFiles.length}):`);
+        for (const im of l.imageFiles) {
+          lines.push(
+            `        * ${im.title || im.fileName || 'Image'}${im.note ? ` | Note: ${im.note}` : ''}${im.vibeSummary ? ` | Vibe: ${im.vibeSummary}` : ''}`
+          );
+        }
+      }
+      if (l.videoFiles && l.videoFiles.length > 0) {
+        lines.push(`      Videos (${l.videoFiles.length}):`);
+        for (const v of l.videoFiles) {
+          lines.push(
+            `        * ${v.title || v.fileName || 'Video'}${v.hasAudio === false ? ' [Silent]' : ''}${v.note ? ` | Note: ${v.note}` : ''}${v.transcript ? ` | Transcript: ${v.transcript.slice(0, 1200)}` : ''}`
+          );
+        }
+      }
+    }
+  }
   const tracks = snap.dawSession?.tracks || [];
   if (tracks.length > 0) {
     lines.push(`STUDIO DAW (${snap.dawSession?.sampleRate || 48000}Hz/${snap.dawSession?.bitDepth || 24}-bit, ${tracks.length} tracks):`);
@@ -496,6 +551,14 @@ export interface AiVoiceBehaviorSettings {
   enginePreference: AiVoiceEnginePreference;
   speed: number;
   expressiveness: number;
+  paralinguisticRate: number;
+  customParalinguisticCues: Array<{
+    id: string;
+    tag: string;
+    style: string;
+    triggers: string[];
+    description?: string;
+  }>;
   volume: number;
   personalityPreset: string;
   personalityInstructions: string;
@@ -570,8 +633,10 @@ export const VOICE_PERSONALITY_PRESETS: Array<{ id: string; label: string; instr
 export const DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS: AiVoiceBehaviorSettings = {
   voiceId: 'af_heart',
   enginePreference: 'auto',
-  speed: 1.0,
+  speed: 1.25,
   expressiveness: 0.8,
+  paralinguisticRate: 45,
+  customParalinguisticCues: [],
   volume: 1.0,
   personalityPreset: 'natural',
   personalityInstructions: VOICE_PERSONALITY_PRESETS[0].instructions,
@@ -593,13 +658,36 @@ export function normalizeAiVoiceBehaviorSettings(
       : d.enginePreference;
   const spdNum = Number(raw?.speed);
   const expNum = Number(raw?.expressiveness);
+  const paraNum = Number(raw?.paralinguisticRate);
   const volNum = Number(raw?.volume);
   const threads = raw?.cpuThreads === 4 || raw?.cpuThreads === 6 || raw?.cpuThreads === 8 ? raw.cpuThreads : d.cpuThreads;
+  const rawCustom = Array.isArray(raw?.customParalinguisticCues) ? raw!.customParalinguisticCues : [];
+  const customParalinguisticCues = rawCustom
+    .filter((c) => c && typeof c === 'object' && typeof c.tag === 'string' && c.tag.trim())
+    .slice(0, 40)
+    .map((c) => {
+      const cleanTag = String(c.tag)
+        .trim()
+        .replace(/^\[+|\]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+      return {
+        id: String(c.id || `custom_${cleanTag.replace(/[^a-z0-9]+/g, '_')}`).slice(0, 48),
+        tag: `[${cleanTag}]`,
+        style: String(c.style || 'chuckle'),
+        triggers: Array.isArray(c.triggers)
+          ? c.triggers.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean).slice(0, 12)
+          : [],
+        ...(c.description ? { description: String(c.description).trim().slice(0, 140) } : {}),
+      };
+    });
   return {
     voiceId: typeof raw?.voiceId === 'string' && raw.voiceId.trim() ? raw.voiceId.trim() : d.voiceId,
     enginePreference: eng,
     speed: Number.isFinite(spdNum) ? Math.max(0.5, Math.min(2.0, spdNum)) : d.speed,
     expressiveness: Number.isFinite(expNum) ? Math.max(0.4, Math.min(1.2, expNum)) : d.expressiveness,
+    paralinguisticRate: Number.isFinite(paraNum) ? Math.max(0, Math.min(100, Math.round(paraNum))) : d.paralinguisticRate,
+    customParalinguisticCues,
     volume: Number.isFinite(volNum) ? Math.max(0.0, Math.min(1.5, volNum)) : d.volume,
     personalityPreset:
       typeof raw?.personalityPreset === 'string' && raw.personalityPreset.trim()

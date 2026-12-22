@@ -12,6 +12,11 @@ import {
   splitTextIntoSentencesNode,
 } from './voiceNodeStore';
 import { kokoroNodeEngine } from './kokoroNodeEngine';
+import {
+  buildParalinguisticPromptInstruction,
+  clampParalinguisticRate,
+  normalizeCustomParalinguisticCues,
+} from './src/paralinguisticCues';
 
 const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
 function getPrimaryGeminiModel(): string {
@@ -376,7 +381,9 @@ export function buildCompatibleModelRequest(
     delete baseCfg.thinkingConfig;
   } else if (baseCfg.thinkingConfig) {
     const requestedLevel = baseCfg.thinkingConfig?.thinkingLevel;
-    if (/flash-lite/i.test(cleanModel) && !isGemini4 && !isGemini5Plus) {
+    if (/helium/i.test(cleanModel)) {
+      baseCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
+    } else if (/flash-lite/i.test(cleanModel) && !isGemini4 && !isGemini5Plus) {
       baseCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
     } else if (isGemini4) {
       let nextLevel = requestedLevel || ThinkingLevel.LOW;
@@ -1508,19 +1515,52 @@ export function createApiApp(options?: {
       const endWords = lastLine.match(/[A-Za-z']+/g) || [];
       const anchorWord = (endWords[endWords.length - 1] || '').replace(/^'+|'+$/g, '');
 
-      const lyricistBlock = lyricists.length
+      const lyricistMultimodalPrompt = String(body.lyricistMultimodalPrompt || '').trim();
+      const lyricistInlinePartsRaw: Array<Record<string, any>> = Array.isArray(body.lyricistInlineParts)
+        ? body.lyricistInlineParts
+        : [];
+
+      const lyricistBlock = lyricistMultimodalPrompt
+        ? lyricistMultimodalPrompt
+        : lyricists.length
         ? lyricists
             .map((l, idx) => {
               const refs = Array.isArray(l.referenceLyrics) ? l.referenceLyrics : [];
               const refStr = refs
-                .slice(0, 6)
-                .map((r: Record<string, any>) => `[${r.title || 'Ref'}]\n${String(r.text || '').slice(0, 500)}`)
+                .map((r: Record<string, any>) => `[${r.title || 'Ref'}]\n${String(r.text || '')}`)
                 .join('\n\n');
+              const audios = Array.isArray(l.audioFiles) ? l.audioFiles : [];
+              const audioStr = audios
+                .map(
+                  (a: Record<string, any>) =>
+                    `  - ${a.title || a.fileName || 'Audio'}${a.vibeSummary ? ` | Vibe: ${a.vibeSummary}` : ''}${a.notes ? ` | Notes: ${a.notes}` : ''}${a.transcript ? ` | Transcript: ${a.transcript}` : ''}`
+                )
+                .join('\n');
+              const imgs = Array.isArray(l.imageFiles) ? l.imageFiles : [];
+              const imgStr = imgs
+                .map(
+                  (im: Record<string, any>) =>
+                    `  - ${im.title || im.fileName || 'Image'}${im.note ? ` | Note: ${im.note}` : ''}${im.vibeSummary ? ` | Vibe: ${im.vibeSummary}` : ''}`
+                )
+                .join('\n');
+              const vids = Array.isArray(l.videoFiles) ? l.videoFiles : [];
+              const vidStr = vids
+                .map(
+                  (v: Record<string, any>) =>
+                    `  - ${v.title || v.fileName || 'Video'}${v.note ? ` | Note: ${v.note}` : ''}${v.transcript ? ` | Transcript: ${v.transcript}` : ''}`
+                )
+                .join('\n');
               return [
                 `--- Active Lyricist ${idx + 1} of ${lyricists.length}: ${l.name || 'Lyricist'} ---`,
-                l.personality ? `MANDATORY PERSONALITY & RULES: ${l.personality}` : '',
-                l.voiceProfile ? `Voice Profile: ${l.voiceProfile}` : '',
-                refStr ? `Style & Song Influence References:\n${refStr}` : '',
+                l.personality ? `MANDATORY PERSONALITY & RULES (FULL): ${l.personality}` : '',
+                l.hasProfilePicture
+                  ? `Profile Picture: uploaded${l.profilePictureVibe ? ` (${l.profilePictureVibe})` : ''}`
+                  : '',
+                refStr ? `Reference Lyrics:\n${refStr}` : '',
+                audioStr ? `Audio Files:\n${audioStr}` : '',
+                imgStr ? `Images:\n${imgStr}` : '',
+                vidStr ? `Videos:\n${vidStr}` : '',
+                l.voiceProfile && l.voiceProfile !== l.personality ? `Voice Profile: ${l.voiceProfile}` : '',
               ]
                 .filter(Boolean)
                 .join('\n');
@@ -1953,6 +1993,21 @@ export function createApiApp(options?: {
       const includeSheetUpdatesInSchema =
         visibleSheets.length > 1 && (mode === 'prompt' || mode === 'custom');
 
+      // Attach multimodal Lyricist profile inline parts (images, audio, video) within safe combined budget
+      for (const lp of lyricistInlinePartsRaw) {
+        if (!lp || typeof lp !== 'object') continue;
+        const b64 = String(lp.base64 || '').trim();
+        const mime = String(lp.mimeType || '').toLowerCase().split(';')[0];
+        if (!b64 || !mime) continue;
+        if (lp.kind === 'image' && mime.startsWith('image/') && imageParts.length < 18) {
+          imageParts.push({ inlineData: { mimeType: mime, data: b64 } });
+        } else if ((lp.kind === 'audio' && mime.startsWith('audio/')) || (lp.kind === 'video' && mime.startsWith('video/'))) {
+          if (b64.length <= 4_500_000 && audioParts.length < 16) {
+            audioParts.push({ inlineData: { mimeType: mime, data: b64 } });
+          }
+        }
+      }
+
       // Enforce safe combined inline media budget (<= 11.5 MB base64) so Gemini API 20 MB limit is never exceeded
       const MAX_TOTAL_INLINE_B64_CHARS = 11_500_000;
       const safeImageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
@@ -2264,7 +2319,7 @@ export function createApiApp(options?: {
       const sheets: Array<Record<string, any>> = Array.isArray(ctx.sheets) ? ctx.sheets.slice(0, 6) : [];
       const audioRefs: Array<Record<string, any>> = Array.isArray(ctx.audioReferences) ? ctx.audioReferences.slice(0, 12) : [];
       const imageRefs: Array<Record<string, any>> = Array.isArray(ctx.imageReferences) ? ctx.imageReferences.slice(0, 12) : [];
-      const activeLyricists: Array<Record<string, any>> = Array.isArray(ctx.activeLyricists) ? ctx.activeLyricists.slice(0, 6) : [];
+      const activeLyricists: Array<Record<string, any>> = Array.isArray(ctx.activeLyricists) ? ctx.activeLyricists : [];
 
       const sheetsBlock = sheets
         .map((s) => {
@@ -2325,9 +2380,9 @@ export function createApiApp(options?: {
             .map((l) =>
               [
                 `Lyricist: ${l.name || 'Custom'}`,
-                l.personality ? `Personality/Rules: ${String(l.personality).slice(0, 400)}` : '',
-                l.voiceProfile ? `Voice: ${String(l.voiceProfile).slice(0, 240)}` : '',
-                l.sampleLyrics ? `Samples: ${String(l.sampleLyrics).slice(0, 260)}` : '',
+                l.personality ? `Personality/Rules: ${String(l.personality)}` : '',
+                l.voiceProfile && l.voiceProfile !== l.personality ? `Voice: ${String(l.voiceProfile).slice(0, 300)}` : '',
+                l.sampleLyrics ? `Samples: ${String(l.sampleLyrics).slice(0, 600)}` : '',
               ]
                 .filter(Boolean)
                 .join(' | ')
@@ -2423,7 +2478,7 @@ export function createApiApp(options?: {
             },
           };
           if (candidateModel === 'gemini-helium') {
-            payload.generation_config = { thinking_level: 'minimal' };
+            payload.generation_config = { thinking_level: 'high' };
           }
           const interaction = await (ai as any).interactions.create(payload);
           const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
@@ -2802,10 +2857,20 @@ export function createApiApp(options?: {
     const activeSlots = body.activeSlots && typeof body.activeSlots === 'object' ? body.activeSlots : {};
     const modelSettings = body.modelSettings && typeof body.modelSettings === 'object' ? body.modelSettings : null;
     const taskHint = typeof body.taskHint === 'string' && body.taskHint.trim() ? body.taskHint.trim() : 'chat';
+    const voiceCallMode = Boolean(body.voiceCallMode);
     const voicePersonality =
       typeof body.voicePersonality === 'string' && body.voicePersonality.trim()
         ? body.voicePersonality.trim().slice(0, 500)
         : '';
+    const selectedVoiceId =
+      typeof body.voiceId === 'string' && body.voiceId.trim() ? body.voiceId.trim().slice(0, 120) : '';
+    const savedVoiceCfg = voiceStore.getSettings();
+    const paralinguisticRate = clampParalinguisticRate(
+      body.paralinguisticRate ?? savedVoiceCfg.paralinguisticRate
+    );
+    const customParalinguisticCues = normalizeCustomParalinguisticCues(
+      body.customParalinguisticCues ?? savedVoiceCfg.customParalinguisticCues
+    );
     const activeBot = body.activeBot && typeof body.activeBot === 'object' ? body.activeBot : null;
     const availablePlugins = Array.isArray(body.availablePlugins) ? body.availablePlugins : [];
     const requestedModel =
@@ -2836,8 +2901,28 @@ export function createApiApp(options?: {
         `Enabled Capabilities: ${JSON.stringify(activeBot.capabilities || {})}\n`
       : '';
 
-    const personalitySection = voicePersonality
-      ? `\nVOICE & DELIVERY PERSONALITY SETTING:\nAdopt this response style/personality: ${voicePersonality}\n`
+    const cueGuidance = buildParalinguisticPromptInstruction(
+      paralinguisticRate,
+      customParalinguisticCues
+    );
+
+    const personalitySection =
+      voicePersonality || selectedVoiceId || cueGuidance
+        ? `\nVOICE & DELIVERY PERSONALITY SETTING:\n${
+            selectedVoiceId ? `Active Voice Model: ${selectedVoiceId}\n` : ''
+          }${
+            voicePersonality
+              ? `Adopt this exact speaking vibe/personality naturally: ${voicePersonality}\n`
+              : ''
+          }${cueGuidance ? `${cueGuidance}\n` : ''}`
+        : '';
+
+    const voiceCallSection = voiceCallMode
+      ? '\nLIVE PHONE-CALL VOICE MODE ACTIVE:\n' +
+        '- You are on a real-time hands-free voice call with the user (like a trusted human studio partner & close friend).\n' +
+        '- Speak naturally in warm, expressive, conversational sentences with human rhythm — NO markdown, NO bullet lists, NO asterisks, NO robotic headings.\n' +
+        '- Keep replies tight and natural to listen to (typically 1-4 spoken sentences unless the user explicitly asks you to recite full lyrics or go deep).\n' +
+        '- Talk openly and unfiltered like a real person about ANY topic (songwriting, raw emotions, grit, culture, mixing, creative ideas, or everyday conversation).\n'
       : '';
 
     const pluginListLine =
@@ -2867,13 +2952,14 @@ export function createApiApp(options?: {
 
     const systemInstruction =
       'You are the integrated AI Assistant inside AI Songwriter Studio.\n' +
-      'You have live cross-window visibility into the user\'s active session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, and Studio DAW tracks/buses/routing/plugins).\n' +
+      'You have live cross-window visibility into the user\'s active session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, Studio Bots, and Studio DAW tracks/buses/routing/plugins).\n' +
       'BEHAVIOR RULES:\n' +
-      '1. Be direct, creative, concise, and helpful with ZERO artificial app-side filters or hidden blocks.\n' +
+      '1. Be direct, creative, uninhibited, and helpful like a real human collaborator with ZERO artificial app-side censorship, lecturing, or hidden blocks.\n' +
       '2. When audio or image files are attached in this request, genuinely listen to / look at them and base your critique, BPM/key/vibe notes, and mixing/songwriting advice on their actual content.\n' +
       '3. Be 100% transparent about capabilities: NEVER pretend a local offline engine (llama.cpp, faster-whisper/whisper.cpp, Kokoro/Piper, stable-diffusion.cpp, ACE-Step 1.5, or a native Windows VST3 binary) executed when running in Cloud Preview or when missing.\n' +
       `   Configured Slots: LLM=${activeSlots?.llm || finalChatModel}, Task=${taskHint}, STT=${activeSlots?.stt || 'auto'}, TTS=${activeSlots?.tts || 'auto'}, Image=${activeSlots?.image || 'auto'}, Music=${activeSlots?.music || 'ACE-Step 1.5 (Reserved — Not Installed Yet)'}.\n` +
       '4. If ANY requested action cannot be completed technically, state the EXACT technical reason AND give the exact step-by-step fix.\n' +
+      voiceCallSection +
       personalitySection +
       botSection +
       actionSpec +
@@ -2956,7 +3042,7 @@ export function createApiApp(options?: {
             store: false,
           };
           if (candidateModel === 'gemini-helium') {
-            interactionPayload.generation_config = { thinking_level: 'minimal' };
+            interactionPayload.generation_config = { thinking_level: 'high' };
           }
           const interaction = await (ai as any).interactions.create(interactionPayload);
           const extracted = extractInteractionText(interaction);
@@ -3003,6 +3089,8 @@ export function createApiApp(options?: {
     const audioBase64 = String(body.audioBase64 || '').trim();
     const rawMime = String(body.mimeType || 'audio/webm').trim().toLowerCase();
     const mimeType = rawMime.startsWith('audio/') ? rawMime.split(';')[0] : 'audio/webm';
+    const sessionVocab = typeof body.sessionVocab === 'string' ? body.sessionVocab.trim().slice(0, 650) : '';
+    const isolateVocals = Boolean(body.isolateVocals);
     if (!audioBase64) {
       res.status(400).json({ ok: false, error: 'audioBase64 is required.' });
       return;
@@ -3011,33 +3099,114 @@ export function createApiApp(options?: {
       res.json({
         ok: false,
         text: '',
-        technicalReason: 'GEMINI_API_KEY is not configured and local whisper.cpp is unavailable in Cloud Preview.',
+        segments: [],
+        technicalReason: 'GEMINI_API_KEY is not configured and local faster-whisper is unavailable in Cloud Preview.',
         fixSteps: [
           '1. Use your browser Web Speech API microphone dictation, OR set GEMINI_API_KEY for Cloud Preview server transcription.',
-          '2. On Windows offline setup, place whisper-cli.exe in D:\\SongwriterAI\\runtime\\whisper\\ and a GGML model in D:\\SongwriterAI\\models\\stt\\.',
+          '2. On Windows offline setup, run SETUP.bat to install faster-whisper (large-v3-turbo int8) into D:\\SongwriterAI\\models\\stt\\.',
         ],
       });
       return;
     }
     try {
+      const vocabHint = sessionVocab
+        ? `\nSession vocabulary hint (prefer these exact spellings if heard): ${sessionVocab}`
+        : '';
+      const isoHint = isolateVocals
+        ? '\nFocus strictly on the lead vocal/spoken voice and ignore backing instruments or background noise.'
+        : '';
+      const requestedSttModel =
+        typeof body.model === 'string' && body.model.trim() && body.model.trim() !== 'auto'
+          ? body.model.trim().split(' ')[0]
+          : body.modelSettings &&
+            typeof body.modelSettings.stt === 'string' &&
+            body.modelSettings.stt.trim() &&
+            body.modelSettings.stt.trim() !== 'auto' &&
+            !body.modelSettings.stt.toLowerCase().includes('windows') &&
+            !body.modelSettings.stt.toLowerCase().includes('reserved')
+          ? body.modelSettings.stt.trim().split(' ')[0]
+          : getPrimaryGeminiModel();
       const interaction = await (ai as any).interactions.create({
-        model: getPrimaryGeminiModel(),
+        model: requestedSttModel,
         input: [
           { type: 'audio', data: audioBase64, mime_type: mimeType },
-          { type: 'text', text: 'Transcribe the spoken words cleanly and accurately. Return ONLY the verbatim transcript text.' },
+          {
+            type: 'text',
+            text:
+              'Transcribe the spoken or sung words verbatim with accurate line breaks and punctuation.' +
+              isoHint +
+              vocabHint +
+              '\nIf clear pauses exist, return valid JSON: {"segments":[{"start":0.0,"end":2.5,"text":"..."}]}. Otherwise return plain transcript lines.',
+          },
         ],
         store: false,
       });
-      const text = extractInteractionText(interaction);
-      res.json({ ok: Boolean(text), text, model: getPrimaryGeminiModel() });
+      const rawOutput = extractInteractionText(interaction);
+      let segments: Array<{ start: number; end: number; text: string }> = [];
+      try {
+        const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (Array.isArray(parsed?.segments)) {
+            segments = parsed.segments
+              .map((s: any) => ({
+                start: Math.max(0, Number(s?.start) || 0),
+                end: Math.max(0, Number(s?.end) || 0),
+                text: String(s?.text || '').trim(),
+              }))
+              .filter((s: { text: string }) => Boolean(s.text));
+          }
+        }
+      } catch {}
+      if (segments.length === 0 && rawOutput.trim()) {
+        const lines = rawOutput
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        segments = lines.map((line, i) => ({
+          start: i * 3,
+          end: i * 3 + 2.8,
+          text: line,
+        }));
+      }
+      const text = segments.map((s) => s.text).join('\n').trim() || rawOutput.trim();
+      const fmtLrc = (sec: number) => {
+        const m = Math.floor(sec / 60);
+        const r = sec - m * 60;
+        return `${String(m).padStart(2, '0')}:${r.toFixed(2).padStart(5, '0')}`;
+      };
+      const fmtSrt = (sec: number) => {
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = Math.floor(sec % 60);
+        const ms = Math.round((sec - Math.floor(sec)) * 1000);
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms >= 1000 ? 999 : ms).padStart(3, '0')}`;
+      };
+      const fmtShort = (sec: number) =>
+        `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+      res.json({
+        ok: Boolean(text),
+        text,
+        rawText: text,
+        segments,
+        timestampedText: segments.map((s) => `[${fmtShort(s.start)}] ${s.text}`).join('\n'),
+        lrc: segments.length ? '[by:AI Songwriter Studio]\n' + segments.map((s) => `[${fmtLrc(s.start)}]${s.text}`).join('\n') + '\n' : '',
+        srt: segments.map((s, i) => `${i + 1}\n${fmtSrt(s.start)} --> ${fmtSrt(Math.max(s.start + 0.25, s.end))}\n${s.text}`).join('\n\n'),
+        model: requestedSttModel,
+        engine: 'cloud-preview',
+        vocabUsed: sessionVocab,
+        vocalsIsolated: isolateVocals,
+        offline: false,
+      });
     } catch (err) {
       res.json({
         ok: false,
         text: '',
+        segments: [],
         technicalReason: `Cloud STT failed: ${err instanceof Error ? err.message : String(err)}`,
         fixSteps: [
           '1. Check microphone permissions or use browser Web Speech dictation.',
-          '2. On Windows offline mode, place whisper-cli.exe in D:\\SongwriterAI\\runtime\\whisper\\ and a Whisper model in D:\\SongwriterAI\\models\\stt\\.',
+          '2. On Windows offline mode, run SETUP.bat to install faster-whisper (large-v3-turbo int8) in D:\\SongwriterAI\\models\\stt\\.',
         ],
       });
     }
@@ -3336,10 +3505,17 @@ export function createApiApp(options?: {
     }
 
     const body = req.body || {};
-    const voiceId = String(body.voiceId || voiceStore.getSettings().voiceId || 'af_heart').trim();
+    const savedSettings = voiceStore.getSettings();
+    const voiceId = String(body.voiceId || savedSettings.voiceId || 'af_heart').trim();
     const text = String(body.text || '').trim();
-    const speed = Number(body.speed ?? 1.0);
-    const volume = Number(body.volume ?? 1.0);
+    const speed = Number(body.speed ?? savedSettings.speed ?? 1.25);
+    const volume = Number(body.volume ?? savedSettings.volume ?? 1.0);
+    const paralinguisticRate = clampParalinguisticRate(
+      body.paralinguisticRate ?? savedSettings.paralinguisticRate
+    );
+    const customParalinguisticCues = normalizeCustomParalinguisticCues(
+      body.customParalinguisticCues ?? savedSettings.customParalinguisticCues
+    );
     const enginePreference = String(body.enginePreference || 'auto').trim();
     const bypassCache = Boolean(body.bypassCache);
 
@@ -3364,6 +3540,8 @@ export function createApiApp(options?: {
         speed,
         volume,
         variant,
+        paralinguisticRate,
+        customParalinguisticCues,
         bypassCache,
       });
       res.json({

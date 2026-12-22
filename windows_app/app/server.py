@@ -548,6 +548,23 @@ def create_handler(ctx: SongwriterAppContext):
                 self._send_json(200, ctx.ai_router.get_image_engine_status())
                 return
 
+            if path == "/api/stt/status":
+                self._send_json(200, ctx.ai_router.transcription_engine.get_status())
+                return
+
+            if path == "/api/audio-inputs":
+                self._send_json(200, ctx.ai_router.audio_input_manager.refresh_devices())
+                return
+
+            if path == "/api/audio-inputs/meter":
+                qs = parse_qs(parsed.query)
+                try:
+                    ms = int((qs.get("ms") or ["80"])[0])
+                except ValueError:
+                    ms = 80
+                self._send_json(200, ctx.ai_router.audio_input_manager.get_input_meter(duration_ms=ms))
+                return
+
             m_img_prog = re.fullmatch(r"/api/ai/image/progress/([A-Za-z0-9_-]+)", path)
             if m_img_prog:
                 st = ctx.ai_router.get_image_job_status(m_img_prog.group(1))
@@ -589,6 +606,26 @@ def create_handler(ctx: SongwriterAppContext):
                 qs = parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]
                 self._send_json(200, {"results": ctx.ai_router.store.search_threads(m_ai_search.group(1), q)})
+                return
+
+            m_ai_ctx = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/context", path)
+            if m_ai_ctx:
+                try:
+                    sid = m_ai_ctx.group(1)
+                    data = ctx.ai_router.context_engine.load_context(sid)
+                    self._send_json(200, {"ok": True, "sessionId": sid, "context": data})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            m_ai_mem = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/memory", path)
+            if m_ai_mem:
+                try:
+                    sid = m_ai_mem.group(1)
+                    data = ctx.ai_router.context_engine.load_memory(sid)
+                    self._send_json(200, {"ok": True, "sessionId": sid, "memory": data})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             m_ai_file = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/(images|attachments)/([^/]+)", path)
@@ -1858,6 +1895,7 @@ def create_handler(ctx: SongwriterAppContext):
                             daw_sess = ctx.daw.load_session(sid, project_store=ctx.store)
                         except Exception:
                             daw_sess = None
+                    _vs = ctx.voice_library.get_settings()
                     res = ctx.ai_router.handle_chat(
                         session_id=sid,
                         thread_id=body.get("threadId"),
@@ -1869,16 +1907,88 @@ def create_handler(ctx: SongwriterAppContext):
                         attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else [],
                         temporary_chat=bool(body.get("temporaryChat")),
                         voice_personality=body.get("voicePersonality")
-                        or ctx.voice_library.get_settings().get("personalityInstructions"),
+                        or _vs.get("personalityInstructions"),
+                        voice_id=body.get("voiceId") or _vs.get("voiceId"),
+                        voice_call_mode=bool(body.get("voiceCallMode")),
+                        paralinguistic_rate=(
+                            body.get("paralinguisticRate")
+                            if body.get("paralinguisticRate") is not None
+                            else _vs.get("paralinguisticRate", 45)
+                        ),
+                        custom_paralinguistic_cues=(
+                            body.get("customParalinguisticCues")
+                            if body.get("customParalinguisticCues") is not None
+                            else _vs.get("customParalinguisticCues", [])
+                        ),
                     )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
-            if path == "/api/ai/stt":
+            if path == "/api/audio-inputs/select":
                 try:
-                    body = self._read_json_body(max_bytes=32 * 1024 * 1024)
+                    body = self._read_json_body()
+                    res = ctx.ai_router.audio_input_manager.select_device(
+                        body.get("deviceId"),
+                        channel=body.get("channel"),
+                        auto_mode=body.get("autoMode") if "autoMode" in body else None,
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/stt/select":
+                try:
+                    body = self._read_json_body()
+                    selected = ctx.ai_router.transcription_engine.select_model(str(body.get("model") or ""))
+                    self._send_json(200, {"ok": True, "activeModel": selected})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/stt/save-transcript":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip()
+                    base_name = str(body.get("filename") or "transcript").strip()
+                    saved = ctx.ai_router.transcription_engine.save_transcript_files(
+                        sid,
+                        base_name,
+                        plain_text=str(body.get("text") or ""),
+                        lrc_text=str(body.get("lrc") or ""),
+                        srt_text=str(body.get("srt") or ""),
+                        formats=body.get("formats") if isinstance(body.get("formats"), list) else None,
+                    )
+                    self._send_json(200, {"ok": True, "savedFiles": saved})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            m_ctx_sync = re.fullmatch(r"/api/ai/sessions/([A-Za-z0-9_-]+)/context/sync", path)
+            if m_ctx_sync:
+                try:
+                    body = self._read_json_body(max_bytes=16 * 1024 * 1024)
+                    sid = m_ctx_sync.group(1)
+                    built = ctx.ai_router.context_engine.build_and_save_context(
+                        sid,
+                        project=body.get("project") if isinstance(body.get("project"), dict) else None,
+                        daw_session=body.get("dawSession") if isinstance(body.get("dawSession"), dict) else None,
+                        lyricists=body.get("lyricists") if isinstance(body.get("lyricists"), list) else None,
+                        available_plugins=body.get("availablePlugins") if isinstance(body.get("availablePlugins"), list) else None,
+                        studio_bots=body.get("studioBots") if isinstance(body.get("studioBots"), list) else None,
+                        ai_threads=body.get("aiThreads") if isinstance(body.get("aiThreads"), list) else None,
+                        ai_workspace_state=body.get("aiWorkspaceState") if isinstance(body.get("aiWorkspaceState"), dict) else None,
+                    )
+                    self._send_json(200, {"ok": True, "context": built})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/ai/stt" or path == "/api/stt/transcribe":
+                try:
+                    body = self._read_json_body(max_bytes=64 * 1024 * 1024)
                     import base64 as _b64
                     audio_b64 = str(body.get("audioBase64") or "").strip()
                     if not audio_b64:
@@ -1887,10 +1997,27 @@ def create_handler(ctx: SongwriterAppContext):
                     refine_flag = body.get("dictationRefinement")
                     if refine_flag is None:
                         refine_flag = bool(ctx.voice_library.get_settings().get("dictationRefinement", True))
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    proj = body.get("project") if isinstance(body.get("project"), dict) else None
+                    if proj is None and sid:
+                        try:
+                            proj = ctx.store.load_project(sid)
+                        except Exception:
+                            proj = None
                     res = ctx.ai_router.transcribe_audio_stt(
                         raw,
                         filename=str(body.get("filename") or "dictation.wav"),
                         dictation_refinement=bool(refine_flag),
+                        project=proj,
+                        lyricists=body.get("lyricists") if isinstance(body.get("lyricists"), list) else None,
+                        extra_vocab=str(body.get("extraVocab") or ""),
+                        initial_prompt=body.get("initialPrompt") if isinstance(body.get("initialPrompt"), str) else None,
+                        language=body.get("language") if isinstance(body.get("language"), str) else None,
+                        isolate_vocals=bool(body.get("isolateVocals", False)),
+                        model_name=body.get("modelName") if isinstance(body.get("modelName"), str) else None,
+                        session_id=sid,
+                        save_to_session=bool(body.get("saveToSession", False)),
+                        export_formats=body.get("exportFormats") if isinstance(body.get("exportFormats"), list) else None,
                     )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
@@ -1936,7 +2063,7 @@ def create_handler(ctx: SongwriterAppContext):
                         vname = unquote(self.headers.get("X-Voice-Name") or "Custom Voice")
                         perm = (self.headers.get("X-Permission-Confirmed") or "true").lower() != "false"
                         src_type = self.headers.get("X-Source-Type") or "imported"
-                        spd = float(self.headers.get("X-Voice-Speed") or 1.0)
+                        spd = float(self.headers.get("X-Voice-Speed") or 1.25)
                         expr = float(self.headers.get("X-Voice-Expressiveness") or 0.8)
                         vol = float(self.headers.get("X-Voice-Volume") or 1.0)
                     else:
@@ -1950,7 +2077,7 @@ def create_handler(ctx: SongwriterAppContext):
                         vname = str(body.get("name") or "Custom Voice")
                         perm = bool(body.get("permissionConfirmed", False))
                         src_type = str(body.get("sourceType") or "imported")
-                        spd = float(body.get("speed") or 1.0)
+                        spd = float(body.get("speed") or 1.25)
                         expr = float(body.get("expressiveness") or 0.8)
                         vol = float(body.get("volume") or 1.0)
 
@@ -1991,6 +2118,8 @@ def create_handler(ctx: SongwriterAppContext):
                         expressiveness=body.get("expressiveness"),
                         volume=body.get("volume"),
                         cpu_threads=body.get("cpuThreads"),
+                        paralinguistic_rate=body.get("paralinguisticRate"),
+                        custom_paralinguistic_cues=body.get("customParalinguisticCues"),
                     )
                     self._send_json(
                         200,

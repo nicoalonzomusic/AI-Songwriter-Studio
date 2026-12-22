@@ -36,6 +36,13 @@ import {
   kokoroBrowserEngine,
 } from './kokoroBrowserEngine';
 import { blobToBase64, encodeFloat32ChunksToWavBlob, SpeechQueueController } from './voiceAudioUtils';
+import {
+  BUILTIN_PARALINGUISTIC_CUES,
+  DEFAULT_PARALINGUISTIC_RATE,
+  PARALINGUISTIC_ACOUSTIC_STYLE_OPTIONS,
+  ParalinguisticAcousticStyle,
+  normalizeCueTagKey,
+} from './paralinguisticCues';
 
 export interface AiVoiceBehaviorSectionProps {
   voiceState: AiVoiceSystemState | null;
@@ -64,7 +71,7 @@ interface VoiceDiagnosticEntry {
   error?: string;
 }
 
-const PARALINGUISTIC_TAGS = ['[laugh]', '[chuckle]', '[sigh]', '[clear throat]', '[gasp]', '[cough]'];
+const PARALINGUISTIC_TAGS = BUILTIN_PARALINGUISTIC_CUES.map((c) => c.tag);
 
 function shortVoiceDisplayName(fullName: string): string {
   return String(fullName || '').split('(')[0].trim();
@@ -1370,22 +1377,55 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
           </button>
         </div>
 
-        <div className="pt-2 border-t border-zinc-800/80 space-y-1.5">
-          <div className="text-[11px] text-zinc-400">
-            Chatterbox Nano expressive paralinguistic cues (click to append to sample test):
+        <div className="pt-2 border-t border-zinc-800/80 space-y-2.5">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-zinc-100">
+                Expressive Paralinguistic Cues
+              </span>
+              <span className="font-mono text-zinc-200">
+                {Math.round(settings.paralinguisticRate ?? DEFAULT_PARALINGUISTIC_RATE) === 0
+                  ? '0% (Off)'
+                  : `${Math.round(settings.paralinguisticRate ?? DEFAULT_PARALINGUISTIC_RATE)}%`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(settings.paralinguisticRate ?? DEFAULT_PARALINGUISTIC_RATE)}
+              onChange={(e) =>
+                void onUpdateSettings({ paralinguisticRate: Number(e.target.value) })
+              }
+              aria-label="Expressive Paralinguistic Cues Rate"
+              className="w-full accent-zinc-200 cursor-pointer"
+            />
+            <div className="text-[11px] text-zinc-400">
+              Automatically performs laughs, chuckles, sighs, gasps, hmm, throat clears, coughs, and all {PARALINGUISTIC_TAGS.length} built-in + custom cues realistically across every voice and engine (never spoken as words). Set 0% to turn completely off.
+            </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {PARALINGUISTIC_TAGS.map((tag) => (
-              <button
+
+          <div className="flex flex-wrap gap-1">
+            {PARALINGUISTIC_TAGS.slice(0, 18).map((tag) => (
+              <span
                 key={tag}
-                type="button"
-                onClick={() => setPreviewSampleText((prev) => `${prev.trim()} ${tag}`.trim())}
-                className="px-2 py-0.5 rounded bg-[#141417] hover:bg-[#202024] border border-zinc-700 text-[10px] font-mono text-zinc-300 cursor-pointer"
+                className="px-1.5 py-0.5 rounded bg-[#141417] border border-zinc-800 text-[10px] font-mono text-zinc-400"
               >
                 {tag}
-              </button>
+              </span>
             ))}
+            {PARALINGUISTIC_TAGS.length > 18 && (
+              <span className="px-1.5 py-0.5 rounded bg-[#141417] border border-zinc-800 text-[10px] font-mono text-zinc-500">
+                +{PARALINGUISTIC_TAGS.length - 18} more auto
+              </span>
+            )}
           </div>
+
+          <CustomParalinguisticCuesEditor
+            customCues={settings.customParalinguisticCues || []}
+            onChange={(next) => void onUpdateSettings({ customParalinguisticCues: next })}
+          />
         </div>
       </div>
 
@@ -1642,6 +1682,122 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
           className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
         >
           Reset Voice Defaults
+        </button>
+      </div>
+    </div>
+  );
+};
+
+interface CustomCueItem {
+  id: string;
+  tag: string;
+  style: string;
+  triggers: string[];
+  description?: string;
+}
+
+const CustomParalinguisticCuesEditor: React.FC<{
+  customCues: CustomCueItem[];
+  onChange: (next: CustomCueItem[]) => void;
+}> = ({ customCues, onChange }) => {
+  const [tagInput, setTagInput] = useState('');
+  const [styleInput, setStyleInput] = useState<ParalinguisticAcousticStyle>('chuckle');
+  const [triggersInput, setTriggersInput] = useState('');
+
+  const handleAdd = () => {
+    const key = normalizeCueTagKey(tagInput);
+    if (!key) return;
+    const formatted = `[${key}]`;
+    const triggers = triggersInput
+      .split(',')
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean)
+      .slice(0, 12);
+    const id = `custom_${key.replace(/[^a-z0-9]+/g, '_')}`;
+    const filtered = customCues.filter((c) => normalizeCueTagKey(c.tag) !== key);
+    onChange([...filtered, { id, tag: formatted, style: styleInput, triggers }].slice(0, 40));
+    setTagInput('');
+    setTriggersInput('');
+  };
+
+  return (
+    <div className="pt-2 border-t border-zinc-800/70 space-y-2">
+      <div className="text-[11px] font-semibold text-zinc-300">
+        Custom Paralinguistic Cues ({customCues.length})
+      </div>
+      {customCues.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {customCues.map((cue) => (
+            <span
+              key={cue.id}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141417] border border-zinc-700 text-[10px] text-zinc-200"
+            >
+              <span className="font-mono">{cue.tag}</span>
+              <span className="text-zinc-500">({cue.style})</span>
+              {cue.triggers.length > 0 && (
+                <span className="text-zinc-400">[{cue.triggers.slice(0, 3).join(', ')}]</span>
+              )}
+              <button
+                type="button"
+                aria-label={`Remove custom cue ${cue.tag}`}
+                onClick={() => onChange(customCues.filter((c) => c.id !== cue.id))}
+                className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+        <input
+          type="text"
+          value={tagInput}
+          onChange={(e) => setTagInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              handleAdd();
+            }
+          }}
+          placeholder="[woo] or cue name"
+          aria-label="Custom paralinguistic cue tag"
+          className="sm:col-span-3 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+        />
+        <select
+          value={styleInput}
+          onChange={(e) => setStyleInput(e.target.value as ParalinguisticAcousticStyle)}
+          aria-label="Custom paralinguistic sound style"
+          className="sm:col-span-3 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+        >
+          {PARALINGUISTIC_ACOUSTIC_STYLE_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <input
+          type="text"
+          value={triggersInput}
+          onChange={(e) => setTriggersInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              handleAdd();
+            }
+          }}
+          placeholder="Triggers: comma, separated"
+          aria-label="Custom cue trigger keywords"
+          className="sm:col-span-4 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+        />
+        <button
+          type="button"
+          onClick={handleAdd}
+          disabled={!normalizeCueTagKey(tagInput)}
+          className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-zinc-200 hover:bg-white disabled:opacity-40 text-zinc-950 text-[11px] font-semibold cursor-pointer"
+        >
+          <Plus className="w-3 h-3" />
+          <span>Add</span>
         </button>
       </div>
     </div>

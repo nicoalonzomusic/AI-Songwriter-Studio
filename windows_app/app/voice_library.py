@@ -54,23 +54,22 @@ CHATTERBOX_BUILTIN_VOICES: list[dict[str, str]] = [
     }
 ]
 
-SUPPORTED_PARALINGUISTIC_TAGS: list[str] = [
-    "[laugh]",
-    "[chuckle]",
-    "[sigh]",
-    "[gasp]",
-    "[cough]",
-    "[clear throat]",
-    "[groan]",
-    "[sniff]",
-    "[shush]",
-]
+from .paralinguistic_cues import (
+    DEFAULT_PARALINGUISTIC_RATE,
+    SUPPORTED_PARALINGUISTIC_TAG_STRINGS,
+    clamp_paralinguistic_rate,
+    normalize_custom_paralinguistic_cues,
+)
+
+SUPPORTED_PARALINGUISTIC_TAGS: list[str] = list(SUPPORTED_PARALINGUISTIC_TAG_STRINGS)
 
 DEFAULT_VOICE_BEHAVIOR_SETTINGS: dict[str, Any] = {
     "voiceId": "chatterbox_default",
     "enginePreference": "auto",  # auto | chatterbox_nano | kokoro_q8 | kokoro_fp32
-    "speed": 1.0,
+    "speed": 1.25,
     "expressiveness": 0.8,  # Chatterbox Nano sampling temperature (0.40 - 1.20)
+    "paralinguisticRate": DEFAULT_PARALINGUISTIC_RATE,  # 0-100% expressive cues frequency (0 = OFF)
+    "customParalinguisticCues": [],
     "volume": 1.0,  # Post-processing gain multiplier (0.0 - 1.5)
     "personalityPreset": "natural",
     "personalityInstructions": "Speak naturally, warmly, and conversationally with clear pacing.",
@@ -223,8 +222,14 @@ class VoiceLibraryManager:
                             cfg[k] = loaded[k]
             except Exception:
                 pass
-        cfg["speed"] = max(0.5, min(2.0, float(cfg.get("speed") or 1.0)))
+        cfg["speed"] = max(0.5, min(2.0, float(cfg.get("speed") or 1.25)))
         cfg["expressiveness"] = max(0.4, min(1.2, float(cfg.get("expressiveness") or 0.8)))
+        cfg["paralinguisticRate"] = clamp_paralinguistic_rate(
+            cfg.get("paralinguisticRate"), DEFAULT_PARALINGUISTIC_RATE
+        )
+        cfg["customParalinguisticCues"] = normalize_custom_paralinguistic_cues(
+            cfg.get("customParalinguisticCues")
+        )
         cfg["volume"] = max(0.0, min(1.5, float(cfg.get("volume") or 1.0)))
         cfg["cpuThreads"] = int(cfg.get("cpuThreads") if cfg.get("cpuThreads") in (4, 6, 8) else 6)
         cfg["dictationRefinement"] = bool(cfg.get("dictationRefinement", True))

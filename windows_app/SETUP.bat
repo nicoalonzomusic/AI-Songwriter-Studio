@@ -90,7 +90,7 @@ if /I not "%CONFIRM%"=="Y" (
 REM 3. Create D:\SongwriterAI folder structure
 echo.
 echo [1/5] Creating SongwriterAI folders on D:...
-for %%D in (app assets bin runtime runtime\python runtime\llama runtime\foobar2000 models models\image models\image\flux2-klein-4b models\image\flux3-image-klein models\upscalers env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+for %%D in (app assets bin runtime runtime\python runtime\llama runtime\foobar2000 models models\stt models\tts models\llm models\image models\image\flux2-klein-4b models\image\flux3-image-klein models\upscalers env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
     if not exist "%ROOT%\%%D" (
         mkdir "%ROOT%\%%D"
         if errorlevel 1 (
@@ -425,6 +425,32 @@ if /I "%INSTALL_SD%"=="Y" (
         echo   - flux3_image_klein-Q4_K_M.gguf
         echo   - Qwen3-VL-4B-Q4_K_M.gguf
         echo   - flux2_ae.safetensors ^(auto-shared from flux2-klein-4b\ if already present^)
+    )
+)
+
+REM 12. Optional Offline Speech-to-Text (faster-whisper large-v3-turbo int8 + sounddevice on D:\SongwriterAI\models\stt\)
+echo.
+echo [Optional] Offline Transcribe Audio Engine (faster-whisper large-v3-turbo int8 on D:)
+echo   - STT model folder    : "%ROOT%\models\stt\faster-whisper-large-v3-turbo-int8\"
+echo   - Zero API cost ($0), unlimited, 100%% offline (CUDA GTX 1060 3GB with auto CPU RAM fallback)
+echo   - Auto-detects Apollo Twin USB / pro audio interfaces via sounddevice (WASAPI)
+set /p "INSTALL_STT=Install faster-whisper + download large-v3-turbo (int8) onto D:\SongwriterAI\models\stt\? [Y/N]: "
+if /I "%INSTALL_STT%"=="Y" (
+    if exist "%PY_EXE%" (
+        echo Installing faster-whisper and sounddevice into D: Python runtime...
+        "%PY_EXE%" -m pip install --cache-dir "%PIP_CACHE_DIR%" faster-whisper sounddevice
+        if errorlevel 1 (
+            echo [WARN] Could not install faster-whisper/sounddevice now. Run with internet once or stage wheels in downloads\wheels\.
+        ) else (
+            echo [OK] faster-whisper and sounddevice installed on D:.
+            set "SW_STT_DIR=%ROOT%\models\stt\faster-whisper-large-v3-turbo-int8"
+            "%PY_EXE%" -c "import os; from huggingface_hub import snapshot_download; d=os.environ['SW_STT_DIR']; os.makedirs(d, exist_ok=True); snapshot_download(repo_id='Systran/faster-whisper-large-v3-turbo', local_dir=d, local_dir_use_symlinks=False); print('[OK] Downloaded faster-whisper-large-v3-turbo to', d)"
+            if errorlevel 1 (
+                echo [WARN] Model download failed or offline. Drop any CTranslate2 faster-whisper folder ^(containing model.bin^) into "%ROOT%\models\stt\".
+            )
+        )
+    ) else (
+        echo [WARN] Python runtime missing at "%PY_EXE%". Complete step 2 first.
     )
 )
 
