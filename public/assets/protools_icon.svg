@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Pro Tools">
+  <defs>
+    <linearGradient id="ptBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8b5cf6" />
+      <stop offset="55%" stop-color="#6d28d9" />
+      <stop offset="100%" stop-color="#3b0764" />
+    </linearGradient>
+    <linearGradient id="ptWave" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f5f3ff" />
+      <stop offset="100%" stop-color="#c4b5fd" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#ptBg)" stroke="#c4b5fd" stroke-opacity="0.45" stroke-width="2" />
+  <circle cx="32" cy="30" r="19" fill="#1e1033" fill-opacity="0.55" stroke="#ddd6fe" stroke-opacity="0.35" stroke-width="1.5" />
+  <path d="M16 30 C20 18, 23 18, 26 30 C29 42, 31 14, 34 30 C37 46, 40 20, 43 30 C45 36, 46 32, 48 30"
+        fill="none" stroke="url(#ptWave)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="32" cy="30" r="2.2" fill="#ffffff" />
+  <text x="32" y="54.5" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="800" letter-spacing="1.1" fill="#ede9fe">PT</text>
+</svg>

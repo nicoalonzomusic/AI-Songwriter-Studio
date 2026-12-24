@@ -83,7 +83,8 @@ DEFAULT_VOICE_BEHAVIOR_SETTINGS: dict[str, Any] = {
     "personalityInstructions": "Speak naturally, warmly, and conversationally with clear pacing.",
     "customPersonalities": [],
     "dictationRefinement": True,
-    "autoSpeakReplies": False,
+    "autoSpeakReplies": True,
+    "saveVoiceAudioFiles": False,
     "cpuThreads": 6,
 }
 
@@ -309,7 +310,8 @@ class VoiceLibraryManager:
         cfg["volume"] = max(0.0, min(1.5, float(cfg.get("volume") or 1.0)))
         cfg["cpuThreads"] = int(cfg.get("cpuThreads") if cfg.get("cpuThreads") in (4, 6, 8) else 6)
         cfg["dictationRefinement"] = bool(cfg.get("dictationRefinement", True))
-        cfg["autoSpeakReplies"] = bool(cfg.get("autoSpeakReplies", False))
+        cfg["autoSpeakReplies"] = bool(cfg.get("autoSpeakReplies", True))
+        cfg["saveVoiceAudioFiles"] = bool(cfg.get("saveVoiceAudioFiles", False))
         return cfg
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:

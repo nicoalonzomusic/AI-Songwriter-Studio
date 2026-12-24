@@ -168,6 +168,7 @@ import {
 import {
   DEFAULT_AI_SESSION_MODEL_SETTINGS,
   DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS,
+  DEFAULT_PROTOOLS_COMPANION_STATE,
   buildAiSessionSnapshotText,
   detectAiTaskKindFromPrompt,
   normalizeAiSessionModelSettings,
@@ -185,7 +186,10 @@ import type {
   AiSessionSnapshotInput,
   AiStudioAction,
   AiVoiceBehaviorSettings,
+  AiVoiceSystemState,
+  ProToolsCompanionState,
 } from './aiWorkspaceTypes';
+import { ProToolsCompanionPanel } from './ProToolsCompanionPanel';
 import {
   isDevEditorPreviewHost,
   readUniversalClipboard,
@@ -1404,6 +1408,14 @@ export default function App() {
   aiWorkspaceProjectsRef.current = aiWorkspaceProjects;
   const aiWorkspaceModelSettingsRef = useRef<AiSessionModelSettings>(aiWorkspaceModelSettings);
   aiWorkspaceModelSettingsRef.current = aiWorkspaceModelSettings;
+  const [proToolsCompanion, setProToolsCompanion] = useState<ProToolsCompanionState>(() => ({
+    ...DEFAULT_PROTOOLS_COMPANION_STATE,
+    geometry: { ...DEFAULT_PROTOOLS_COMPANION_STATE.geometry },
+    magicWandPos: { ...DEFAULT_PROTOOLS_COMPANION_STATE.magicWandPos },
+  }));
+  const proToolsCompanionRef = useRef<ProToolsCompanionState>(proToolsCompanion);
+  proToolsCompanionRef.current = proToolsCompanion;
+  const [voiceStateSnapshot, setVoiceStateSnapshot] = useState<AiVoiceSystemState | null>(null);
 
   // Studio preview state
   const [preview, setPreview] = useState<PreviewProject>(INITIAL_PREVIEW);
@@ -1572,17 +1584,23 @@ export default function App() {
   activeSheetIdRef.current = activeSheetId;
 
   const [setupOpen, setSetupOpen] = useState<boolean>(true);
-  type TopbarOrderId = 'setup' | 'preview' | 'studio' | 'ai';
-  const DEFAULT_TOPBAR_ORDER: TopbarOrderId[] = ['setup', 'preview', 'studio', 'ai'];
+  type TopbarOrderId = 'setup' | 'preview' | 'studio' | 'ai' | 'protools';
+  const DEFAULT_TOPBAR_ORDER: TopbarOrderId[] = ['setup', 'preview', 'studio', 'ai', 'protools'];
   const [topbarTabOrder, setTopbarTabOrder] = useState<TopbarOrderId[]>(() => {
     try {
+      const migrated = window.localStorage.getItem('songwriter_topbar_nav_order_v3_migrated') === '1';
+      if (!migrated) {
+        window.localStorage.setItem('songwriter_topbar_nav_order_v3_migrated', '1');
+        window.localStorage.setItem('songwriter_topbar_nav_order', JSON.stringify(DEFAULT_TOPBAR_ORDER));
+        return DEFAULT_TOPBAR_ORDER;
+      }
       const saved = JSON.parse(window.localStorage.getItem('songwriter_topbar_nav_order') || 'null');
       if (Array.isArray(saved)) {
         const valid = saved.filter((x): x is TopbarOrderId =>
-          x === 'setup' || x === 'preview' || x === 'studio' || x === 'ai'
+          x === 'setup' || x === 'preview' || x === 'studio' || x === 'ai' || x === 'protools'
         );
         const unique = Array.from(new Set<TopbarOrderId>([...valid, ...DEFAULT_TOPBAR_ORDER]));
-        if (unique.length === 4) return unique;
+        if (unique.length === DEFAULT_TOPBAR_ORDER.length) return unique;
       }
     } catch {}
     return DEFAULT_TOPBAR_ORDER;
@@ -3261,6 +3279,7 @@ export default function App() {
         aiBots: aiWorkspaceBotsRef.current as unknown as Array<Record<string, unknown>>,
         aiProjects: aiWorkspaceProjectsRef.current as unknown as Array<Record<string, unknown>>,
         aiModelSettings: aiWorkspaceModelSettingsRef.current as unknown as Record<string, unknown>,
+        proToolsCompanion: proToolsCompanionRef.current as unknown as Record<string, unknown>,
       },
       dawSession: dawStateSnapshotRef.current
         ? (dawStateSnapshotRef.current as unknown as Record<string, unknown>)
@@ -3385,6 +3404,31 @@ export default function App() {
     setAiWorkspaceProjects(Array.isArray(ai?.aiProjects) ? (ai.aiProjects as unknown as AiProjectItem[]) : []);
     setAiWorkspaceModelSettings(
       normalizeAiSessionModelSettings((ai?.aiModelSettings as Partial<AiSessionModelSettings> | null) || null)
+    );
+    const ptRaw = ai?.proToolsCompanion as Partial<ProToolsCompanionState> | null | undefined;
+    setProToolsCompanion(
+      ptRaw && typeof ptRaw === 'object'
+        ? {
+            panelOpen: Boolean(ptRaw.panelOpen),
+            minimized: Boolean(ptRaw.minimized),
+            windowMode: ptRaw.windowMode === 'float' ? 'float' : 'side_by_side',
+            geometry: {
+              x: Number.isFinite(Number(ptRaw.geometry?.x)) ? Number(ptRaw.geometry?.x) : DEFAULT_PROTOOLS_COMPANION_STATE.geometry.x,
+              y: Number.isFinite(Number(ptRaw.geometry?.y)) ? Number(ptRaw.geometry?.y) : DEFAULT_PROTOOLS_COMPANION_STATE.geometry.y,
+              width: Number.isFinite(Number(ptRaw.geometry?.width)) ? Math.max(340, Number(ptRaw.geometry?.width)) : DEFAULT_PROTOOLS_COMPANION_STATE.geometry.width,
+              height: Number.isFinite(Number(ptRaw.geometry?.height)) ? Math.max(420, Number(ptRaw.geometry?.height)) : DEFAULT_PROTOOLS_COMPANION_STATE.geometry.height,
+            },
+            magicWandPos: {
+              x: Number.isFinite(Number(ptRaw.magicWandPos?.x)) ? Number(ptRaw.magicWandPos?.x) : DEFAULT_PROTOOLS_COMPANION_STATE.magicWandPos.x,
+              y: Number.isFinite(Number(ptRaw.magicWandPos?.y)) ? Number(ptRaw.magicWandPos?.y) : DEFAULT_PROTOOLS_COMPANION_STATE.magicWandPos.y,
+            },
+            loopbackSource: ptRaw.loopbackSource === 'apollo_virtual' ? 'apollo_virtual' : 'wasapi_loopback',
+          }
+        : {
+            ...DEFAULT_PROTOOLS_COMPANION_STATE,
+            geometry: { ...DEFAULT_PROTOOLS_COMPANION_STATE.geometry },
+            magicWandPos: { ...DEFAULT_PROTOOLS_COMPANION_STATE.magicWandPos },
+          }
     );
 
     // Hydrate DAW session strictly isolated per session
@@ -9261,6 +9305,72 @@ export default function App() {
                       }`}
                     >
                       {setupOpen ? 'Hide Setup' : 'Setup'}
+                    </button>
+                  );
+                }
+                if (id === 'protools') {
+                  return (
+                    <button
+                      key="protools"
+                      ref={(el) => {
+                        topbarBtnRefs.current.protools = el;
+                      }}
+                      data-topbar-reorder-id="protools"
+                      type="button"
+                      data-testid="header-protools-launch-btn"
+                      aria-label="Pro Tools 2021 Side-by-Side Workspace Snap"
+                      title="Pro Tools"
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        topbarDragRef.current = { id: 'protools', startX: e.clientX, moved: false };
+                        setDraggingTopbarId('protools');
+                      }}
+                      onClick={(e) => {
+                        if (topbarSuppressClickRef.current === 'protools') {
+                          e.preventDefault();
+                          topbarSuppressClickRef.current = null;
+                          return;
+                        }
+                        setProToolsCompanion((prev) => {
+                          if (prev.panelOpen) {
+                            return {
+                              ...prev,
+                              panelOpen: false,
+                              minimized: false,
+                            };
+                          }
+                          void fetch('/api/protools/launch', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ sessionId: activeSessionRecord.sessionId }),
+                          }).catch(() => {});
+                          return {
+                            ...prev,
+                            panelOpen: true,
+                            minimized: false,
+                          };
+                        });
+                      }}
+                      className={`inline-flex items-center justify-center px-1.5 py-0.5 rounded shrink-0 transition-all duration-150 focus:outline-none ${
+                        draggingTopbarId === 'protools'
+                          ? 'cursor-grabbing scale-[1.03] opacity-90 z-10'
+                          : 'cursor-grab active:cursor-grabbing'
+                      } ${
+                        proToolsCompanion.panelOpen
+                          ? 'bg-zinc-800 border border-zinc-700 hover:bg-zinc-800 hover:border-zinc-500'
+                          : 'bg-transparent border border-transparent hover:bg-zinc-800'
+                      }`}
+                    >
+                      <img
+                        src="/assets/magic_wand_icon.svg"
+                        alt="Pro Tools"
+                        draggable={false}
+                        className={`w-6 h-6 object-contain block shrink-0 transition-all duration-150 ${
+                          proToolsCompanion.panelOpen
+                            ? 'opacity-100 brightness-110'
+                            : 'opacity-80 hover:opacity-100'
+                        }`}
+                      />
                     </button>
                   );
                 }
@@ -15602,6 +15712,60 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <ProToolsCompanionPanel
+        sessionId={activeSessionRecord.sessionId}
+        sessionName={
+          activeSessionRecord.mode === 'saved'
+            ? activeSessionRecord.sessionName
+            : preview.title || 'Untitled'
+        }
+        companionState={proToolsCompanion}
+        onUpdateCompanionState={(next) => setProToolsCompanion(next)}
+        threads={aiWorkspaceThreads}
+        activeThreadId={aiWorkspaceActiveThreadId}
+        onUpdateThreads={(nextThreads, nextActiveId) => {
+          setAiWorkspaceThreads(nextThreads);
+          setAiWorkspaceActiveThreadId(nextActiveId);
+        }}
+        bots={aiWorkspaceBots}
+        onUpdateBots={(nextBots) => setAiWorkspaceBots(nextBots)}
+        voiceSettings={lyricsVoiceSettings}
+        voiceState={voiceStateSnapshot}
+        onUpdateVoiceSettings={async (patch) => {
+          const merged = normalizeAiVoiceBehaviorSettings({ ...lyricsVoiceSettings, ...patch });
+          setLyricsVoiceSettings(merged);
+          try {
+            window.localStorage.setItem('songwriter_ai_voice_settings', JSON.stringify(merged));
+          } catch {}
+          try {
+            const resp = await fetch('/api/voice/settings', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...patch, sessionId: activeSessionRecord.sessionId }),
+            });
+            const data = await resp.json().catch(() => null);
+            if (data) setVoiceStateSnapshot(data);
+          } catch {}
+        }}
+        onRefreshVoiceState={async () => {
+          try {
+            const resp = await fetch(
+              `/api/voice/state?sessionId=${encodeURIComponent(activeSessionRecord.sessionId)}`
+            );
+            const data = await resp.json().catch(() => null);
+            if (data) {
+              setVoiceStateSnapshot(data);
+              if (data.settings) setLyricsVoiceSettings(normalizeAiVoiceBehaviorSettings(data.settings));
+            }
+          } catch {}
+        }}
+        modelSettings={aiWorkspaceModelSettings}
+        sessionSnapshot={buildActiveAiSessionSnapshot()}
+        sessionSnapshotText={buildAiSessionSnapshotText(buildActiveAiSessionSnapshot())}
+        onNavigateTab={(t) => setActiveTab(t)}
+        isInLyricsView={activeTab === 'preview'}
+      />
 
       <GlobalSaveToastBanner message={globalSaveToast} />
       <StudioTooltipLayer />

@@ -1351,143 +1351,6 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         </div>
       </div>
 
-      {/* Developer Voice Diagnostics Section (Sections 6, 8, 9) */}
-      <div className="p-3 rounded-xl bg-[#0e0e10] border border-zinc-700 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setDiagnosticsOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 font-semibold text-zinc-100 cursor-pointer"
-          >
-            {diagnosticsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-            <Activity className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Voice Diagnostics (Kokoro-82M Neural Identity Verification)</span>
-          </button>
-          <button
-            type="button"
-            disabled={diagRunning}
-            onClick={() => void handleRunTestAll11Voices()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[11px] cursor-pointer"
-          >
-            <RefreshCw className={`w-3 h-3 ${diagRunning ? 'animate-spin' : ''}`} />
-            <span>{diagRunning ? 'TESTING ALL 11 VOICES...' : 'TEST ALL 11 VOICES'}</span>
-          </button>
-        </div>
-
-        {diagnosticsOpen && (
-          <div className="space-y-2 pt-1">
-            <div className="p-2 rounded bg-[#141417] border border-zinc-800 text-[10px] text-zinc-300 space-y-1">
-              <div>
-                <span className="font-semibold text-zinc-100">Model:</span>{' '}
-                <span className="font-mono">{KOKORO_OFFICIAL_MODEL_ID}</span>
-                {' • '}
-                <span className="font-semibold text-zinc-100">Voice Embedding Verification:</span>{' '}
-                {!assetVerification.checked ? (
-                  <span className="text-zinc-400">Checking .bin voice tensors...</span>
-                ) : assetVerification.error ? (
-                  <span className="text-red-300">{assetVerification.error}</span>
-                ) : (
-                  <span className={assetVerification.allPresent && assetVerification.allDistinctEmbeddings ? 'text-emerald-300' : 'text-red-300'}>
-                    {assetVerification.voices?.length || 0}/11 .bin embeddings verified,{' '}
-                    {assetVerification.allDistinctEmbeddings ? '11/11 unique SHA-256 vectors' : 'DUPLICATE EMBEDDING DETECTED'}
-                  </span>
-                )}
-              </div>
-              <div className="text-zinc-400">
-                Test sentence: &ldquo;Hello! My name is [VOICE NAME]. I am speaking to you using my own individual voice. It is wonderful to meet you today.&rdquo;
-              </div>
-            </div>
-
-            {diagEntries.length > 0 && (
-              <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
-                {diagEntries.map((row) => (
-                  <div
-                    key={row.voiceId}
-                    className={`p-2 rounded-lg border text-[10px] space-y-1 ${
-                      row.status === 'fail'
-                        ? 'bg-red-950/30 border-red-800'
-                        : row.status === 'pass'
-                          ? 'bg-[#141417] border-zinc-800'
-                          : 'bg-[#141417] border-zinc-800/60'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span
-                          className={`px-1.5 py-0.5 rounded font-bold uppercase ${
-                            row.status === 'pass'
-                              ? 'bg-emerald-900/70 text-emerald-200'
-                              : row.status === 'fail'
-                                ? 'bg-red-900/70 text-red-200'
-                                : row.status === 'running'
-                                  ? 'bg-amber-900/70 text-amber-200'
-                                  : 'bg-zinc-800 text-zinc-400'
-                          }`}
-                        >
-                          {row.status}
-                        </span>
-                        <span className="font-bold text-zinc-100">{row.shortName}</span>
-                        <span className="font-mono text-zinc-400">{row.voiceId}</span>
-                        <span className="text-zinc-500">({row.groupLabel})</span>
-                      </div>
-
-                      {row.objectUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void handlePlayDiagRow(row)}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold cursor-pointer ${
-                            playingDiagVoiceId === row.voiceId
-                              ? 'bg-red-700 text-white'
-                              : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100'
-                          }`}
-                        >
-                          {playingDiagVoiceId === row.voiceId ? (
-                            <>
-                              <Square className="w-2.5 h-2.5" />
-                              <span>Stop</span>
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-2.5 h-2.5" />
-                              <span>Play</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="text-zinc-400 flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span>Model: {row.modelUsed}</span>
-                      <span>Load: {row.modelLoadStatus}</span>
-                      {row.generationMs !== undefined && <span>Gen: {row.generationMs}ms</span>}
-                      {row.durationSec !== undefined && <span>Dur: {row.durationSec.toFixed(2)}s</span>}
-                      {row.analysis && (
-                        <>
-                          <span className="font-mono" title={row.analysis.wavSha256}>
-                            WAV SHA-256: {row.analysis.wavSha256.slice(0, 12)}
-                          </span>
-                          <span>RMS: {row.analysis.rms}</span>
-                          <span>Centroid: {row.analysis.spectralCentroidProxyHz} Hz</span>
-                        </>
-                      )}
-                      {row.differsFromOthers !== undefined && (
-                        <span className={row.differsFromOthers ? 'text-emerald-300 font-semibold' : 'text-red-300 font-semibold'}>
-                          {row.differsFromOthers
-                            ? 'Audio differs from all other voices'
-                            : `DUPLICATE AUDIO WITH: ${row.duplicateWith?.join(', ')}`}
-                        </span>
-                      )}
-                    </div>
-
-                    {row.error && <div className="text-red-300 font-mono break-words">Error: {row.error}</div>}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
       {/* 2. SPEED (Grok Behavior Control 2) */}
       <div className="p-3 rounded-xl bg-[#0e0e10] border border-zinc-800 space-y-2">
         <div className="flex items-center justify-between">
@@ -1822,6 +1685,33 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
             <span
               className={`block w-4 h-4 rounded-full transition-transform ${
                 settings.autoSpeakReplies ? 'translate-x-5 bg-zinc-950' : 'translate-x-0 bg-zinc-300'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-zinc-800/80">
+          <div>
+            <div className="font-semibold text-zinc-100">Save AI Voice Audio Files</div>
+            <div className="text-[11px] text-zinc-400">
+              Off by default: spoken TTS audio plays from RAM/temp and is discarded immediately. Toggle ON to archive WAV replies in the active session&apos;s AI Data folder.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(settings.saveVoiceAudioFiles)}
+            aria-label="Save AI Voice Audio Files"
+            onClick={() =>
+              void onUpdateSettings({ saveVoiceAudioFiles: !Boolean(settings.saveVoiceAudioFiles) })
+            }
+            className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+              settings.saveVoiceAudioFiles ? 'bg-emerald-400' : 'bg-zinc-700'
+            }`}
+          >
+            <span
+              className={`block w-4 h-4 rounded-full transition-transform ${
+                settings.saveVoiceAudioFiles ? 'translate-x-5 bg-zinc-950' : 'translate-x-0 bg-zinc-300'
               }`}
             />
           </button>

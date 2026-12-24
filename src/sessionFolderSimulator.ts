@@ -125,6 +125,7 @@ export interface CloudAiDataPayload {
   aiBots?: Array<Record<string, unknown>>;
   aiProjects?: Array<Record<string, unknown>>;
   aiModelSettings?: Record<string, unknown> | null;
+  proToolsCompanion?: Record<string, unknown> | null;
 }
 
 export interface CloudAisongManifest {
@@ -658,6 +659,7 @@ function emptyAiData(): CloudAiDataPayload {
     aiBots: [],
     aiProjects: [],
     aiModelSettings: null,
+    proToolsCompanion: null,
   };
 }
 

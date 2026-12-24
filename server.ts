@@ -16,6 +16,7 @@ import {
   buildParalinguisticPromptInstruction,
   clampParalinguisticRate,
   normalizeCustomParalinguisticCues,
+  sanitizeVisibleAssistantReply,
 } from './src/paralinguisticCues';
 
 const WINDOWS_APP_DIR = path.resolve(process.cwd(), 'windows_app');
@@ -2970,13 +2971,17 @@ export function createApiApp(options?: {
       '- {"type":"daw_update_track","trackName":"Lead Vocal","volumeDb":-2,"pan":0.1,"muted":false,"solo":false}\n' +
       '- {"type":"generate_image","prompt":"detailed visual prompt","aspectRatio":"1:1","addAsReference":true}\n';
 
-    const systemInstruction =
+      const proToolsContextText =
+        typeof body.proToolsContextText === 'string' && body.proToolsContextText.trim()
+          ? `\nLIVE PRO TOOLS 2021 & LOOPBACK DSP CONTEXT (ACTIVE SESSION):\n${body.proToolsContextText.trim().slice(0, 4000)}\n`
+          : '';
+      const systemInstruction =
       'You are the integrated AI Assistant inside AI Songwriter Studio.\n' +
-      'You have live cross-window visibility into the user\'s active session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, Studio Bots, and Studio DAW tracks/buses/routing/plugins).\n' +
+      'You have live cross-window visibility into the user\'s active session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, Studio Bots, and Studio DAW / Pro Tools 2021 tracks, buses, routing, plugins, and live loopback DSP telemetry).\n' +
       'BEHAVIOR RULES:\n' +
-      '1. Be direct, creative, uninhibited, and helpful like a real human collaborator with ZERO artificial app-side censorship, lecturing, or hidden blocks.\n' +
+      '1. Respond naturally, directly, warmly, and concisely like texting or talking with a real human collaborator (similar to grok.com). NEVER output internal reasoning, cue planning, cue counts, percentages, bracketed vocal/emotion tags, "Ready!", or a leading "Draft:" prefix unless the user explicitly asks for them.\n' +
       '2. When audio or image files are attached in this request, genuinely listen to / look at them and base your critique, BPM/key/vibe notes, and mixing/songwriting advice on their actual content.\n' +
-      '3. Be 100% transparent about capabilities: NEVER pretend a local offline engine (llama.cpp, faster-whisper/whisper.cpp, Kokoro/Piper, stable-diffusion.cpp, ACE-Step 1.5, or a native Windows VST3 binary) executed when running in Cloud Preview or when missing.\n' +
+      '3. Be honest about capabilities ONLY when directly relevant (never randomly bring up local engines on casual chat like "are you there?"). Never pretend a missing local offline engine executed.\n' +
       `   Configured Slots: LLM=${activeSlots?.llm || finalChatModel}, Task=${taskHint}, STT=${activeSlots?.stt || 'auto'}, TTS=${activeSlots?.tts || 'auto'}, Image=${activeSlots?.image || 'auto'}, Music=${activeSlots?.music || 'ACE-Step 1.5 (Reserved — Not Installed Yet)'}.\n` +
       '4. If ANY requested action cannot be completed technically, state the EXACT technical reason AND give the exact step-by-step fix.\n' +
       voiceCallSection +
@@ -2984,6 +2989,7 @@ export function createApiApp(options?: {
       botSection +
       actionSpec +
       pluginListLine +
+      proToolsContextText +
       `\nLIVE SESSION SNAPSHOT:\n${sessionSnapshotText || '(no active session details)'}${mentionLines}`;
 
     if (!ai) {
@@ -3085,10 +3091,15 @@ export function createApiApp(options?: {
       }
 
       const { cleanText, studioActions } = parseStudioActionsFromAssistantText(rawAssistantText);
+      const visibleCleanText = sanitizeVisibleAssistantReply(
+        cleanText,
+        userMessage,
+        customParalinguisticCues
+      );
 
       res.json({
         ok: true,
-        assistantText: cleanText,
+        assistantText: visibleCleanText || cleanText,
         modelUsed: usedModel,
         taskRouted: taskHint,
         studioActions,
@@ -3692,6 +3703,134 @@ export function createApiApp(options?: {
     } catch (err) {
       res.status(500).json({ error: `Failed to package bundle: ${String(err)}` });
     }
+  });
+
+  // --- Pro Tools 2021 Companion Bridge (Cloud Preview simulated telemetry + sidecar proxy) ---
+  app.get('/api/protools/icon', (_req, res) => {
+    const wandSvgPath = path.resolve(process.cwd(), 'public', 'assets', 'magic_wand_icon.svg');
+    if (fs.existsSync(wandSvgPath)) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.sendFile(wandSvgPath);
+      return;
+    }
+    const hatPath = path.resolve(
+      process.cwd(),
+      'public',
+      'assets',
+      'aistudio',
+      'magic-hat-1_ff414c2d.jpg'
+    );
+    if (fs.existsSync(hatPath)) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.sendFile(hatPath);
+      return;
+    }
+    const pngPath = path.resolve(
+      process.cwd(),
+      'public',
+      'assets',
+      'aistudio',
+      'pro-tools-pro-laptop-music-professional-3cd7c6fe44c50872d17bdcfcca3b7002_af649d64.png'
+    );
+    if (fs.existsSync(pngPath)) {
+      res.setHeader('Content-Type', 'image/png');
+      res.sendFile(pngPath);
+      return;
+    }
+    const svgPath = path.resolve(process.cwd(), 'public', 'assets', 'protools_icon.svg');
+    if (fs.existsSync(svgPath)) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.sendFile(svgPath);
+      return;
+    }
+    res.status(404).end();
+  });
+
+  app.get('/api/protools/status', async (req, res) => {
+    const sid = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const qs = sid ? `?sessionId=${encodeURIComponent(sid)}` : '';
+    const proxied = await tryVoiceSidecar(`/api/protools/status${qs}`, 'GET');
+    if (proxied && proxied.status < 500) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json({
+      platform: 'cloud_preview',
+      proToolsInstalled: false,
+      proToolsExePath: null,
+      iconUrl: '/api/protools/icon',
+      cloudPreviewNote:
+        'Cloud Preview simulates Pro Tools 2021 status & DSP telemetry. Real Pro Tools 2021 launching, local ProTools.exe icon extraction, AAX scanning (C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins\\), and WASAPI / Apollo Twin USB loopback capture run inside windows_app/.',
+      aaxPluginCount: 42,
+      aaxPluginDir: 'C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins\\',
+      aaxPlugins: [
+        { name: 'FabFilter Pro-Q 3', category: 'EQ / Filter' },
+        { name: 'EQ3 7-Band', category: 'EQ / Filter' },
+        { name: 'UAD 1176LN Rev E', category: 'Dynamics' },
+        { name: 'UAD LA-2A Silver', category: 'Dynamics' },
+        { name: 'Valhalla VintageVerb', category: 'Reverb' },
+        { name: 'Soundtoys EchoBoy', category: 'Delay' },
+        { name: 'Auto-Tune Pro', category: 'Pitch / Tuning' },
+        { name: 'FabFilter Pro-DS', category: 'De-Esser' },
+        { name: 'FabFilter Pro-L 2', category: 'Dynamics' },
+      ],
+      sessionId: sid || null,
+      linkedPtxPath: null,
+      sessionInfo: null,
+      vocalTranscripts: {},
+      dsp: {
+        running: false,
+        source: 'simulated',
+        sampleRate: 48000,
+        latest: null,
+      },
+    });
+  });
+
+  app.post('/api/protools/launch', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/protools/launch', 'POST', req.body || {});
+    if (proxied && proxied.status < 500) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json({
+      ok: false,
+      action: 'cloud_preview_simulated',
+      message:
+        'Simulated in Cloud Preview. Real Pro Tools 2021 launching and .ptx window focusing run locally in windows_app/.',
+    });
+  });
+
+  app.post('/api/protools/scan-aax', async (_req, res) => {
+    const proxied = await tryVoiceSidecar('/api/protools/scan-aax', 'POST', {});
+    if (proxied && proxied.status < 500) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json({
+      ok: true,
+      simulated: true,
+      count: 42,
+      pluginDir: 'C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins\\',
+    });
+  });
+
+  app.post('/api/protools/dsp/start', async (req, res) => {
+    const proxied = await tryVoiceSidecar('/api/protools/dsp/start', 'POST', req.body || {});
+    if (proxied && proxied.status < 500) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json({ ok: true, simulated: true, running: true, source: req.body?.source || 'wasapi_loopback' });
+  });
+
+  app.post('/api/protools/dsp/stop', async (_req, res) => {
+    const proxied = await tryVoiceSidecar('/api/protools/dsp/stop', 'POST', {});
+    if (proxied && proxied.status < 500) {
+      res.status(proxied.status).json(proxied.payload);
+      return;
+    }
+    res.json({ ok: true, simulated: true, running: false });
   });
 
   return app;

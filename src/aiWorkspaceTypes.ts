@@ -371,15 +371,27 @@ export function buildAiMentionCandidates(snap: AiSessionSnapshotInput): AiMentio
   });
 
   snap.imageReferences.forEach((im, idx) => {
+    const imgNum = idx + 1;
+    const rawName = im.name || `Image ${imgNum}`;
     items.push({
       key: `image_ref:${im.id || idx}`,
       type: 'Image Reference',
-      label: im.name,
-      contextText: `Image Reference '${im.name}' | Description=${im.description || im.vibeSummary || 'uploaded artwork'}`,
+      label: `Image ${imgNum} (${rawName})`,
+      contextText: `Image Reference #${imgNum} ('image ${imgNum}' / '${rawName}') | Description=${im.description || im.vibeSummary || 'uploaded artwork'}`,
     });
   });
 
   const tracks = snap.dawSession?.tracks || [];
+  if (tracks.length > 0) {
+    items.push({
+      key: 'studio_daw_all',
+      type: 'DAW Track',
+      label: `Studio DAW (${tracks.length} tracks)`,
+      contextText: `Studio DAW Session (${snap.dawSession?.sampleRate || 48000}Hz/${snap.dawSession?.bitDepth || 24}-bit, ${tracks.length} tracks): ${tracks
+        .map((t) => `${t.name || 'Track'} [${t.type || 'audio'}] vol=${t.volumeDb ?? 0}dB`)
+        .join('; ')}`,
+    });
+  }
   tracks.forEach((trk, idx) => {
     const tType = String(trk.type || 'audio').toLowerCase();
     const kind: AiMentionRef['type'] = tType === 'aux' || tType === 'master' ? 'Bus / Aux' : 'DAW Track';
@@ -394,6 +406,66 @@ export function buildAiMentionCandidates(snap: AiSessionSnapshotInput): AiMentio
   });
 
   return items;
+}
+
+/**
+ * Automatically resolve inline @mentions (e.g. "@image 1", "@MyBeat.wav", "@Studio DAW", "@Pro Tools 2021")
+ * directly from raw user text so ANY AI model receives exact referenced asset context even without clicking the popup.
+ */
+export function resolveInlineAtMentions(
+  rawText: string,
+  candidates: AiMentionRef[],
+  alreadySelected: AiMentionRef[] = []
+): AiMentionRef[] {
+  const text = String(rawText || '');
+  const out: AiMentionRef[] = [...alreadySelected];
+  const seen = new Set(out.map((m) => m.key));
+  const lower = text.toLowerCase();
+  if (!lower.includes('@')) return out;
+
+  // Match "@image 1", "@image1", "@img 2", etc.
+  const imgMatches = Array.from(lower.matchAll(/@(?:image|img)\s*(\d+)\b/g));
+  for (const m of imgMatches) {
+    const n = m[1];
+    const hit = candidates.find(
+      (c) =>
+        c.type === 'Image Reference' &&
+        (c.label.toLowerCase().startsWith(`image ${n} `) ||
+          c.label.toLowerCase() === `image ${n}` ||
+          c.contextText.toLowerCase().includes(`image reference #${n} `))
+    );
+    if (hit && !seen.has(hit.key)) {
+      seen.add(hit.key);
+      out.push(hit);
+    }
+  }
+
+  // Match any candidate by @label or @filename (longest label first)
+  const sorted = [...candidates].sort((a, b) => b.label.length - a.label.length);
+  for (const c of sorted) {
+    if (seen.has(c.key)) continue;
+    const lblLower = c.label.toLowerCase();
+    const baseNoExt = lblLower.replace(/\.[a-z0-9]{2,5}$/i, '');
+    const parenStripped = lblLower.replace(/\s*\([^)]*\)\s*/g, '').trim();
+    const probeTerms = Array.from(
+      new Set([lblLower, parenStripped, baseNoExt].filter((s) => s.length >= 2))
+    );
+    if (
+      probeTerms.some((term) => lower.includes(`@${term}`)) ||
+      (c.type === 'Image Reference' &&
+        (() => {
+          const m = c.label.match(/\(([^)]+)\)/);
+          const fn = m ? m[1].toLowerCase() : '';
+          const fnNoExt = fn.replace(/\.[a-z0-9]{2,5}$/i, '');
+          return (fn.length >= 2 && lower.includes(`@${fn}`)) || (fnNoExt.length >= 2 && lower.includes(`@${fnNoExt}`));
+        })())
+    ) {
+      seen.add(c.key);
+      out.push(c);
+    }
+  }
+
+  return out;
 }
 
 export function buildAiSessionSnapshotText(snap: AiSessionSnapshotInput): string {
@@ -585,8 +657,65 @@ export interface AiVoiceBehaviorSettings {
   customPersonalities?: CustomVoicePersonality[];
   dictationRefinement: boolean;
   autoSpeakReplies: boolean;
+  saveVoiceAudioFiles?: boolean;
   cpuThreads: 4 | 6 | 8;
 }
+
+export interface ProToolsBandEnergy {
+  db: number;
+  pct: number;
+}
+
+export interface ProToolsLiveDspSnapshot {
+  timestamp: string;
+  source: 'wasapi_loopback' | 'apollo_virtual' | 'simulated' | string;
+  sampleRate: number;
+  frames: number;
+  integratedLufs: number;
+  shortTermLufs: number;
+  truePeakDbtp: number;
+  rmsDbfs: number;
+  crestFactorDb: number;
+  dynamicRangeDb: number;
+  stereoWidth: number;
+  phaseCorrelation: number;
+  bands: {
+    sub: ProToolsBandEnergy;
+    bass: ProToolsBandEnergy;
+    lowMid: ProToolsBandEnergy;
+    mid: ProToolsBandEnergy;
+    presence: ProToolsBandEnergy;
+    brilliance: ProToolsBandEnergy;
+    air: ProToolsBandEnergy;
+  };
+  warnings: string[];
+}
+
+export interface ProToolsCompanionGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ProToolsCompanionState {
+  panelOpen: boolean;
+  minimized: boolean;
+  windowMode: 'side_by_side' | 'float';
+  geometry: ProToolsCompanionGeometry;
+  magicWandPos: { x: number; y: number };
+  loopbackSource: 'wasapi_loopback' | 'apollo_virtual';
+  linkedPtxPath?: string;
+}
+
+export const DEFAULT_PROTOOLS_COMPANION_STATE: ProToolsCompanionState = {
+  panelOpen: false,
+  minimized: false,
+  windowMode: 'side_by_side',
+  geometry: { x: 760, y: 64, width: 470, height: 610 },
+  magicWandPos: { x: 1180, y: 540 },
+  loopbackSource: 'wasapi_loopback',
+};
 
 export interface AiVoiceSystemState {
   voicesDir?: string;
@@ -665,7 +794,8 @@ export const DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS: AiVoiceBehaviorSettings = {
   personalityInstructions: VOICE_PERSONALITY_PRESETS[0].instructions,
   customPersonalities: [],
   dictationRefinement: true,
-  autoSpeakReplies: false,
+  autoSpeakReplies: true,
+  saveVoiceAudioFiles: false,
   cpuThreads: 6,
 };
 
@@ -759,6 +889,8 @@ export function normalizeAiVoiceBehaviorSettings(
       raw?.dictationRefinement !== undefined ? Boolean(raw.dictationRefinement) : d.dictationRefinement,
     autoSpeakReplies:
       raw?.autoSpeakReplies !== undefined ? Boolean(raw.autoSpeakReplies) : d.autoSpeakReplies,
+    saveVoiceAudioFiles:
+      raw?.saveVoiceAudioFiles !== undefined ? Boolean(raw.saveVoiceAudioFiles) : Boolean(d.saveVoiceAudioFiles),
     cpuThreads: threads,
   };
 }

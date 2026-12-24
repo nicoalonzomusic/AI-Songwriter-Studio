@@ -13,12 +13,15 @@
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <button id="btnToggleSetup" class="nav-btn btn-setup-toggle active" type="button" aria-expanded="true">Hide Setup</button>
       <span class="brand">AI Songwriter Studio</span>
       <nav class="nav-tabs" aria-label="Workspace views">
-        <button class="nav-btn active" data-tab="studio" type="button">Lyrics</button>
-        <button class="nav-btn" data-tab="daw" type="button">Studio</button>
-        <button class="nav-btn" data-tab="ai" type="button">AI</button>
+        <button id="btnToggleSetup" class="nav-btn btn-setup-toggle active" data-topbar-reorder-id="setup" type="button" aria-expanded="true">Hide Setup</button>
+        <button class="nav-btn active" data-tab="studio" data-topbar-reorder-id="preview" type="button">Lyrics</button>
+        <button class="nav-btn" data-tab="daw" data-topbar-reorder-id="studio" type="button">Studio</button>
+        <button class="nav-btn" data-tab="ai" data-topbar-reorder-id="ai" type="button">AI</button>
+        <button id="btnLaunchProTools" class="nav-btn btn-protools-launch" data-topbar-reorder-id="protools" type="button" title="Pro Tools" aria-label="Pro Tools 2021 Side-by-Side Workspace Snap" style="display:inline-flex;align-items:center;justify-content:center;padding:2px 6px;cursor:grab;">
+          <img id="imgProToolsLaunchIcon" src="/assets/magic_wand_icon.svg" alt="Pro Tools" width="24" height="24" draggable="false" style="display:block;object-fit:contain;opacity:0.82;transition:opacity 150ms,filter 150ms;" />
+        </button>
         <button class="nav-btn" data-tab="diagnostics" type="button" title="Run app checks and view diagnostics">Diagnostics</button>
       </nav>
     </div>
@@ -540,11 +543,11 @@
         </div>
         <div class="ai-topbar-right">
           <button id="btnAiStopSpeaking" class="btn btn-compact ai-stop-speaking-btn hidden" type="button" title="Stop Voice playback">Stop Speaking</button>
-          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button" aria-haspopup="menu" aria-expanded="false" title="Open Voice and AI Model settings">Settings &darr;</button>
+          <button id="btnAiModelsSettings" class="btn btn-secondary btn-compact" type="button" aria-haspopup="menu" aria-expanded="false" title="Settings">Settings &darr;</button>
           <div id="aiSettingsPopover" class="ai-settings-popover hidden" role="menu" aria-label="AI Workspace Settings">
-            <button id="btnAiOpenVoiceSettings" class="ai-settings-pop-item" type="button" role="menuitem" title="Configure voice, speed, personality, and custom voices">
+            <button id="btnAiOpenVoiceSettings" class="ai-settings-pop-item" type="button" role="menuitem" title="Customize &amp; create voice">
               <strong>Voice</strong>
-              <span>Speed, Personality, Create Voice</span>
+              <span>Customize &amp; create voice</span>
             </button>
             <button id="btnAiOpenModelsSettings" class="ai-settings-pop-item" type="button" role="menuitem" title="Configure per-task AI model routing">
               <strong>AI Models</strong>
@@ -820,8 +823,12 @@
             </div>
 
             <label class="pt-dash-checkbox-label">
-              <input id="chkAutoSpeakReplies" type="checkbox" />
+              <input id="chkAutoSpeakReplies" type="checkbox" checked />
               <span>Auto-Speak AI Replies sentence-by-sentence</span>
+            </label>
+            <label class="pt-dash-checkbox-label" style="margin-top:6px">
+              <input id="chkSaveVoiceAudioFiles" type="checkbox" />
+              <span>Save AI Voice Audio Files (Off by default — audio plays from RAM/temp and is discarded)</span>
             </label>
 
             <div class="field" style="margin-top:8px">
@@ -1459,6 +1466,7 @@
   <script src="/daw.js"></script>
   <script src="/session_dashboard.js"></script>
   <script src="/ai_workspace.js"></script>
+  <script src="/protools_companion.js"></script>
   <script src="/app.js"></script>
   <script src="/spellcheck.js"></script>
 </body>

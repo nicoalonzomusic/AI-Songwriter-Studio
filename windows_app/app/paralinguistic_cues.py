@@ -485,6 +485,156 @@ def apply_paralinguistic_rate_to_text(
     return re.sub(r"\s{2,}", " ", " ".join(out_clauses)).strip()
 
 
+def user_explicitly_asked_for_cues(user_message: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(paralinguistic|vocal cues?|sound cues?|bracket(?:ed)? cues?|bracket(?:ed)? tags?|show (?:me )?(?:the )?cues|list (?:all )?(?:the )?cues|what cues|which cues|include \[)",
+            str(user_message or ""),
+            re.IGNORECASE,
+        )
+    )
+
+
+def user_explicitly_asked_for_draft(user_message: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(draft|rough draft|first draft|write a draft|create a draft|give me a draft|email draft|lyric draft|show draft)\b",
+            str(user_message or ""),
+            re.IGNORECASE,
+        )
+    )
+
+
+_META_PLANNING_LINE_RE = re.compile(
+    r"(stick to active built-in cues|active built-in cues:|active custom user expressive cues|"
+    r"check cue count|cue count:|right on target for\s*\d+%|targeting roughly\s*\d+%|"
+    r"sentences?,\s*\d+\s*cues?\s*=|mention nothing false about local engines|"
+    r"paralinguistic expressive cues are|let['’]?s use\s+\[|"
+    r"just respond naturally\.?\s*ready!?|wait,?\s*stick to|no false claims about local engines)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_visible_assistant_reply(
+    text: str,
+    user_message: str = "",
+    custom_cues: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Strip leaked cue planning, meta-commentary, inline bracketed cues, and unrequested Draft: prefixes."""
+    if not text:
+        return ""
+    keep_cues = user_explicitly_asked_for_cues(user_message)
+    keep_draft = user_explicitly_asked_for_draft(user_message)
+    out = str(text).replace("\r\n", "\n").strip()
+
+    code_blocks: List[str] = []
+
+    def _stash_code(m: re.Match) -> str:
+        idx = len(code_blocks)
+        code_blocks.append(m.group(0))
+        return f"\x00CODEBLOCK_{idx}\x00"
+
+    out = re.sub(r"```[\s\S]*?```", _stash_code, out)
+
+    if not keep_cues:
+        out = re.sub(r"<(think|thinking|reasoning|scratchpad)>[\s\S]*?</\1>", "", out, flags=re.IGNORECASE)
+        parts = re.split(
+            r"\n?\s*(?:\*{0,2}(?:Draft|Final(?:\s+(?:Reply|Response|Answer))?|Response|Reply|Actual\s+Response)\*{0,2}\s*:|Ready!)\s*",
+            out,
+            flags=re.IGNORECASE,
+        )
+        if len(parts) > 1:
+            first_part = parts[0] or ""
+            rest = "\n".join(parts[1:]).strip()
+            first_is_meta = bool(_META_PLANNING_LINE_RE.search(first_part)) or (
+                bool(re.search(r"\[[^\]\n]{1,60}\]", first_part))
+                and bool(re.search(r"\b(wait|let['’]?s|check|target|percent|%|cues?|warm/friendly|respond naturally|ready|tone|local engines?)\b", first_part, re.IGNORECASE))
+            )
+            if first_is_meta and rest:
+                out = rest
+
+        kept: List[str] = []
+        for line in out.split("\n"):
+            trimmed = line.strip()
+            if not trimmed:
+                kept.append(line)
+                continue
+            if _META_PLANNING_LINE_RE.search(trimmed):
+                continue
+            if re.match(r"^\[[^\]]*(?:—|--|wait,|stick to|cue|target)[^\]]*\]", trimmed, re.IGNORECASE):
+                continue
+            if re.match(r"^(?:let['’]?s\s+check|note to self|internal check|cue check|tone check|reasoning|planning)\b", trimmed, re.IGNORECASE):
+                continue
+            if re.match(r"^ready!$", trimmed, re.IGNORECASE):
+                continue
+            kept.append(line)
+        out = "\n".join(kept).strip()
+
+        out = re.sub(
+            r"\[[^\]\r\n]{1,120}(?:wait,|stick to|built-in cues|cue count|%|local engines)[^\]\r\n]*\]",
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            r"Let['’]?s use\s+(?:`?\[[^\]\r\n]+\]`?(?:\s*,\s*|\s+and\s+|\s+etc\.?)*)+\.?",
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            r"Let['’]?s check cue count:[^.\n]*\.?\s*(?:\([^)]*\)\.?)?",
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"Also mention nothing false about local engines[^.\n]*\.?", "", out, flags=re.IGNORECASE)
+
+        def _repl_star(m: re.Match) -> str:
+            inner = m.group(1).strip()
+            if resolve_paralinguistic_cue(inner, custom_cues):
+                return " "
+            if re.match(
+                r"^(chuckles?|laughs?|giggles?|sighs?|gasps?|smiles?|grins?|winks?|nods?|blushes?|whispers?|yawns?|coughs?|sniffs?|inhales?|exhales?|pauses?|clears?\s+throat|groans?|scoffs?|snickers?|smirks?|shrugs?)$",
+                inner,
+                re.IGNORECASE,
+            ):
+                return " "
+            return m.group(0)
+
+        def _repl_bracket(m: re.Match) -> str:
+            inner = m.group(1).strip()
+            if _SONG_SECTION_RE.match(inner):
+                return m.group(0)
+            if resolve_paralinguistic_cue(inner, custom_cues):
+                return ""
+            if re.match(
+                r"^(warm|friendly|gentle|happy|playful|silly|sweet|soft|softly|calm|excited|sad|angry|sarcastic|tease|teasing|flirty|intimate|breathy|naughty|optimistic|cheerful|curious|serious|thoughtful|quiet|whisper|whispered|whispering|loud|dramatic|heroic|narrator|roasting|dry|deadpan|nervous|proud|shy|relieved|surprised|confused|tired|sleepy|warmly|gently|happily|playfully|quietly|loudly|kindly|casually|sincerely)(\s*[/,&+\-–—]\s*[a-z\s]{2,28})*$",
+                inner,
+                re.IGNORECASE,
+            ):
+                return ""
+            return m.group(0)
+
+        out = re.sub(r"\*([a-zA-Z][a-zA-Z\s-]{1,36})\*", _repl_star, out)
+        out = re.sub(r"\[([^\]\r\n]{1,120})\]", _repl_bracket, out)
+
+    if not keep_draft:
+        out = re.sub(
+            r"^\s*(?:\*{0,2}(?:Draft|Final\s*(?:Reply|Response|Answer)|Response|Reply|Assistant)\*{0,2}\s*:\s*)+",
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+
+    out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    out = "\n".join(line.strip() for line in out.split("\n")).strip()
+    out = re.sub(r"\x00CODEBLOCK_(\d+)\x00", lambda m: code_blocks[int(m.group(1))], out)
+    return out
+
+
 def build_paralinguistic_prompt_instruction(
     rate_percent: int,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
@@ -495,15 +645,9 @@ def build_paralinguistic_prompt_instruction(
     excl = _build_excluded_set(disabled_cues, deleted_cues)
     if rate <= 0:
         return (
-            "Paralinguistic expressive cues are OFF (0%). Do NOT include bracketed vocal cues "
-            "like [laugh], [chuckle], [sigh], [gasp], [hmm], [clear throat], or [cough] anywhere in your reply."
+            "INTERNAL DELIVERY SETTING (SILENT — NEVER mention or echo): Keep tone neutral, direct, and natural. "
+            "Do NOT include any bracketed vocal tags, stage directions, cue names, percentages, or 'Draft:' labels."
         )
-    active_tags = [
-        c["tag"]
-        for c in BUILTIN_PARALINGUISTIC_CUES
-        if normalize_cue_tag_key(c["tag"]) not in excl and c["id"].lower() not in excl
-    ]
-    tags = ", ".join(active_tags)
     custom = [
         cc
         for cc in normalize_custom_paralinguistic_cues(custom_cues or [])
@@ -513,19 +657,24 @@ def build_paralinguistic_prompt_instruction(
     if custom:
         items = []
         for cc in custom:
-            trig = f" (triggers: {', '.join(cc['triggers'])})" if cc["triggers"] else ""
-            desc = f" — {cc['description']}" if cc.get("description") else ""
-            items.append(f"- {cc['tag']}{trig}{desc}")
-        custom_line = "\nACTIVE CUSTOM USER EXPRESSIVE CUES & STYLE DIRECTIVES (perform authentically with zero restrictions):\n" + "\n".join(items)
-    excl_line = ""
-    if excl:
-        excl_line = "\nDE-ACTIVATED / DISABLED CUES (DO NOT emit or use these right now): " + ", ".join(f"[{k}]" for k in sorted(excl)) + "."
+            desc_part = f" ({cc['description']})" if cc.get("description") else ""
+            items.append(f"{cc['tag'].strip('[]')}{desc_part}")
+        custom_line = (
+            "\nSubtle personality/attitude inspiration (express ONLY through natural word choice and rhythm, NEVER print tag names): "
+            + "; ".join(items)
+            + "."
+        )
+    expr_word = (
+        "very warm, lively, and expressive"
+        if rate >= 70
+        else ("warm, relaxed, and naturally expressive" if rate >= 35 else "subtle and understated")
+    )
     return (
-        f"Natural vocal & tonal expressiveness is enabled at {rate}% frequency.\n"
-        f"Do NOT mention or explain tags. Weave active inline bracketed cues AND let your word choice, attitude, tone, and character phrasing embody them naturally, "
-        f"targeting roughly {rate}% of sentences/conversational beats.\n"
-        f"Active built-in cues: {tags}."
-        f"{custom_line}{excl_line}"
+        "INTERNAL DELIVERY SETTING (SILENT BACKGROUND GUIDANCE — NEVER mention, quote, plan, count, or explain this):\n"
+        f"- Let your wording, cadence, and personality naturally feel {expr_word} — like texting or talking with a real human.\n"
+        "- Do NOT output bracketed vocal/emotion tags (like [chuckle], [laugh], [sigh], [warm], [happy], [playful], [gentle]), asterisk actions, cue counts, percentages, planning notes, 'Ready!', or a 'Draft:' prefix unless the user explicitly asks for them.\n"
+        "- The voice engine handles non-verbal vocal expressions automatically in the background."
+        f"{custom_line}"
     )
 
 

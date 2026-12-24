@@ -44,6 +44,8 @@ from .spellcheck import (
     fast_fallback_spellcheck,
     parse_spellcheck_json,
 )
+from .live_dsp_listener import LiveDspListener
+from .protools_bridge import ProToolsBridge, launch_or_focus_protools
 from .voice_benchmark import run_cpu_thread_benchmark, verify_voice_manifest_checksums
 from .voice_engine import OfflineVoiceEngine, refine_dictated_text, split_into_sentences
 from .voice_library import VoiceLibraryManager
@@ -118,6 +120,24 @@ class SongwriterAppContext:
         self.voice_library = VoiceLibraryManager(self.paths)
         self.voice_engine = OfflineVoiceEngine(self.paths, library=self.voice_library)
         self.ai_router = AiRouter(self.paths, self.sessions, self.llama, voice_engine=self.voice_engine)
+        self.dsp_listener = LiveDspListener()
+
+        def _transcribe_pt_vocal(fpath: Path, session_id: str) -> str | None:
+            try:
+                res = self.ai_router.transcribe_audio_file(
+                    audio_path=str(fpath),
+                    session_id=session_id,
+                    save_to_session=False,
+                )
+                return str(res.get("text") or "").strip() or None
+            except Exception:
+                return None
+
+        self.protools_bridge = ProToolsBridge(
+            self.paths,
+            dsp_listener=self.dsp_listener,
+            transcribe_fn=_transcribe_pt_vocal,
+        )
 
     def flush_active_on_shutdown(self) -> None:
         try:
@@ -716,6 +736,34 @@ def create_handler(ctx: SongwriterAppContext):
                 self.wfile.write(raw_bytes)
                 return
 
+            if path == "/api/protools/status":
+                qs = parse_qs(parsed.query)
+                sid = (qs.get("sessionId") or [""])[0].strip() or None
+                sdir = self._resolve_voice_session_dir(ctx, sid)
+                if sid and sdir and sdir.is_dir():
+                    ctx.protools_bridge.register_session_watch(sid, sdir)
+                self._send_json(200, ctx.protools_bridge.get_status(sid, session_dir=sdir))
+                return
+
+            if path == "/api/protools/icon":
+                ico_path = ctx.protools_bridge.get_icon_path()
+                if ico_path.is_file():
+                    raw_ico = ico_path.read_bytes()
+                    ctype = "image/png" if ico_path.suffix.lower() == ".png" else "image/svg+xml"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw_ico)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(raw_ico)
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
+            if path == "/api/protools/dsp/devices":
+                self._send_json(200, {"devices": ctx.dsp_listener.list_loopback_devices()})
+                return
+
             if path == "/" or path in (
                 "/index.html",
                 "/styles.css",
@@ -723,9 +771,13 @@ def create_handler(ctx: SongwriterAppContext):
                 "/spellcheck.js",
                 "/session_dashboard.js",
                 "/ai_workspace.js",
+                "/protools_companion.js",
                 "/daw.css",
                 "/daw.js",
                 "/daw_shortcuts.js",
+                "/assets/protools_logo.png",
+                "/assets/magic_hat_logo.jpg",
+                "/assets/magic_wand_icon.svg",
             ):
                 self._serve_static("index.html" if path == "/" else path.lstrip("/"))
                 return
@@ -1963,14 +2015,28 @@ def create_handler(ctx: SongwriterAppContext):
                         except Exception:
                             daw_sess = None
                     _vs = ctx.voice_library.get_settings()
+                    _sdir = self._resolve_voice_session_dir(ctx, sid)
+                    _pt_block = ctx.protools_bridge.build_ai_context_block(sid, session_dir=_sdir)
+                    _user_msg = str(body.get("message") or "")
+                    if _pt_block:
+                        _user_msg_with_ctx = _user_msg
+                        _mentions = list(body.get("mentions") if isinstance(body.get("mentions"), list) else [])
+                        _mentions.append({
+                            "type": "protools_live",
+                            "label": "Pro Tools 2021 Live Context & DSP",
+                            "contextText": _pt_block,
+                        })
+                    else:
+                        _user_msg_with_ctx = _user_msg
+                        _mentions = body.get("mentions") if isinstance(body.get("mentions"), list) else []
                     res = ctx.ai_router.handle_chat(
                         session_id=sid,
                         thread_id=body.get("threadId"),
-                        user_message=str(body.get("message") or ""),
+                        user_message=_user_msg_with_ctx,
                         history=body.get("history") if isinstance(body.get("history"), list) else [],
                         project=proj,
                         daw_session=daw_sess,
-                        mentions=body.get("mentions") if isinstance(body.get("mentions"), list) else [],
+                        mentions=_mentions,
                         attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else [],
                         temporary_chat=bool(body.get("temporaryChat")),
                         voice_personality_title=body.get("voicePersonalityTitle")
@@ -2387,6 +2453,92 @@ def create_handler(ctx: SongwriterAppContext):
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/protools/launch":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
+                    ptx_raw = str(body.get("ptxPath") or "").strip()
+                    ptx_path = Path(ptx_raw) if ptx_raw else None
+                    if ptx_path is None and sdir and sdir.is_dir():
+                        st = ctx.protools_bridge.get_status(sid, session_dir=sdir)
+                        if st.get("linkedPtxPath"):
+                            ptx_path = Path(str(st["linkedPtxPath"]))
+                    res = launch_or_focus_protools(
+                        ptx_path=ptx_path,
+                        custom_exe_path=str(body.get("exePath") or "").strip() or None,
+                    )
+                    if sid and sdir and sdir.is_dir():
+                        ctx.protools_bridge.register_session_watch(sid, sdir)
+                    self._send_json(200, res)
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/protools/scan-aax":
+                res = ctx.protools_bridge.get_aax_plugins(force_rescan=True)
+                self._send_json(200, {"ok": True, **res})
+                return
+
+            if path == "/api/protools/import-session-info":
+                try:
+                    body = self._read_json_body(max_bytes=12 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
+                    txt = str(body.get("text") or "")
+                    if not txt.strip():
+                        raise ValueError("SessionInfo.txt content is required.")
+                    audio_dir = (sdir / "Audio Files") if (sdir and (sdir / "Audio Files").is_dir()) else None
+                    parsed = ctx.protools_bridge.ingest_session_info_text(
+                        sid, txt, session_dir=sdir, audio_files_dir=audio_dir
+                    )
+                    self._send_json(200, {"ok": True, "sessionInfo": parsed})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/protools/dsp/start":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    src = str(body.get("source") or "wasapi_loopback").strip()
+                    dev = str(body.get("deviceName") or "").strip() or None
+                    self._send_json(200, {"ok": True, **ctx.dsp_listener.start(sid, source=src, device_name=dev)})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/protools/dsp/stop":
+                self._send_json(200, {"ok": True, **ctx.dsp_listener.stop()})
+                return
+
+            if path == "/api/protools/dsp/analyze":
+                try:
+                    body = self._read_json_body(max_bytes=16 * 1024 * 1024)
+                    sid = str(body.get("sessionId") or "").strip() or "default"
+                    samples = body.get("samples") or []
+                    sr = int(body.get("sampleRate") or 48000)
+                    src = str(body.get("source") or "wasapi_loopback")
+                    snap = ctx.dsp_listener.ingest_stereo_samples(sid, samples, sample_rate=sr, source=src)
+                    self._send_json(200, {"ok": True, "snapshot": snap})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/protools/companion-state":
+                try:
+                    body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip()
+                    if not sid:
+                        raise ValueError("sessionId is required.")
+                    ai_data = ctx.sessions.load_ai_data(sid)
+                    ai_data["proToolsCompanion"] = body.get("state") if isinstance(body.get("state"), dict) else {}
+                    ctx.sessions.save_ai_data(sid, ai_data)
+                    self._send_json(200, {"ok": True, "state": ai_data["proToolsCompanion"]})
+                except (ProjectError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)

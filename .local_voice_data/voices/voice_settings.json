@@ -12,7 +12,8 @@
   "personalityInstructions": "Speak naturally, warmly, and conversationally with clear phrasing.",
   "customPersonalities": [],
   "dictationRefinement": true,
-  "autoSpeakReplies": false,
+  "autoSpeakReplies": true,
+  "saveVoiceAudioFiles": false,
   "cpuThreads": 6,
   "updatedAt": "2026-12-23T11:33:29.278Z"
 }

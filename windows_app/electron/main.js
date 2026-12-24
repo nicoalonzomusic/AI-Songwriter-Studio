@@ -51,6 +51,8 @@ try {
 
 let pyProc = null;
 let mainWindow = null;
+let companionWindow = null;
+let lastCompanionBounds = { x: 860, y: 80, width: 460, height: 680 };
 
 function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
@@ -219,6 +221,126 @@ if (!gotLock) {
       } catch {
         return false;
       }
+    });
+    ipcMain.handle("protools:openCompanion", async (_event, opts = {}) => {
+      const b = opts.bounds && typeof opts.bounds === "object" ? opts.bounds : lastCompanionBounds;
+      const x = Number.isFinite(Number(b.x)) ? Math.round(Number(b.x)) : 860;
+      const y = Number.isFinite(Number(b.y)) ? Math.round(Number(b.y)) : 80;
+      const width = Number.isFinite(Number(b.width)) ? Math.max(340, Math.round(Number(b.width))) : 460;
+      const height = Number.isFinite(Number(b.height)) ? Math.max(420, Math.round(Number(b.height))) : 680;
+      lastCompanionBounds = { x, y, width, height };
+      if (companionWindow && !companionWindow.isDestroyed()) {
+        companionWindow.setBounds(lastCompanionBounds);
+        companionWindow.setAlwaysOnTop(true, "floating");
+        companionWindow.show();
+        companionWindow.focus();
+        return { ok: true, reused: true, bounds: lastCompanionBounds };
+      }
+      companionWindow = new BrowserWindow({
+        x,
+        y,
+        width,
+        height,
+        minWidth: 340,
+        minHeight: 420,
+        frame: false,
+        transparent: false,
+        alwaysOnTop: true,
+        skipTaskbar: false,
+        resizable: true,
+        backgroundColor: "#14151c",
+        title: "AI Songwriter Studio — Pro Tools 2021 Companion",
+        webPreferences: {
+          nodeIntegration: false,
+          contextIsolation: true,
+          preload: path.join(__dirname, "preload.js"),
+        },
+      });
+      companionWindow.setAlwaysOnTop(true, "floating");
+      const query = opts.sessionId ? `?companion=protools&sessionId=${encodeURIComponent(String(opts.sessionId))}` : "?companion=protools";
+      await companionWindow.loadURL(`http://${SERVER_HOST}:${SERVER_PORT}/${query}`);
+      companionWindow.on("resize", () => {
+        if (companionWindow && !companionWindow.isDestroyed()) {
+          lastCompanionBounds = companionWindow.getBounds();
+        }
+      });
+      companionWindow.on("move", () => {
+        if (companionWindow && !companionWindow.isDestroyed()) {
+          lastCompanionBounds = companionWindow.getBounds();
+        }
+      });
+      companionWindow.on("closed", () => {
+        companionWindow = null;
+      });
+      return { ok: true, reused: false, bounds: lastCompanionBounds };
+    });
+    ipcMain.handle("protools:minimizeCompanion", (_event, opts = {}) => {
+      if (companionWindow && !companionWindow.isDestroyed()) {
+        const cur = companionWindow.getBounds();
+        if (cur.width >= 300 && cur.height >= 360) {
+          lastCompanionBounds = cur;
+        }
+        const wandX = Number.isFinite(Number(opts.x)) ? Math.round(Number(opts.x)) : cur.x + cur.width - 56;
+        const wandY = Number.isFinite(Number(opts.y)) ? Math.round(Number(opts.y)) : cur.y + cur.height - 56;
+        companionWindow.setMinimumSize(44, 44);
+        companionWindow.setBounds({ x: wandX, y: wandY, width: 52, height: 52 });
+        return { ok: true, savedBounds: lastCompanionBounds, wandPos: { x: wandX, y: wandY } };
+      }
+      return { ok: false };
+    });
+    ipcMain.handle("protools:setCompanionBounds", (_event, bounds = {}) => {
+      if (companionWindow && !companionWindow.isDestroyed()) {
+        const nb = {
+          x: Number.isFinite(Number(bounds.x)) ? Math.round(Number(bounds.x)) : lastCompanionBounds.x,
+          y: Number.isFinite(Number(bounds.y)) ? Math.round(Number(bounds.y)) : lastCompanionBounds.y,
+          width: Number.isFinite(Number(bounds.width)) ? Math.max(44, Math.round(Number(bounds.width))) : lastCompanionBounds.width,
+          height: Number.isFinite(Number(bounds.height)) ? Math.max(44, Math.round(Number(bounds.height))) : lastCompanionBounds.height,
+        };
+        companionWindow.setBounds(nb);
+        if (nb.width >= 340 && nb.height >= 420) lastCompanionBounds = nb;
+        return { ok: true, bounds: nb };
+      }
+      return { ok: false };
+    });
+    ipcMain.handle("protools:closeCompanion", () => {
+      if (companionWindow && !companionWindow.isDestroyed()) {
+        companionWindow.close();
+        companionWindow = null;
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+    ipcMain.handle("protools:launchExe", (_event, opts = {}) => {
+      return new Promise((resolve) => {
+        const payload = JSON.stringify({
+          sessionId: opts.sessionId || null,
+          ptxPath: opts.ptxPath || null,
+          exePath: opts.exePath || null,
+        });
+        const req = http.request(
+          `http://${SERVER_HOST}:${SERVER_PORT}/api/protools/launch`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(payload),
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (ch) => { data += ch; });
+            res.on("end", () => {
+              try { resolve(JSON.parse(data)); } catch { resolve({ ok: res.statusCode === 200 }); }
+            });
+          }
+        );
+        req.on("error", (err) => resolve({ ok: false, error: err.message }));
+        req.write(payload);
+        req.end();
+      });
+    });
+    ipcMain.handle("protools:getIcon", () => {
+      return `http://${SERVER_HOST}:${SERVER_PORT}/api/protools/icon`;
     });
     startPythonBackend(BOOT_PATHS);
     try {

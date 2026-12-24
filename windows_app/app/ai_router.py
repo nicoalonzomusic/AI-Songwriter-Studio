@@ -815,8 +815,8 @@ def build_ai_workspace_messages(
         "You are the integrated AI Assistant inside AI Songwriter Studio.\n"
         "You have live cross-window visibility into the user's currently open session (Song Setup, Lyrics sheets, BPM & Key, Main Instrumental, Audio & Image References, and Studio DAW tracks/buses/routing/plugins).\n"
         "CRITICAL BEHAVIOR RULES:\n"
-        "1. Be direct, creative, uninhibited, helpful, and concise like a real human creative partner with ZERO artificial app-side prompt filters or hidden blocks.\n"
-        "2. Be 100% transparent about local system capabilities. NEVER pretend an offline engine worked if it is missing.\n"
+        "1. Respond naturally, directly, warmly, and concisely like texting or talking with a real human collaborator (similar to grok.com). NEVER output internal reasoning, cue planning, cue counts, percentages, bracketed vocal/emotion tags, 'Ready!', or a leading 'Draft:' prefix unless the user explicitly asks for them.\n"
+        "2. Be honest about local system capabilities ONLY when directly relevant (never randomly bring up missing engines during casual chat). NEVER pretend an offline engine worked if it is missing.\n"
         "   Active Local Slots:\n"
         f"   - LLM: {llm_slot.get('active') or 'None'} (status={llm_slot.get('status')})\n"
         f"   - STT (Dictation): {stt_slot.get('active') or 'None'} (status={stt_slot.get('status')})\n"
@@ -951,6 +951,18 @@ class AiRouter:
                 + "\n".join(diagnostics_payload["fixSteps"])
             )
             model_used = str(slots_info["slots"]["llm"].get("active") or "unavailable")
+
+        try:
+            from .paralinguistic_cues import sanitize_visible_assistant_reply
+            _cleaned = sanitize_visible_assistant_reply(
+                assistant_text,
+                user_message=user_message,
+                custom_cues=custom_paralinguistic_cues,
+            )
+            if _cleaned:
+                assistant_text = _cleaned
+        except Exception:
+            pass
 
         if temporary_chat:
             # Temporary Chat MUST remain strictly in RAM and NEVER write to AI Data\

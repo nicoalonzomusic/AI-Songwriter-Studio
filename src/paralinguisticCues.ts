@@ -1138,10 +1138,153 @@ export function applyParalinguisticRateToText(
   return outClauses.join(' ').replace(/\s{2,}/g, ' ').trim();
 }
 
+export function userExplicitlyAskedForCues(userMessage: string): boolean {
+  const m = String(userMessage || '').toLowerCase();
+  return /\b(paralinguistic|vocal cues?|sound cues?|bracket(ed)? cues?|bracket(ed)? tags?|show (me )?(the )?cues|list (all )?(the )?cues|what cues|which cues|include \[)/i.test(
+    m
+  );
+}
+
+export function userExplicitlyAskedForDraft(userMessage: string): boolean {
+  const m = String(userMessage || '').toLowerCase();
+  return /\b(draft|rough draft|first draft|write a draft|create a draft|give me a draft|email draft|lyric draft|show draft)\b/i.test(
+    m
+  );
+}
+
+const META_PLANNING_LINE_RE =
+  /(stick to active built-in cues|active built-in cues:|active custom user expressive cues|check cue count|cue count:|right on target for\s*\d+%|targeting roughly\s*\d+%|sentences?,\s*\d+\s*cues?\s*=|mention nothing false about local engines|paralinguistic expressive cues are|let['’]?s use\s+\[|use\s+`?\[[a-z]+\]`?\s*,\s*`?\[[a-z]+\]`?|just respond naturally\.?\s*ready!?|wait,?\s*stick to|no false claims about local engines|configured slots?:)/i;
+
 /**
- * Build system prompt guidance for ANY AI model (current or future) so it naturally performs
- * active built-in & custom cues, respects session de-activated & permanently deleted cues,
- * and embodies any unrestricted custom creative/tone/character cue.
+ * Strip leaked LLM planning/self-talk about paralinguistic cues, percentages, engine rules,
+ * inline bracketed vocal/tonal cues, asterisk stage directions, and unrequested "Draft:"
+ * prefixes so the displayed reply reads naturally like texting a real person (e.g. grok.com).
+ * Respects explicit user requests to see cues or write a draft.
+ */
+export function sanitizeVisibleAssistantReply(
+  text: string,
+  userMessage = '',
+  customCues: ReadonlyArray<{ id?: string; tag?: string; style?: string; triggers?: string[]; description?: string }> = []
+): string {
+  if (!text) return '';
+  const normalizedCustom = normalizeCustomParalinguisticCues(customCues as any);
+  const keepCues = userExplicitlyAskedForCues(userMessage);
+  const keepDraft = userExplicitlyAskedForDraft(userMessage);
+  let out = String(text).replace(/\r\n/g, '\n').trim();
+
+  // Preserve fenced code blocks (including studio-actions if ever passed in) while cleaning prose
+  const codeBlocks: string[] = [];
+  out = out.replace(/```[\s\S]*?```/g, (block) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(block);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  if (!keepCues) {
+    // 1. Remove any leaked <think>...</think> or <thinking>...</thinking> blocks
+    out = out.replace(/<(think|thinking|reasoning|scratchpad)>[\s\S]*?<\/\1>/gi, '');
+
+    // 2. If a meta-planning preamble precedes Draft:/Final:/Response:/Reply:/Ready!, keep only the real reply after it
+    const markerSplit = out.split(/\n?\s*(?:\*{0,2}(?:Draft|Final(?:\s+(?:Reply|Response|Answer))?|Response|Reply|Actual\s+Response)\*{0,2}\s*:|Ready!)\s*/i);
+    if (markerSplit.length > 1) {
+      const firstPart = markerSplit[0] || '';
+      const rest = markerSplit.slice(1).join('\n').trim();
+      const firstLooksLikeMeta =
+        META_PLANNING_LINE_RE.test(firstPart) ||
+        (/\[[^\]\n]{1,60}\]/.test(firstPart) &&
+          /\b(wait|let['’]?s|check|target|percent|%|cues?|warm\/friendly|respond naturally|ready|tone|local engines?)\b/i.test(
+            firstPart
+          ));
+      if (firstLooksLikeMeta && rest) {
+        out = rest;
+      }
+    }
+
+    // 3. Remove individual lines that are purely leaked cue/planning self-talk
+    const lines = out.split('\n');
+    const keptLines = lines.filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return true;
+      if (META_PLANNING_LINE_RE.test(trimmed)) return false;
+      if (/^\[[^\]]*(?:—|--|wait,|stick to|cue|target)[^\]]*\]/i.test(trimmed)) return false;
+      if (/^(?:let['’]?s\s+check|note to self|internal check|cue check|tone check|reasoning|planning)\b/i.test(trimmed)) {
+        return false;
+      }
+      if (/^ready!$/i.test(trimmed)) return false;
+      return true;
+    });
+    out = keptLines.join('\n').trim();
+
+    // 4. Strip inline meta-commentary fragments even on the same line as the real reply
+    out = out.replace(
+      /\[[^\]\r\n]{1,120}(?:wait,|stick to|built-in cues|cue count|%|local engines)[^\]\r\n]*\]/gi,
+      ''
+    );
+    out = out.replace(
+      /Let['’]?s use\s+(?:`?\[[^\]\r\n]+\]`?(?:\s*,\s*|\s+and\s+|\s+etc\.?)*)+\.?/gi,
+      ''
+    );
+    out = out.replace(
+      /Let['’]?s check cue count:[^.\n]*\.?\s*(?:\([^)]*\)\.?)?/gi,
+      ''
+    );
+    out = out.replace(/Also mention nothing false about local engines[^.\n]*\.?/gi, '');
+
+    // 5. Strip inline bracketed paralinguistic cues and asterisk stage directions (preserving [Verse 1], [Chorus], etc.)
+    out = out.replace(/\*([a-zA-Z][a-zA-Z\s-]{1,36})\*/g, (match, inner) => {
+      const cleanInner = String(inner).trim();
+      if (resolveParalinguisticCue(cleanInner, normalizedCustom)) return ' ';
+      if (
+        /^(chuckles?|laughs?|giggles?|sighs?|gasps?|smiles?|grins?|winks?|nods?|blushes?|whispers?|yawn[s]?|coughs?|sniffs?|inhales?|exhales?|pauses?|clears?\s+throat|groans?|scoffs?|snickers?|smirks?|shrugs?)$/i.test(
+          cleanInner
+        )
+      ) {
+        return ' ';
+      }
+      return match;
+    });
+
+    out = out.replace(/\[([^\]\r\n]{1,120})\]/g, (match, inner) => {
+      const trimmed = String(inner).trim();
+      if (KNOWN_SONG_SECTION_WORDS.test(trimmed) || GENERIC_NON_CUE_BRACKET.test(trimmed)) {
+        return match;
+      }
+      if (resolveParalinguisticCue(trimmed, normalizedCustom)) return '';
+      if (
+        /^(warm|friendly|gentle|happy|playful|silly|sweet|soft|softly|calm|excited|sad|angry|annoyed|sarcastic|tease|teasing|flirty|intimate|breathy|naughty|optimistic|cheerful|curious|serious|thoughtful|quiet|whisper|whispered|whispering|loud|dramatic|heroic|narrator|roasting|dry|deadpan|nervous|proud|shy|relieved|surprised|confused|tired|sleepy|warmly|gently|happily|playfully|softly|quietly|loudly|kindly|casually|sincerely|affectionate|confident|smug|cheeky|mysterious|intense|tender|comforting|encouraging|empathetic|enthusiastic|energetic|relaxed|chill|mellow|cool|upbeat|lighthearted|joking|amused|fond|wry|deadpan|flat|neutral|hesitant|sheepish|wistful|nostalgic|bittersweet|hopeful|melancholy|somber|grave|stern|sharp|firm|blunt|cold|icy|fierce|bold|passionate|urgent|eager|anxious|worried|tense|uneasy|apologetic|sympathetic|grateful|thankful|impressed|awe|awed|incredulous|skeptical|dismissive|bored|exasperated|frustrated|impatient|defiant|rebellious|mischievous|coy|sultry|seductive|husky|raspy|velvety|crisp|bright|dark|low|high|slow|fast|steady|smooth)(\s*[/,&+\-–—]\s*[a-z\s]{2,28})*$/i.test(
+          trimmed
+        )
+      ) {
+        return '';
+      }
+      return match;
+    });
+  }
+
+  // 6. Remove unrequested leading "Draft:" / "Reply:" / "Response:" / "Assistant:" label
+  if (!keepDraft) {
+    out = out.replace(/^\s*(?:\*{0,2}(?:Draft|Final\s*(?:Reply|Response|Answer)|Response|Reply|Assistant)\*{0,2}\s*:\s*)+/i, '');
+  }
+
+  // 7. Tidy whitespace/punctuation while preserving intentional paragraph breaks
+  out = out
+    .replace(/[ \t]+([,.;:!?])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .split('\n')
+    .map((l) => l.replace(/^[ \t]+/, '').replace(/[ \t]+$/, ''))
+    .join('\n')
+    .trim();
+
+  // Restore fenced code blocks verbatim
+  out = out.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_m, idxStr) => codeBlocks[Number(idxStr)] ?? '');
+  return out;
+}
+
+/**
+ * Build SILENT background personality/tone guidance for ANY AI model (current or future).
+ * Never asks the LLM to output bracketed tags, counts, percentages, or meta-commentary;
+ * the TTS engine applies expressive vocal cues silently in the background.
  */
 export function buildParalinguisticPromptInstruction(
   ratePercent: number,
@@ -1151,42 +1294,31 @@ export function buildParalinguisticPromptInstruction(
 ): string {
   const rate = clampParalinguisticRate(ratePercent);
   const excludedSet = buildExcludedKeySet(disabledCues, deletedCues);
-  const disabledList = Array.from(excludedSet).map((k) => `[${k}]`);
-
   if (rate <= 0) {
-    return 'Paralinguistic expressive cues are OFF (0%). Do NOT include bracketed vocal cues like [laugh], [chuckle], [sigh], [gasp], [hmm], [clear throat], or [cough] anywhere in your reply.';
+    return (
+      'INTERNAL DELIVERY SETTING (SILENT — NEVER mention or echo): Keep tone neutral, direct, and natural. ' +
+      'Do NOT include any bracketed vocal tags, stage directions, cue names, percentages, or "Draft:" labels.'
+    );
   }
-
-  const activeBuiltins = BUILTIN_PARALINGUISTIC_CUES.filter((c) => {
-    const k = normalizeCueTagKey(c.tag);
-    return !excludedSet.has(k) && !excludedSet.has(c.id.toLowerCase());
-  });
-  const builtInTags = activeBuiltins.map((c) => c.tag).join(', ');
 
   const activeCustom = normalizeCustomParalinguisticCues(customCues).filter(
     (c) => !excludedSet.has(normalizeCueTagKey(c.tag))
   );
-  const customBlock = activeCustom.length
-    ? `\nACTIVE CUSTOM USER EXPRESSIVE CUES & STYLE DIRECTIVES (perform these authentically in tone, attitude, character, phrasing, and inline tags whenever relevant — zero restrictions):\n${activeCustom
-        .map((c) => {
-          const trig = c.triggers.length ? ` (triggers: ${c.triggers.join(', ')})` : '';
-          const desc = c.description ? ` — ${c.description}` : '';
-          return `- ${c.tag}${trig}${desc}`;
-        })
-        .join('\n')}`
+  const customToneLine = activeCustom.length
+    ? `Subtle personality/attitude inspiration (express ONLY through natural word choice and rhythm, NEVER print tag names): ${activeCustom
+        .map((c) => `${c.tag.replace(/^\[|\]$/g, '')}${c.description ? ` (${c.description})` : ''}`)
+        .join('; ')}.`
     : '';
 
-  const excludedBlock = disabledList.length
-    ? `\nDE-ACTIVATED / DISABLED CUES (DO NOT emit or use these cues right now): ${disabledList.join(', ')}.`
-    : '';
+  const expressivenessWord =
+    rate >= 70 ? 'very warm, lively, and expressive' : rate >= 35 ? 'warm, relaxed, and naturally expressive' : 'subtle and understated';
 
   return [
-    `Natural vocal & tonal expressiveness is enabled at ${rate}% frequency.`,
-    `Do NOT explain or mention cue names in plain text. Naturally weave active bracketed vocal/tonal cues AND let your word choice, rhythm, warmth, humor, edge, or character delivery truly embody them, targeting roughly ${rate}% of sentences/conversational beats.`,
-    `You may use BOTH non-verbal sound cues (like [laugh], [chuckle], [sigh], [gasp], [hmm]) AND expressive style/attitude/character cues (such as [intimate], [flirty], [tease], [breathy], [naughty], [sweet], [gentle], [happy], [optimistic], [playful], [silly], [roasting], [sarcastic], [angry], [heroic voice], [narrator tone], etc.) cleanly placed inline in [brackets].`,
-    builtInTags ? `Active built-in cues: ${builtInTags}.` : '',
-    customBlock.trim(),
-    excludedBlock.trim(),
+    `INTERNAL DELIVERY SETTING (SILENT BACKGROUND GUIDANCE — NEVER mention, quote, plan, count, or explain this):`,
+    `- Let your wording, cadence, and personality naturally feel ${expressivenessWord} — like texting or talking with a real human (similar to Grok).`,
+    `- Do NOT output bracketed vocal/emotion tags (like [chuckle], [laugh], [sigh], [warm], [happy], [playful], [gentle]), asterisk actions (like *chuckles*), cue counts, percentages, planning notes, "Ready!", or a "Draft:" prefix unless the user explicitly asks for them.`,
+    `- The voice engine handles non-verbal vocal expressions automatically in the background.`,
+    customToneLine,
   ]
     .filter(Boolean)
     .join('\n');

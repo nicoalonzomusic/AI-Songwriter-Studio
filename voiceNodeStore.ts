@@ -33,6 +33,7 @@ export interface NodeVoiceBehaviorSettings {
   customPersonalities: NodeCustomPersonality[];
   dictationRefinement: boolean;
   autoSpeakReplies: boolean;
+  saveVoiceAudioFiles: boolean;
   cpuThreads: 4 | 6 | 8;
 }
 
@@ -50,7 +51,8 @@ export const DEFAULT_NODE_VOICE_SETTINGS: NodeVoiceBehaviorSettings = {
   personalityInstructions: 'Speak naturally, warmly, and conversationally with clear pacing.',
   customPersonalities: [],
   dictationRefinement: true,
-  autoSpeakReplies: false,
+  autoSpeakReplies: true,
+  saveVoiceAudioFiles: false,
   cpuThreads: 6,
 };
 
@@ -338,7 +340,8 @@ export class LocalNodeVoiceStore {
     cfg.volume = Math.max(0.0, Math.min(1.5, Number(cfg.volume ?? 1.0)));
     cfg.cpuThreads = cfg.cpuThreads === 4 || cfg.cpuThreads === 6 || cfg.cpuThreads === 8 ? cfg.cpuThreads : 6;
     cfg.dictationRefinement = Boolean(cfg.dictationRefinement);
-    cfg.autoSpeakReplies = Boolean(cfg.autoSpeakReplies);
+    cfg.autoSpeakReplies = cfg.autoSpeakReplies !== undefined ? Boolean(cfg.autoSpeakReplies) : true;
+    cfg.saveVoiceAudioFiles = Boolean(cfg.saveVoiceAudioFiles);
     return cfg;
   }
 

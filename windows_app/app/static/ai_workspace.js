@@ -17,7 +17,8 @@
       "Respond naturally, warmly, and clearly like a knowledgeable studio collaborator.",
     customPersonalities: [],
     dictationRefinement: true,
-    autoSpeakReplies: false,
+    autoSpeakReplies: true,
+    saveVoiceAudioFiles: false,
     cpuThreads: 6,
   };
 
@@ -791,8 +792,31 @@
 
     msgs.forEach((m, idx) => {
       const msgKey = m.id || `msg_${idx}`;
+      const isUser = m.role === "user";
+      const avatarRole = isUser ? "user" : "ai";
       const item = document.createElement("div");
-      item.className = `ai-msg-row ai-msg-${m.role === "user" ? "user" : "assistant"}`;
+      item.className = `ai-msg-row ai-msg-${avatarRole === "user" ? "user" : "assistant"}`;
+
+      const avApi = window.SongwriterCompanionAvatars;
+      const avBtn = document.createElement("button");
+      avBtn.type = "button";
+      avBtn.className = "ai-msg-avatar";
+      avBtn.setAttribute("data-ai-ws-avatar-role", avatarRole);
+      avBtn.title = isUser ? "Profile picture" : "AI profile picture & color";
+      if (avApi) {
+        avBtn.style.cssText = avApi.getAvatarStyle(avatarRole);
+        avBtn.innerHTML = avApi.getAvatarHtml(avatarRole);
+      } else {
+        avBtn.style.cssText = isUser
+          ? "background:rgba(63,63,70,0.9);border:1px solid rgba(161,161,170,0.4);color:#e4e4e7;"
+          : "background:#e4e4e7;color:#09090b;";
+        avBtn.textContent = isUser ? "U" : "AI";
+      }
+      avBtn.addEventListener("click", () => {
+        window.SongwriterCompanionAvatars?.openEditor(avatarRole);
+      });
+      item.appendChild(avBtn);
+
       const bubble = document.createElement("div");
       bubble.className = "ai-msg-bubble";
 
@@ -1214,7 +1238,9 @@
     }
 
     const chkAuto = el("chkAutoSpeakReplies");
-    if (chkAuto) chkAuto.checked = Boolean(cfg.autoSpeakReplies);
+    if (chkAuto) chkAuto.checked = cfg.autoSpeakReplies !== undefined ? Boolean(cfg.autoSpeakReplies) : true;
+    const chkSaveAudio = el("chkSaveVoiceAudioFiles");
+    if (chkSaveAudio) chkSaveAudio.checked = Boolean(cfg.saveVoiceAudioFiles);
 
     const rPara = el("rangeParalinguisticRate");
     const paraRate = Math.max(0, Math.min(100, Math.round(Number(cfg.paralinguisticRate ?? 45))));
@@ -2735,6 +2761,10 @@
       scheduleSaveVoiceSettings({ autoSpeakReplies: Boolean(ev.target.checked) });
     });
 
+    el("chkSaveVoiceAudioFiles")?.addEventListener("change", (ev) => {
+      scheduleSaveVoiceSettings({ saveVoiceAudioFiles: Boolean(ev.target.checked) });
+    });
+
     el("btnRefreshVoiceState")?.addEventListener("click", () => {
       void refreshVoiceState();
     });
@@ -2905,6 +2935,10 @@
     openMentionPicker,
     stopAllSpeech,
   };
+
+  window.addEventListener("songwriter:companion-avatars-updated", () => {
+    renderActiveMessages();
+  });
 
   document.addEventListener("DOMContentLoaded", () => {
     wireEvents();

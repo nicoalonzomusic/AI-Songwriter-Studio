@@ -91,13 +91,28 @@ html, body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease, filter 120ms ease;
 }
 
-.nav-btn:hover { color: var(--text); }
+.nav-btn:hover {
+  color: var(--text);
+  background: rgba(39, 39, 42, 0.72);
+  box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
+}
 .nav-btn.active {
   background: var(--panel-alt);
   color: var(--text);
   border-color: var(--border);
+}
+
+.pt-comp-hdr-btn {
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease, filter 120ms ease;
+}
+
+.pt-comp-hdr-btn:hover {
+  color: #fafafa !important;
+  background: rgba(39, 39, 42, 0.92) !important;
+  box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3) !important;
 }
 
 /* Buttons & inputs */
@@ -4856,30 +4871,55 @@ body.lyrics-font-xlarge .lyrics-textarea {
 
 .ai-msg-row {
   display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 12px;
 }
 
 .ai-msg-user {
-  justify-content: flex-end;
+  justify-content: flex-start;
 }
 
 .ai-msg-assistant {
   justify-content: flex-start;
 }
 
+.ai-msg-avatar {
+  width: 28px;
+  height: 28px;
+  margin-top: 2px;
+  border-radius: 999px;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.ai-msg-avatar:hover {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.4);
+}
+
 .ai-msg-bubble {
-  max-width: 82%;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: var(--panel);
-  border: 1px solid var(--border);
+  max-width: 85%;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .ai-msg-user .ai-msg-bubble {
-  background: var(--panel-alt);
-  border-color: var(--border-strong);
+  background: transparent;
+  border-color: transparent;
 }
 
 .ai-msg-text {
