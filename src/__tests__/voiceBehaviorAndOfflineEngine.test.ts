@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApiApp } from '../../server';
 import {
+  CHATTERBOX_BUILTIN_VOICES,
   KOKORO_BUILTIN_VOICES,
   normalizeAiVoiceBehaviorSettings,
 } from '../aiWorkspaceTypes';
@@ -63,11 +64,22 @@ async function run() {
     assert.ok(KOKORO_BUILTIN_VOICES.some((v) => v.id === id), `Missing Kokoro voice ${id}`);
   }
 
-  const clamped = normalizeAiVoiceBehaviorSettings({ speed: 99, expressiveness: -5, volume: 4, cpuThreads: 8 });
+  assert.equal(CHATTERBOX_BUILTIN_VOICES.length, 1);
+  assert.equal(CHATTERBOX_BUILTIN_VOICES[0].engine, 'chatterbox_turbo');
+  assert.ok(CHATTERBOX_BUILTIN_VOICES[0].name.includes('Chatterbox-Turbo'));
+
+  const clamped = normalizeAiVoiceBehaviorSettings({
+    speed: 99,
+    expressiveness: -5,
+    volume: 4,
+    cpuThreads: 8,
+    enginePreference: 'chatterbox_legacy' as any,
+  });
   assert.equal(clamped.speed, 2.0);
   assert.equal(clamped.expressiveness, 0.4);
   assert.equal(clamped.volume, 1.5);
   assert.equal(clamped.cpuThreads, 8);
+  assert.equal(clamped.enginePreference, 'chatterbox_turbo');
 
   // 2. Client & Node dictation refinement and sentence splitting
   assert.equal(
@@ -99,13 +111,33 @@ async function run() {
       wavBuffer: buildTestWavBuffer(6.5, 24000, 0.25),
       permissionConfirmed: true,
       sourceType: 'recorded',
+      scope: 'global',
     });
     assert.ok(created && created.id.startsWith('custom_'));
+    assert.equal(created.engine, 'chatterbox_turbo');
+    assert.equal(created.scope, 'global');
     assert.equal(store.listCustomVoices().length, 1);
+
+    const sessionVoice = store.createCustomVoice({
+      name: 'Session Only Clone',
+      wavBuffer: buildTestWavBuffer(6.5, 24000, 0.25),
+      permissionConfirmed: true,
+      sourceType: 'imported',
+      scope: 'session',
+      sessionId: 'sess_test_123',
+    });
+    assert.equal(sessionVoice.scope, 'session');
+    assert.equal(sessionVoice.sessionId, 'sess_test_123');
+    assert.equal(store.listCustomVoices().length, 1);
+    assert.equal(store.listCustomVoices('sess_test_123').length, 2);
+    assert.equal(store.listCustomVoices('other_session').length, 1);
 
     const renamed = store.updateCustomVoice(created.id, { name: 'Updated Node Clone', speed: 1.15 });
     assert.equal(renamed?.name, 'Updated Node Clone');
     assert.equal(renamed?.speed, 1.15);
+
+    store.deleteCustomVoice(sessionVoice.id, 'sess_test_123');
+    assert.equal(store.listCustomVoices('sess_test_123').length, 1);
 
     store.deleteCustomVoice(created.id);
     assert.equal(store.listCustomVoices().length, 0);
@@ -125,6 +157,9 @@ async function run() {
       const stateJson = (await stateResp.json()) as any;
       assert.equal(stateJson.kokoroVoices.length, 11);
       assert.equal(stateJson.chatterboxVoices.length, 1);
+      assert.equal(stateJson.chatterboxVoices[0].engine, 'chatterbox_turbo');
+      assert.ok(stateJson.modelStatus?.chatterboxTurbo);
+      assert.ok(String(stateJson.modelStatus?.cloudPreviewNote || '').includes('Chatterbox-Turbo'));
 
       const postSet = await fetch(`${base}/api/voice/settings`, {
         method: 'POST',
@@ -179,12 +214,14 @@ async function run() {
   assert.ok(modalSrc.includes('Speed'), 'AiVoiceSettingsModal includes Speed slider');
   assert.ok(modalSrc.includes('Personality'), 'AiVoiceSettingsModal includes Personality presets');
   assert.ok(modalSrc.includes('Dictation Refinement'), 'AiVoiceSettingsModal includes Dictation Refinement toggle');
-  assert.ok(modalSrc.includes('Create Voice'), 'AiVoiceSettingsModal includes Create Voice button');
+  assert.ok(modalSrc.includes('Create Voice (Chatterbox-Turbo 350M)'), 'AiVoiceSettingsModal includes Create Voice (Chatterbox-Turbo 350M)');
   assert.ok(modalSrc.includes('Stop Speaking'), 'AiVoiceSettingsModal includes Stop Speaking button');
+  assert.ok(!/chatterbox[\s_-]?nano/i.test(modalSrc), 'AiVoiceSettingsModal has zero legacy Chatterbox Nano references');
 
   const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'AiWorkspace.tsx'), 'utf8');
   assert.ok(wsSrc.includes('voicePersonality'), 'AiWorkspace forwards voicePersonality to /api/ai/chat');
   assert.ok(wsSrc.includes('AiVoiceBehaviorSection'), 'AiWorkspace mounts AiVoiceBehaviorSection');
+  assert.ok(!/chatterbox[\s_-]?nano/i.test(wsSrc), 'AiWorkspace has zero legacy Chatterbox Nano references');
 
   console.log('PASS: voiceBehaviorAndOfflineEngine');
 }

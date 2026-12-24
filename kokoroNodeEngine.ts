@@ -74,7 +74,8 @@ function encodeFloat32ToWavBuffer(samples: Float32Array, sampleRate: number, vol
   let off = 44;
   for (let i = 0; i < n; i++) {
     let s = samples[i] * gain;
-    if (gain > 1.0) s = Math.tanh(s);
+    if (s > 0.94) s = 0.94 + 0.06 * Math.tanh((s - 0.94) / 0.12);
+    else if (s < -0.94) s = -0.94 - 0.06 * Math.tanh((-0.94 - s) / 0.12);
     if (s > 1) s = 1;
     else if (s < -1) s = -1;
     buf.writeInt16LE(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), off);
@@ -224,6 +225,9 @@ class KokoroNodeEngineSingleton {
       triggers: string[];
       description?: string;
     }>;
+    disabledParalinguisticCues?: string[];
+    deletedParalinguisticCues?: string[];
+    isPreview?: boolean;
     bypassCache?: boolean;
   }): Promise<NodeKokoroSynthesisResult> {
     const voiceId = String(opts.voiceId || '').trim();
@@ -240,15 +244,17 @@ class KokoroNodeEngineSingleton {
       normalizeCustomParalinguisticCues,
       parseTextWithParalinguisticCues,
       stripAllParalinguisticTags,
-      synthesizeParalinguisticCuePcm,
       spliceAudioSegmentsPcm,
     } = await import('./src/paralinguisticCues');
 
-    const paralinguisticRate = clampParalinguisticRate(
-      opts.paralinguisticRate,
-      DEFAULT_PARALINGUISTIC_RATE
-    );
+    const paralinguisticRate = opts.isPreview
+      ? 0
+      : clampParalinguisticRate(opts.paralinguisticRate, DEFAULT_PARALINGUISTIC_RATE);
     const customCues = normalizeCustomParalinguisticCues(opts.customParalinguisticCues || []);
+    const excludedCues = [
+      ...(Array.isArray(opts.disabledParalinguisticCues) ? opts.disabledParalinguisticCues : []),
+      ...(Array.isArray(opts.deletedParalinguisticCues) ? opts.deletedParalinguisticCues : []),
+    ];
     const text =
       paralinguisticRate <= 0
         ? stripAllParalinguisticTags(rawText, customCues)
@@ -256,7 +262,7 @@ class KokoroNodeEngineSingleton {
     const segments =
       paralinguisticRate <= 0
         ? (text ? [{ kind: 'text' as const, text }] : [])
-        : parseTextWithParalinguisticCues(text, customCues);
+        : parseTextWithParalinguisticCues(text, customCues, excludedCues);
 
     const variant: 'q8' | 'fp32' = opts.variant === 'fp32' ? 'fp32' : 'q8';
     const speed = Math.max(0.5, Math.min(2.0, Number(opts.speed ?? 1.25) || 1.25));
@@ -264,12 +270,14 @@ class KokoroNodeEngineSingleton {
 
     const cacheKey = JSON.stringify([
       KOKORO_NODE_MODEL_VERSION,
+      'v2-clean',
       variant,
       voiceId,
       speed.toFixed(3),
       volume.toFixed(3),
       paralinguisticRate,
       customCues.map((c) => `${c.tag}:${c.style}`).join(','),
+      excludedCues.join(','),
       text,
     ]);
 
@@ -300,17 +308,9 @@ class KokoroNodeEngineSingleton {
       }
       const seg = segments[si];
       if (seg.kind === 'cue') {
-        if (paralinguisticRate > 0) {
-          pcmChunks.push(
-            synthesizeParalinguisticCuePcm(
-              seg.style,
-              sampleRate,
-              voiceId,
-              Math.max(0.25, Math.min(1.0, volume || 1.0)),
-              customCues,
-              1000 + si * 97 + seg.key.length * 13
-            )
-          );
+        if (paralinguisticRate > 0 && (seg.style === 'pause' || seg.style === 'long_pause')) {
+          const pauseSec = seg.style === 'long_pause' ? 0.52 : 0.24;
+          pcmChunks.push(new Float32Array(Math.floor(sampleRate * pauseSec)));
         }
       } else {
         const spokenOnly = stripAllParalinguisticTags(seg.text, customCues);

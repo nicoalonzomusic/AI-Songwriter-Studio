@@ -37,10 +37,25 @@ function testTooltipsAndHighlights() {
   assert.ok(winIndexHtml.includes('title="Lyrics fullscreen"'), 'Windows Lyrics fullscreen tooltip missing');
   assert.ok(!winIndexHtml.includes('title="Export lyrics to a file"'), 'Windows Export must have no tooltip');
 
-  // Matching softer Setup resize divider hover and active states (no vibrant glow)
+  // Matching subtle Setup & AI Workspace resize divider hover and active states
+  const indexCssSrc = fs.readFileSync(path.join(ROOT, 'src/index.css'), 'utf8');
+  const aiWorkspaceSrc = fs.readFileSync(path.join(ROOT, 'src/AiWorkspace.tsx'), 'utf8');
   assert.ok(
-    appSrc.includes("isResizingSetup\n                      ? 'w-[2px] bg-zinc-500/60'\n                      : 'w-[2px] bg-transparent group-hover:bg-zinc-500/60'"),
-    'Setup resize divider must use identical softer muted highlight on hover and drag'
+    indexCssSrc.includes('.sidebar-resize-handle:hover .sidebar-resize-indicator') &&
+      indexCssSrc.includes('.sidebar-resize-handle[data-resizing="true"] .sidebar-resize-indicator'),
+    'index.css must unconditionally highlight .sidebar-resize-indicator on hover and active drag'
+  );
+  assert.ok(
+    appSrc.includes('data-resizing={isResizingSetup ? \'true\' : \'false\'}') &&
+      appSrc.includes('className="sidebar-resize-handle block absolute top-0 bottom-0 w-2.5 cursor-col-resize z-20 select-none group touch-none"') &&
+      appSrc.includes('<div className="sidebar-resize-indicator mx-auto h-full" />'),
+    'Setup resize divider must use .sidebar-resize-handle and .sidebar-resize-indicator'
+  );
+  assert.ok(
+    aiWorkspaceSrc.includes('data-resizing={isResizingSidebar ? \'true\' : \'false\'}') &&
+      aiWorkspaceSrc.includes('className="sidebar-resize-handle block absolute top-0 bottom-0 -right-[5px] w-2.5 cursor-col-resize z-20 select-none group touch-none"') &&
+      aiWorkspaceSrc.includes('<div className="sidebar-resize-indicator mx-auto h-full" />'),
+    'AI Workspace left sidebar resize divider must match Setup resize divider component'
   );
 
   // Padding inside scroll containers so edge buttons never clip highlights

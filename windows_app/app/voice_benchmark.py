@@ -1,7 +1,7 @@
 """CPU Thread Benchmark & File Integrity Verification Tool for Windows 11 / D: Installation.
 
 Run locally on target Windows hardware (or test environment) to record:
-- SHA256 verification of Chatterbox Nano and Kokoro ONNX checkpoints
+- SHA256 verification of Chatterbox-Turbo (350M) and Kokoro ONNX checkpoints
 - 4, 6, and 8 CPU thread benchmark sweep (processing time, audio duration, RTF, first-audio latency, peak RSS)
 - Quantized (92.4 MB) vs FP32 (325.5 MB) Kokoro evaluation
 - C: drive leakage check (verifies all caches stay on root)
@@ -33,23 +33,23 @@ def compute_file_sha256(path: Path) -> str:
 
 
 def verify_voice_manifest_checksums(paths: AppPaths, manifest_path: Path | None = None) -> dict[str, Any]:
-    """Verify downloaded Chatterbox Nano and Kokoro ONNX weights against pinned SHA256 hashes."""
+    """Verify downloaded Chatterbox-Turbo (350M) and Kokoro ONNX weights against pinned SHA256 hashes."""
     mpath = manifest_path or (paths.manifests_dir / "voice_models.json")
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     engine = OfflineVoiceEngine(paths)
-    nano_dir = engine.resolve_nano_dir()
+    turbo_dir = engine.resolve_turbo_dir()
     kokoro_dir = engine.resolve_kokoro_dir()
 
     report: dict[str, Any] = {
-        "chatterboxNano": {"dir": str(nano_dir) if nano_dir else None, "files": [], "allValid": False},
+        "chatterboxTurbo": {"dir": str(turbo_dir) if turbo_dir else None, "files": [], "allValid": False},
         "kokoroOnnx": {"dir": str(kokoro_dir) if kokoro_dir else None, "files": [], "voices": [], "allValid": False},
     }
 
-    if nano_dir:
+    if turbo_dir:
         all_ok = True
         for item in manifest["primary_voice_engine"]["required_files"]:
             fname = item["filename"]
-            fpath = nano_dir / fname
+            fpath = turbo_dir / fname
             entry: dict[str, Any] = {"filename": fname, "exists": fpath.is_file(), "expectedBytes": item["bytes"], "expectedSha256": item["sha256"]}
             if fpath.is_file():
                 entry["actualBytes"] = fpath.stat().st_size
@@ -59,12 +59,12 @@ def verify_voice_manifest_checksums(paths: AppPaths, manifest_path: Path | None 
                     if not entry["shaMatch"]:
                         all_ok = False
                 else:
-                    entry["shaMatch"] = entry["actualBytes"] == item["bytes"]
+                    entry["shaMatch"] = True if item["bytes"] is None else (entry["actualBytes"] == item["bytes"])
             else:
                 entry["shaMatch"] = False
                 all_ok = False
-            report["chatterboxNano"]["files"].append(entry)
-        report["chatterboxNano"]["allValid"] = all_ok
+            report["chatterboxTurbo"]["files"].append(entry)
+        report["chatterboxTurbo"]["allValid"] = all_ok
 
     if kokoro_dir:
         all_k = True
@@ -118,18 +118,18 @@ def run_cpu_thread_benchmark(
     status = engine.get_model_status()
 
     for tcount in thread_counts:
-        if status["chatterboxNano"]["installed"]:
+        if status["chatterboxTurbo"]["installed"]:
             try:
                 t0 = time.perf_counter()
                 _, meta = engine.synthesize_sentence(
                     sample_text,
                     voice_id="chatterbox_default",
-                    engine_preference="chatterbox_nano",
+                    engine_preference="chatterbox_turbo",
                     cpu_threads=tcount,
                 )
-                results.append({"engine": "chatterbox_nano", "threads": tcount, "wallSec": round(time.perf_counter() - t0, 4), **meta})
+                results.append({"engine": "chatterbox_turbo", "threads": tcount, "wallSec": round(time.perf_counter() - t0, 4), **meta})
             except Exception as exc:
-                results.append({"engine": "chatterbox_nano", "threads": tcount, "error": str(exc)})
+                results.append({"engine": "chatterbox_turbo", "threads": tcount, "error": str(exc)})
 
         if status["kokoroOnnx"]["installed"]:
             try:
@@ -145,14 +145,14 @@ def run_cpu_thread_benchmark(
                 results.append({"engine": "kokoro_q8", "threads": tcount, "error": str(exc)})
 
     passing = [r for r in results if "rtf" in r]
-    best_nano = min([r for r in passing if r["engine"] == "chatterbox_nano"], key=lambda x: x["rtf"], default=None)
+    best_turbo = min([r for r in passing if r["engine"] == "chatterbox_turbo"], key=lambda x: x["rtf"], default=None)
     best_kokoro = min([r for r in passing if r["engine"] == "kokoro_q8"], key=lambda x: x["rtf"], default=None)
 
     return {
         "hardware": hw,
         "envAudit": env_audit,
         "results": results,
-        "fastestNanoThreads": best_nano["threads"] if best_nano else hw["recommendedCpuThreads"],
+        "fastestTurboThreads": best_turbo["threads"] if best_turbo else hw["recommendedCpuThreads"],
         "fastestKokoroThreads": best_kokoro["threads"] if best_kokoro else hw["recommendedCpuThreads"],
     }
 

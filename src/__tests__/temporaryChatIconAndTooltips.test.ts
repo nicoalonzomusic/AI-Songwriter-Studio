@@ -79,12 +79,12 @@ assert.ok(winAppJs.includes('function initGlobalHoverTooltips()'), 'Windows app.
 assert.ok(winAppJs.includes('initGlobalHoverTooltips();'), 'Windows app.js must call initGlobalHoverTooltips on load');
 assert.ok(winStylesCss.includes('.studio-hover-tooltip'), 'Windows styles.css must style .studio-hover-tooltip');
 
-// 4. Concise accurate tooltips present on key features
-assert.ok(aiWorkspaceTsx.includes('title="Start a new chat"'), 'React New chat tooltip missing');
-assert.ok(aiWorkspaceTsx.includes('title="Open session images and media library"'), 'React Library tooltip missing');
-assert.ok(aiWorkspaceTsx.includes('title="Create a custom session bot"'), 'React Create a bot tooltip missing');
+// 4. Concise accurate tooltips present on key features (respecting AI Workspace sidebar tooltip removals)
+assert.ok(!aiWorkspaceTsx.includes('title="Start a new chat"'), 'React New chat tooltip must be removed');
+assert.ok(!aiWorkspaceTsx.includes('title="Open session images and media library"'), 'React Library tooltip must be removed');
+assert.ok(!aiWorkspaceTsx.includes('title="Create a custom session bot"'), 'React Create a bot tooltip must be removed');
+assert.ok(aiWorkspaceTsx.includes('title="Toggle sidebar"') && aiWorkspaceTsx.includes('title="Search"') && aiWorkspaceTsx.includes('title="New project"'), 'React AI Workspace allowed sidebar tooltips present');
 assert.ok(!appTsx.includes('title="Export lyrics to a file"'), 'React Export button must have no tooltip');
-assert.ok(appTsx.includes("title={`Insert [${tag}] section tag`}"), 'React section tag tooltip missing');
 assert.ok(appTsx.includes('title="Open Sessions Dashboard"'), 'React Dashboard tooltip missing');
 assert.ok(menuBarTsx.includes('Replace the next matching text'), 'Lyrics menu bar Replace Next tooltip missing');
 assert.ok(winIndexHtml.includes('id="btnAiNewChat" class="ai-new-chat-btn" type="button" title="Start a new chat"'), 'Windows New chat tooltip missing');

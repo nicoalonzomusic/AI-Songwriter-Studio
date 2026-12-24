@@ -2,7 +2,7 @@
   "name": "ai-songwriter-studio-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "AI Songwriter Studio & Offline Voice System (Chatterbox Nano + Kokoro 82M CPU)",
+  "description": "AI Songwriter Studio & Offline Voice System (Chatterbox-Turbo 350M + Kokoro 82M)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

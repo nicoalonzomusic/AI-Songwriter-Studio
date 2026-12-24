@@ -575,15 +575,82 @@ def create_handler(ctx: SongwriterAppContext):
                 return
 
             if path == "/api/voice/state":
-                payload = ctx.voice_library.list_all_voices_payload()
+                qs = parse_qs(parsed.query)
+                sid = (qs.get("sessionId") or [""])[0].strip() or None
+                sdir = self._resolve_voice_session_dir(ctx, sid)
+                payload = ctx.voice_library.list_all_voices_payload(session_dir=sdir, session_id=sid)
                 payload["modelStatus"] = ctx.voice_engine.get_model_status()
                 self._send_json(200, payload)
+                return
+
+            m_sess_aud_list = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/audio-candidates", path)
+            if m_sess_aud_list:
+                sid = m_sess_aud_list.group(1)
+                sdir = self._resolve_voice_session_dir(ctx, sid)
+                candidates: list[dict[str, Any]] = []
+                allowed_exts = {".wav", ".mp3", ".flac", ".m4a"}
+                if sdir and sdir.is_dir():
+                    scan_dirs = [
+                        ("Audio Files", sdir / "Audio Files"),
+                        ("Audio References", sdir / "Audio References"),
+                    ]
+                    seen_rel: set[str] = set()
+                    for label, folder in scan_dirs:
+                        if not folder.is_dir():
+                            continue
+                        for f in sorted(folder.rglob("*"), key=lambda p: p.name.lower()):
+                            if not f.is_file() or f.suffix.lower() not in allowed_exts:
+                                continue
+                            rel = f.relative_to(sdir).as_posix()
+                            if rel in seen_rel:
+                                continue
+                            seen_rel.add(rel)
+                            candidates.append({
+                                "name": f.name,
+                                "folder": label,
+                                "relPath": rel,
+                                "ext": f.suffix.lower().lstrip("."),
+                                "bytes": f.stat().st_size,
+                                "url": f"/api/sessions/{sid}/audio-file?rel={rel}",
+                            })
+                self._send_json(200, {"ok": True, "sessionId": sid, "candidates": candidates})
+                return
+
+            m_sess_aud_file = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/audio-file", path)
+            if m_sess_aud_file:
+                sid = m_sess_aud_file.group(1)
+                qs = parse_qs(parsed.query)
+                rel = unquote((qs.get("rel") or [""])[0]).strip()
+                if not rel or ".." in rel or rel.startswith(("/", "\\")):
+                    self._send_json(400, {"ok": False, "error": "Invalid audio path."})
+                    return
+                sdir = self._resolve_voice_session_dir(ctx, sid)
+                if not sdir or not sdir.is_dir():
+                    self._send_json(404, {"ok": False, "error": "Session folder not found."})
+                    return
+                fpath = (sdir / rel).resolve()
+                try:
+                    fpath.relative_to(sdir.resolve())
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Path escapes session folder."})
+                    return
+                if not fpath.is_file() or fpath.suffix.lower() not in {".wav", ".mp3", ".flac", ".m4a"}:
+                    self._send_json(404, {"ok": False, "error": "Audio file not found."})
+                    return
+                self._serve_audio_with_range(fpath)
                 return
 
             m_voice_ref = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)/reference\.wav", path)
             if m_voice_ref:
                 try:
-                    profile = ctx.voice_library.get_custom_voice(m_voice_ref.group(1))
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("sessionId") or [""])[0].strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
+                    profile = ctx.voice_library.get_custom_voice(
+                        m_voice_ref.group(1),
+                        session_dir=sdir,
+                        session_id=sid,
+                    )
                     if not profile or not profile.get("referenceWavPath"):
                         self._send_json(404, {"error": "Custom voice reference WAV not found."})
                         return
@@ -1906,6 +1973,8 @@ def create_handler(ctx: SongwriterAppContext):
                         mentions=body.get("mentions") if isinstance(body.get("mentions"), list) else [],
                         attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else [],
                         temporary_chat=bool(body.get("temporaryChat")),
+                        voice_personality_title=body.get("voicePersonalityTitle")
+                        or _vs.get("personalityTitle"),
                         voice_personality=body.get("voicePersonality")
                         or _vs.get("personalityInstructions"),
                         voice_id=body.get("voiceId") or _vs.get("voiceId"),
@@ -1919,6 +1988,16 @@ def create_handler(ctx: SongwriterAppContext):
                             body.get("customParalinguisticCues")
                             if body.get("customParalinguisticCues") is not None
                             else _vs.get("customParalinguisticCues", [])
+                        ),
+                        disabled_paralinguistic_cues=(
+                            body.get("disabledParalinguisticCues")
+                            if isinstance(body.get("disabledParalinguisticCues"), list)
+                            else []
+                        ),
+                        deleted_paralinguistic_cues=(
+                            body.get("deletedParalinguisticCues")
+                            if isinstance(body.get("deletedParalinguisticCues"), list)
+                            else _vs.get("deletedParalinguisticCues", [])
                         ),
                     )
                     self._send_json(200, res)
@@ -2027,6 +2106,8 @@ def create_handler(ctx: SongwriterAppContext):
             if path == "/api/ai/tts":
                 try:
                     body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
                     res = ctx.ai_router.synthesize_speech_tts(
                         str(body.get("text") or ""),
                         voice_id=body.get("voiceId"),
@@ -2034,6 +2115,19 @@ def create_handler(ctx: SongwriterAppContext):
                         speed=body.get("speed"),
                         expressiveness=body.get("expressiveness"),
                         volume=body.get("volume"),
+                        disabled_paralinguistic_cues=(
+                            body.get("disabledParalinguisticCues")
+                            if isinstance(body.get("disabledParalinguisticCues"), list)
+                            else None
+                        ),
+                        deleted_paralinguistic_cues=(
+                            body.get("deletedParalinguisticCues")
+                            if isinstance(body.get("deletedParalinguisticCues"), list)
+                            else None
+                        ),
+                        is_preview=bool(body.get("isPreview", False)),
+                        session_dir=sdir,
+                        session_id=sid,
                     )
                     self._send_json(200, res)
                 except (ProjectError, ValueError) as exc:
@@ -2043,8 +2137,10 @@ def create_handler(ctx: SongwriterAppContext):
             if path == "/api/voice/settings":
                 try:
                     body = self._read_json_body()
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
                     ctx.voice_library.update_settings(body)
-                    payload = ctx.voice_library.list_all_voices_payload()
+                    payload = ctx.voice_library.list_all_voices_payload(session_dir=sdir, session_id=sid)
                     payload["modelStatus"] = ctx.voice_engine.get_model_status()
                     self._send_json(200, payload)
                 except (ProjectError, ValueError) as exc:
@@ -2055,12 +2151,19 @@ def create_handler(ctx: SongwriterAppContext):
                 try:
                     import base64 as _b64
                     ctype = (self.headers.get("Content-Type") or "").lower()
+                    filename = "reference.wav"
+                    scope = "global"
+                    sid: str | None = None
+                    preprocess = True
                     if "audio/" in ctype or "application/octet-stream" in ctype:
                         length = int(self.headers.get("Content-Length") or "0")
                         if length <= 0 or length > 64 * 1024 * 1024:
-                            raise ValueError("Invalid WAV upload size.")
+                            raise ValueError("Invalid audio upload size.")
                         wav_bytes = self.rfile.read(length)
                         vname = unquote(self.headers.get("X-Voice-Name") or "Custom Voice")
+                        filename = unquote(self.headers.get("X-Filename") or filename)
+                        scope = (self.headers.get("X-Voice-Scope") or "global").strip().lower()
+                        sid = (self.headers.get("X-Session-Id") or "").strip() or None
                         perm = (self.headers.get("X-Permission-Confirmed") or "true").lower() != "false"
                         src_type = self.headers.get("X-Source-Type") or "imported"
                         spd = float(self.headers.get("X-Voice-Speed") or 1.25)
@@ -2068,19 +2171,24 @@ def create_handler(ctx: SongwriterAppContext):
                         vol = float(self.headers.get("X-Voice-Volume") or 1.0)
                     else:
                         body = self._read_json_body(max_bytes=64 * 1024 * 1024)
-                        raw_b64 = str(body.get("wavBase64") or "").strip()
+                        raw_b64 = str(body.get("audioBase64") or body.get("wavBase64") or "").strip()
                         if "," in raw_b64:
                             raw_b64 = raw_b64.split(",", 1)[1]
                         if not raw_b64:
-                            raise ValueError("wavBase64 recording is required.")
+                            raise ValueError("audioBase64 (or wavBase64) recording is required.")
                         wav_bytes = _b64.b64decode(raw_b64)
                         vname = str(body.get("name") or "Custom Voice")
+                        filename = str(body.get("filename") or filename)
+                        scope = str(body.get("scope") or "global").strip().lower()
+                        sid = str(body.get("sessionId") or "").strip() or None
+                        preprocess = bool(body.get("preprocess", True))
                         perm = bool(body.get("permissionConfirmed", False))
                         src_type = str(body.get("sourceType") or "imported")
                         spd = float(body.get("speed") or 1.25)
                         expr = float(body.get("expressiveness") or 0.8)
                         vol = float(body.get("volume") or 1.0)
 
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
                     profile = ctx.voice_library.create_custom_voice(
                         name=vname,
                         wav_bytes=wav_bytes,
@@ -2089,8 +2197,13 @@ def create_handler(ctx: SongwriterAppContext):
                         expressiveness=expr,
                         volume=vol,
                         source_type=src_type,
+                        filename=filename,
+                        scope=scope,
+                        session_dir=sdir,
+                        session_id=sid,
+                        preprocess=preprocess,
                     )
-                    payload = ctx.voice_library.list_all_voices_payload()
+                    payload = ctx.voice_library.list_all_voices_payload(session_dir=sdir, session_id=sid)
                     payload["modelStatus"] = ctx.voice_engine.get_model_status()
                     self._send_json(201, {"ok": True, "voice": profile, "state": payload})
                 except (ProjectError, ValueError, FileExistsError) as exc:
@@ -2110,6 +2223,8 @@ def create_handler(ctx: SongwriterAppContext):
                     import base64 as _b64
                     body = self._read_json_body()
                     text = str(body.get("text") or "")
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
                     wav_bytes, metrics = ctx.voice_engine.synthesize_sentence(
                         text,
                         voice_id=body.get("voiceId"),
@@ -2120,6 +2235,19 @@ def create_handler(ctx: SongwriterAppContext):
                         cpu_threads=body.get("cpuThreads"),
                         paralinguistic_rate=body.get("paralinguisticRate"),
                         custom_paralinguistic_cues=body.get("customParalinguisticCues"),
+                        disabled_paralinguistic_cues=(
+                            body.get("disabledParalinguisticCues")
+                            if isinstance(body.get("disabledParalinguisticCues"), list)
+                            else None
+                        ),
+                        deleted_paralinguistic_cues=(
+                            body.get("deletedParalinguisticCues")
+                            if isinstance(body.get("deletedParalinguisticCues"), list)
+                            else None
+                        ),
+                        is_preview=bool(body.get("isPreview", False)),
+                        session_dir=sdir,
+                        session_id=sid,
                     )
                     self._send_json(
                         200,
@@ -2146,6 +2274,8 @@ def create_handler(ctx: SongwriterAppContext):
                     import base64 as _b64
                     body = self._read_json_body()
                     text = str(body.get("text") or "")
+                    sid = str(body.get("sessionId") or "").strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
                     sentences = split_into_sentences(text)
                     if body.get("splitOnly"):
                         self._send_json(200, {"ok": True, "sentences": sentences})
@@ -2162,6 +2292,8 @@ def create_handler(ctx: SongwriterAppContext):
                             speed=body.get("speed"),
                             expressiveness=body.get("expressiveness"),
                             volume=body.get("volume"),
+                            session_dir=sdir,
+                            session_id=sid,
                         ):
                             line = json.dumps(
                                 {
@@ -2259,13 +2391,33 @@ def create_handler(ctx: SongwriterAppContext):
 
             self.send_error(HTTPStatus.NOT_FOUND)
 
+        @staticmethod
+        def _resolve_voice_session_dir(app_ctx: SongwriterAppContext, session_id: str | None) -> Path | None:
+            sid = str(session_id or "").strip()
+            if not sid:
+                return None
+            try:
+                if hasattr(app_ctx.sessions, "get_session_dir"):
+                    sdir = app_ctx.sessions.get_session_dir(sid)
+                    if sdir:
+                        return Path(sdir)
+            except Exception:
+                pass
+            try:
+                return app_ctx.ai_router.store._session_dir(sid)
+            except Exception:
+                return None
+
         def _handle_update_custom_voice(self, app_ctx: SongwriterAppContext, voice_id: str) -> None:
             import base64 as _b64
 
             body = self._read_json_body(max_bytes=64 * 1024 * 1024)
+            sid = str(body.get("sessionId") or "").strip() or None
+            sdir = self._resolve_voice_session_dir(app_ctx, sid)
             updated = None
-            if body.get("wavBase64"):
-                raw_b64 = str(body.get("wavBase64") or "").strip()
+            raw_audio_b64 = body.get("audioBase64") or body.get("wavBase64")
+            if raw_audio_b64:
+                raw_b64 = str(raw_audio_b64 or "").strip()
                 if "," in raw_b64:
                     raw_b64 = raw_b64.split(",", 1)[1]
                 wav_bytes = _b64.b64decode(raw_b64)
@@ -2274,21 +2426,36 @@ def create_handler(ctx: SongwriterAppContext):
                     wav_bytes=wav_bytes,
                     permission_confirmed=bool(body.get("permissionConfirmed", True)),
                     source_type=str(body.get("sourceType") or "imported"),
+                    filename=str(body.get("filename") or "reference.wav"),
+                    preprocess=bool(body.get("preprocess", True)),
+                    session_dir=sdir,
+                    session_id=sid,
                 )
             if isinstance(body.get("name"), str) and body.get("name").strip():
-                updated = app_ctx.voice_library.rename_custom_voice(voice_id, body["name"])
+                updated = app_ctx.voice_library.rename_custom_voice(
+                    voice_id,
+                    body["name"],
+                    session_dir=sdir,
+                    session_id=sid,
+                )
             if any(k in body for k in ("speed", "expressiveness", "volume")):
                 updated = app_ctx.voice_library.update_custom_voice_settings(
                     voice_id,
                     speed=body.get("speed"),
                     expressiveness=body.get("expressiveness"),
                     volume=body.get("volume"),
+                    session_dir=sdir,
+                    session_id=sid,
                 )
             if updated is None:
-                updated = app_ctx.voice_library.get_custom_voice(voice_id)
+                updated = app_ctx.voice_library.get_custom_voice(
+                    voice_id,
+                    session_dir=sdir,
+                    session_id=sid,
+                )
                 if updated is None:
                     raise FileNotFoundError(f"Custom voice '{voice_id}' not found.")
-            payload = app_ctx.voice_library.list_all_voices_payload()
+            payload = app_ctx.voice_library.list_all_voices_payload(session_dir=sdir, session_id=sid)
             payload["modelStatus"] = app_ctx.voice_engine.get_model_status()
             self._send_json(200, {"ok": True, "voice": updated, "state": payload})
 
@@ -2519,8 +2686,15 @@ def create_handler(ctx: SongwriterAppContext):
             m_voice_del = re.fullmatch(r"/api/voice/custom/([A-Za-z0-9_-]+)", parsed.path)
             if m_voice_del:
                 try:
-                    res = ctx.voice_library.delete_custom_voice(m_voice_del.group(1))
-                    payload = ctx.voice_library.list_all_voices_payload()
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("sessionId") or [""])[0].strip() or None
+                    sdir = self._resolve_voice_session_dir(ctx, sid)
+                    res = ctx.voice_library.delete_custom_voice(
+                        m_voice_del.group(1),
+                        session_dir=sdir,
+                        session_id=sid,
+                    )
+                    payload = ctx.voice_library.list_all_voices_payload(session_dir=sdir, session_id=sid)
                     payload["modelStatus"] = ctx.voice_engine.get_model_status()
                     self._send_json(200, {"ok": True, **res, "state": payload})
                 except (ValueError, FileNotFoundError) as exc:

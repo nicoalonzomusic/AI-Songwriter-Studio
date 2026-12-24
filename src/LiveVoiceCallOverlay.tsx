@@ -23,6 +23,7 @@ export interface LiveVoiceCallOverlayProps {
   onSubmitVoiceTurn: (spokenText: string) => Promise<string>;
   onSpeakingChange?: (speaking: boolean) => void;
   onOpenVoiceSettings?: () => void;
+  sessionDisabledCues?: string[];
 }
 
 type VoiceCallPhase = 'listening' | 'thinking' | 'speaking' | 'muted';
@@ -46,6 +47,7 @@ export const LiveVoiceCallOverlay: React.FC<LiveVoiceCallOverlayProps> = ({
   onSubmitVoiceTurn,
   onSpeakingChange,
   onOpenVoiceSettings,
+  sessionDisabledCues = [],
 }) => {
   const [phase, setPhase] = useState<VoiceCallPhase>('listening');
   const [statusText, setStatusText] = useState('Listening...');
@@ -61,6 +63,8 @@ export const LiveVoiceCallOverlay: React.FC<LiveVoiceCallOverlayProps> = ({
   phaseRef.current = phase;
   const voiceSettingsRef = useRef(voiceSettings);
   voiceSettingsRef.current = voiceSettings;
+  const sessionDisabledCuesRef = useRef<string[]>(sessionDisabledCues);
+  sessionDisabledCuesRef.current = sessionDisabledCues;
   const mutedRef = useRef(false);
   const busyTurnRef = useRef(false);
   const speechRecRef = useRef<any>(null);
@@ -223,18 +227,23 @@ export const LiveVoiceCallOverlay: React.FC<LiveVoiceCallOverlayProps> = ({
       // Allow live barge-in while speaking
       startContinuousRecognition();
       try {
-        await speechQueue.speakStreaming(reply, cfg, (info) => {
-          if (!openRef.current) return;
-          if (info.phase === 'synthesizing') {
-            setStatusText(`Preparing ${info.voiceId || cfg.voiceId}...`);
-          } else if (info.phase === 'speaking') {
-            setStatusText(
-              `Speaking (${info.voiceId || cfg.voiceId} · ${info.engine || 'Active Voice'})...`
-            );
-          } else if (info.phase === 'error' && info.error) {
-            setVoiceErrorNote(info.error);
-          }
-        });
+        await speechQueue.speakStreaming(
+          reply,
+          cfg,
+          (info) => {
+            if (!openRef.current) return;
+            if (info.phase === 'synthesizing') {
+              setStatusText(`Preparing ${info.voiceId || cfg.voiceId}...`);
+            } else if (info.phase === 'speaking') {
+              setStatusText(
+                `Speaking (${info.voiceId || cfg.voiceId} · ${info.engine || 'Active Voice'})...`
+              );
+            } else if (info.phase === 'error' && info.error) {
+              setVoiceErrorNote(info.error);
+            }
+          },
+          { disabledParalinguisticCues: sessionDisabledCuesRef.current }
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (openRef.current) setVoiceErrorNote(msg);

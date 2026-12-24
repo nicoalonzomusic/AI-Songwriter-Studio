@@ -48,6 +48,131 @@ export async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(bin);
 }
 
+export interface PreprocessedReferenceAudio {
+  blob: Blob;
+  durationSec: number;
+  originalDurationSec: number;
+  sampleRate: number;
+  trimmedStartSec: number;
+  trimmedEndSec: number;
+  rmsDbfs: number;
+  peak: number;
+}
+
+/**
+ * Decodes WAV / MP3 / FLAC / M4A via WebAudio, downmixes to mono 24 kHz,
+ * trims leading/trailing silence (-42 dBFS with 80ms pad), applies 10ms fade
+ * edges, normalizes RMS loudness (-23 dBFS, 0.92 peak ceiling), and validates > 5.0s.
+ */
+export async function preprocessAudioFileToWavBlob(
+  input: Blob | ArrayBuffer,
+  options?: { targetSampleRate?: number; minDurationSec?: number }
+): Promise<PreprocessedReferenceAudio> {
+  const targetSr = options?.targetSampleRate ?? 24000;
+  const minDur = options?.minDurationSec ?? 5.0;
+  const arrayBuf = input instanceof Blob ? await input.arrayBuffer() : input.slice(0);
+  const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('WebAudio API is unavailable in this browser.');
+  }
+  const decodeCtx = new AudioCtx();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
+  } finally {
+    decodeCtx.close().catch(() => {});
+  }
+
+  const origDur = decoded.duration;
+  const srcChannels = Math.max(1, decoded.numberOfChannels);
+  const offlineLen = Math.max(1, Math.ceil(decoded.duration * targetSr));
+  const OfflineCtx = window.OfflineAudioContext || (window as any).webkitOfflineAudioContext;
+  let mono: Float32Array;
+  if (OfflineCtx) {
+    const offCtx = new OfflineCtx(1, offlineLen, targetSr);
+    const src = offCtx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offCtx.destination);
+    src.start(0);
+    const rendered = await offCtx.startRendering();
+    mono = new Float32Array(rendered.getChannelData(0));
+  } else {
+    mono = new Float32Array(decoded.length);
+    for (let ch = 0; ch < srcChannels; ch++) {
+      const chData = decoded.getChannelData(ch);
+      for (let i = 0; i < chData.length; i++) mono[i] += chData[i] / srcChannels;
+    }
+  }
+
+  // Trim leading / trailing silence (-42 dBFS ~ 0.00794) with 80ms pad
+  const threshold = Math.pow(10, -42 / 20);
+  const padSamples = Math.floor(targetSr * 0.08);
+  let start = 0;
+  while (start < mono.length && Math.abs(mono[start]) < threshold) start++;
+  let end = mono.length - 1;
+  while (end > start && Math.abs(mono[end]) < threshold) end--;
+  if (start >= end) {
+    throw new Error('Reference audio appears completely silent after decoding.');
+  }
+  const trimStart = Math.max(0, start - padSamples);
+  const trimEnd = Math.min(mono.length, end + 1 + padSamples);
+  const trimmed = mono.slice(trimStart, trimEnd);
+
+  const durationSec = trimmed.length / targetSr;
+  if (durationSec <= minDur) {
+    throw new Error(
+      `After trimming silence, reference audio is ${durationSec.toFixed(2)}s. Chatterbox-Turbo (350M) requires > ${minDur.toFixed(1)}s (10-30s recommended).`
+    );
+  }
+
+  // Loudness normalize to -23 dBFS RMS with 0.92 peak ceiling
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const v = trimmed[i];
+    sumSq += v * v;
+    const av = Math.abs(v);
+    if (av > peak) peak = av;
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, trimmed.length));
+  const targetRms = Math.pow(10, -23 / 20);
+  if (rms > 1e-6) {
+    let gain = targetRms / rms;
+    if (peak * gain > 0.92) gain = 0.92 / Math.max(peak, 1e-6);
+    gain = Math.min(gain, 12.0);
+    for (let i = 0; i < trimmed.length; i++) trimmed[i] *= gain;
+  }
+
+  // 10ms linear fade edges to eliminate clicks/pops
+  const fadeSamples = Math.min(Math.floor(targetSr * 0.01), Math.floor(trimmed.length / 4));
+  for (let i = 0; i < fadeSamples; i++) {
+    const w = i / Math.max(1, fadeSamples);
+    trimmed[i] *= w;
+    trimmed[trimmed.length - 1 - i] *= w;
+  }
+
+  let finalSumSq = 0;
+  let finalPeak = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    finalSumSq += trimmed[i] * trimmed[i];
+    const av = Math.abs(trimmed[i]);
+    if (av > finalPeak) finalPeak = av;
+  }
+  const finalRms = Math.sqrt(finalSumSq / Math.max(1, trimmed.length));
+  const finalDbfs = 20 * Math.log10(Math.max(finalRms, 1e-7));
+
+  return {
+    blob: encodeFloat32ChunksToWavBlob([trimmed], targetSr),
+    durationSec: Number(durationSec.toFixed(2)),
+    originalDurationSec: Number(origDur.toFixed(2)),
+    sampleRate: targetSr,
+    trimmedStartSec: Number((trimStart / targetSr).toFixed(2)),
+    trimmedEndSec: Number(((mono.length - trimEnd) / targetSr).toFixed(2)),
+    rmsDbfs: Number(finalDbfs.toFixed(1)),
+    peak: Number(finalPeak.toFixed(3)),
+  };
+}
+
 export function refineDictatedTextClient(text: string): string {
   let cleaned = String(text || '').trim();
   if (!cleaned) return '';
@@ -117,7 +242,12 @@ export interface SpeechQueueController {
     text: string,
     settings: AiVoiceBehaviorSettings,
     onProgress?: (info: SpeechProgressInfo) => void,
-    options?: { bypassCache?: boolean }
+    options?: {
+      bypassCache?: boolean;
+      isPreview?: boolean;
+      disabledParalinguisticCues?: string[];
+      sessionId?: string | null;
+    }
   ) => Promise<void>;
   stop: () => Promise<void>;
   isSpeaking: () => boolean;
@@ -171,27 +301,56 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
     text: string,
     settings: AiVoiceBehaviorSettings,
     onProgress?: (info: SpeechProgressInfo) => void,
-    options?: { bypassCache?: boolean }
+    options?: {
+      bypassCache?: boolean;
+      isPreview?: boolean;
+      disabledParalinguisticCues?: string[];
+      sessionId?: string | null;
+    }
   ) => {
     await stop();
     const token = activeToken;
     const requestedVoiceId = String(settings.voiceId || '').trim();
+    const isPreview = Boolean(options?.isPreview);
+    const { isOfficialKokoroVoiceId } = await import('./kokoroBrowserEngine');
+    const isChatterboxVoice = !isOfficialKokoroVoiceId(requestedVoiceId);
     const {
       DEFAULT_PARALINGUISTIC_RATE,
-      applyParalinguisticRateToText,
       clampParalinguisticRate,
-      createParalinguisticRateState,
       normalizeCustomParalinguisticCues,
+      parseTextWithParalinguisticCues,
+      stripAllParalinguisticTags,
     } = await import('./paralinguisticCues');
-    const paralinguisticRate = clampParalinguisticRate(
-      settings.paralinguisticRate,
-      DEFAULT_PARALINGUISTIC_RATE
-    );
+    const paralinguisticRate = isPreview
+      ? 0
+      : clampParalinguisticRate(settings.paralinguisticRate, DEFAULT_PARALINGUISTIC_RATE);
     const customCues = normalizeCustomParalinguisticCues(settings.customParalinguisticCues || []);
-    const rateState = createParalinguisticRateState();
+    const disabledCues = Array.isArray(options?.disabledParalinguisticCues)
+      ? options!.disabledParalinguisticCues
+      : [];
+    const deletedCues = Array.isArray(settings.deletedParalinguisticCues)
+      ? settings.deletedParalinguisticCues
+      : [];
+    const excludedCues = [...disabledCues, ...deletedCues];
     const rawSentences = splitSpeechSentencesClient(text);
     const sentences = rawSentences
-      .map((s) => applyParalinguisticRateToText(s, paralinguisticRate, customCues, rateState))
+      .map((s) => {
+        // Keep native bracketed paralinguistic cues intact for Chatterbox-Turbo (350M) in both preview and live replies
+        if (isChatterboxVoice) {
+          return s.replace(/\s{2,}/g, ' ').trim();
+        }
+        if (isPreview || paralinguisticRate <= 0) {
+          return stripAllParalinguisticTags(s, customCues);
+        }
+        // Only preserve explicitly emitted cues (excluding session-disabled/deleted ones); never force random static cues into plain speech
+        const segs = parseTextWithParalinguisticCues(s, customCues, excludedCues);
+        return segs
+          .map((seg) => (seg.kind === 'text' ? seg.text : seg.rawTag))
+          .join(' ')
+          .replace(/\s+([,.;:!?])/g, '$1')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+      })
       .filter(Boolean);
     if (sentences.length === 0) {
       onProgress?.({ phase: 'done', sentenceIndex: 0, total: 0, voiceId: requestedVoiceId });
@@ -221,6 +380,8 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
             dtype,
             paralinguisticRate,
             customParalinguisticCues: customCues,
+            disabledParalinguisticCues: disabledCues,
+            deletedParalinguisticCues: deletedCues,
             bypassCache: Boolean(options?.bypassCache),
           });
           if (token !== activeToken) {
@@ -244,7 +405,7 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
         }
       }
 
-      // Chatterbox Nano or custom cloned voice via local Windows Python sidecar
+      // Chatterbox-Turbo (350M) or custom cloned voice via local Windows Python sidecar
       const ctrl = new AbortController();
       currentAbort = ctrl;
       try {
@@ -260,9 +421,13 @@ export function createVoiceSpeechQueueController(): SpeechQueueController {
             expressiveness: settings.expressiveness,
             paralinguisticRate,
             customParalinguisticCues: customCues,
+            disabledParalinguisticCues: disabledCues,
+            deletedParalinguisticCues: deletedCues,
+            isPreview,
             volume: settings.volume,
             cpuThreads: settings.cpuThreads,
             bypassCache: Boolean(options?.bypassCache),
+            ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
           }),
         });
         const data = await resp.json().catch(() => ({}));

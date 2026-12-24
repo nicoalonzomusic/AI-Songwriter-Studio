@@ -4,33 +4,33 @@
   "target_hardware": {
     "pc_model": "HP OMEN by HP Obelisk Desktop 875-0xxx",
     "cpu": "Intel Core i7-8700 (6 physical cores / 12 logical processors @ 3.20 GHz)",
-    "gpu": "NVIDIA GTX 1060 3 GB VRAM (intentionally NOT required; CPU-only primary)",
+    "gpu": "NVIDIA GTX 1060 3 GB VRAM (VRAM guard: CUDA when >= 2.5 GB free, automatic CPU fallback)",
     "ram": "32 GB DDR4 @ 2666 MT/s",
     "os": "Windows 11 64-bit",
-    "default_install_root": "D:\\MyAIApplication",
-    "models_dir": "D:\\MyAIApplication\\resources\\models",
-    "voices_dir": "D:\\MyAIApplication\\data\\voices",
+    "default_install_root": "D:\\SongwriterAI",
+    "models_dir": "D:\\SongwriterAI\\models",
+    "voices_dir": "D:\\SongwriterAI\\voices",
     "recommended_cpu_threads": [4, 6, 8],
     "default_cpu_threads": 6
   },
   "primary_voice_engine": {
-    "id": "chatterbox_nano",
-    "display_name": "Chatterbox Nano (ChatterboxTurboTTS, nano=True)",
-    "repo_id": "ResembleAI/chatterbox-nano",
-    "repo_url": "https://huggingface.co/ResembleAI/chatterbox-nano",
-    "pinned_hf_commit": "71ccd1d0081b430592cea481f4307e764e07bc64",
+    "id": "chatterbox_turbo",
+    "display_name": "Chatterbox-Turbo (350M)",
+    "repo_id": "ResembleAI/chatterbox-turbo",
+    "repo_url": "https://huggingface.co/ResembleAI/chatterbox-turbo",
+    "pinned_hf_commit": "main",
     "upstream_code_repo": "https://github.com/resemble-ai/chatterbox",
     "pinned_github_commit": "ab55923c27757c90cfcc407baa57dc25a7d25217",
     "python_class": "chatterbox.tts_turbo.ChatterboxTurboTTS",
-    "load_call": "ChatterboxTurboTTS.from_local(ckpt_dir, device='cpu', nano=True)",
+    "load_call": "ChatterboxTurboTTS.from_local(ckpt_dir, device=device)",
     "license": "MIT",
-    "parameters": "110M",
+    "parameters": "350M",
     "sample_rate_hz": 24000,
-    "reported_cpu_speed": "~3x faster than real-time on 8-core CPU (official README)",
-    "approx_payload_bytes": 1942108236,
-    "approx_payload_gb": 1.94,
+    "reported_cpu_speed": "Single-step distilled 350M model; CUDA when >= 2.5 GB free VRAM, CPU RAM fallback on 3 GB GPUs",
+    "approx_payload_bytes": null,
+    "approx_payload_gb": null,
     "supported_controls": [
-      "audio_prompt_path (5s+ clean WAV reference, 10-30s recommended)",
+      "audio_prompt_path (5s+ clean WAV reference, 10-30s recommended; WAV/MP3/FLAC/M4A auto-preprocessed)",
       "conds.pt (reusable T3Cond + S3Gen ref_dict speaker conditioning)",
       "temperature (sampling expressiveness, default 0.8)",
       "top_p (default 0.95)",
@@ -39,64 +39,51 @@
       "norm_loudness (default True, -27 LUFS)",
       "paralinguistic_tags ([laugh], [chuckle], [sigh], [gasp], [cough], [clear throat], [groan], [sniff], [shush])"
     ],
-    "unsupported_upstream_controls_note": "ChatterboxTurboTTS (nano=True) logs a warning and ignores cfg_weight, exaggeration, and min_p; speaking speed and output volume are implemented cleanly via local DSP post-processing.",
-    "excluded_unused_files": [
-      {
-        "filename": "s3gen.safetensors",
-        "bytes": 1056484620,
-        "sha256": "2b78103c654207393955e4900aac14a12de8ef25f4b09424f1ef91941f161d4e",
-        "reason": "Unused when nano=True because ChatterboxTurboTTS instantiates S3Gen(meanflow=True) and loads s3gen_meanflow.safetensors strictly."
-      }
-    ],
+    "unsupported_upstream_controls_note": "Speaking speed and output volume are implemented cleanly via local DSP post-processing.",
     "required_files": [
       {
-        "filename": "t3_nano_v1.safetensors",
-        "bytes": 869899204,
-        "sha256": "72b110185087d945dbdf54dee4e333848e1811bdd5fd6cb16ceb8da50006f0c9"
+        "filename": "t3_turbo_v1.safetensors",
+        "bytes": null,
+        "sha256": null
       },
       {
         "filename": "s3gen_meanflow.safetensors",
-        "bytes": 1064875036,
-        "sha256": "d65cb687a2ed581ee6cc297e919ffefa63386944f42364ae13b78a594945514f"
+        "bytes": null,
+        "sha256": null
       },
       {
         "filename": "ve.safetensors",
-        "bytes": 5695784,
-        "sha256": "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c"
+        "bytes": null,
+        "sha256": null
       },
       {
         "filename": "conds.pt",
-        "bytes": 169454,
-        "sha256": "b1852099306fd6a7814eb9d0bd10186caba7249596cc23868f78a0eefbfa5033"
-      },
-      {
-        "filename": "t3_nano_v1.yaml",
-        "bytes": 8488,
+        "bytes": null,
         "sha256": null
       },
       {
         "filename": "vocab.json",
-        "bytes": 999186,
+        "bytes": null,
         "sha256": null
       },
       {
         "filename": "merges.txt",
-        "bytes": 456318,
+        "bytes": null,
         "sha256": null
       },
       {
         "filename": "tokenizer_config.json",
-        "bytes": 3878,
+        "bytes": null,
         "sha256": null
       },
       {
         "filename": "special_tokens_map.json",
-        "bytes": 470,
+        "bytes": null,
         "sha256": null
       },
       {
         "filename": "added_tokens.json",
-        "bytes": 418,
+        "bytes": null,
         "sha256": null
       }
     ]

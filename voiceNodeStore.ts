@@ -10,16 +10,27 @@ import {
   normalizeCustomParalinguisticCues,
 } from './src/paralinguisticCues';
 
+export interface NodeCustomPersonality {
+  id: string;
+  title: string;
+  instructions: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface NodeVoiceBehaviorSettings {
   voiceId: string;
-  enginePreference: 'auto' | 'chatterbox_nano' | 'kokoro_q8' | 'kokoro_fp32';
+  enginePreference: 'auto' | 'chatterbox_turbo' | 'kokoro_q8' | 'kokoro_fp32';
   speed: number;
   expressiveness: number;
   paralinguisticRate: number;
   customParalinguisticCues: CustomParalinguisticCue[];
+  deletedParalinguisticCues: string[];
   volume: number;
   personalityPreset: string;
+  personalityTitle?: string;
   personalityInstructions: string;
+  customPersonalities: NodeCustomPersonality[];
   dictationRefinement: boolean;
   autoSpeakReplies: boolean;
   cpuThreads: 4 | 6 | 8;
@@ -32,9 +43,12 @@ export const DEFAULT_NODE_VOICE_SETTINGS: NodeVoiceBehaviorSettings = {
   expressiveness: 0.8,
   paralinguisticRate: DEFAULT_PARALINGUISTIC_RATE,
   customParalinguisticCues: [],
+  deletedParalinguisticCues: [],
   volume: 1.0,
   personalityPreset: 'natural',
+  personalityTitle: 'Natural',
   personalityInstructions: 'Speak naturally, warmly, and conversationally with clear pacing.',
+  customPersonalities: [],
   dictationRefinement: true,
   autoSpeakReplies: false,
   cpuThreads: 6,
@@ -57,11 +71,11 @@ export const KOKORO_VOICES_CATALOG = [
 export const CHATTERBOX_VOICES_CATALOG = [
   {
     id: 'chatterbox_default',
-    name: 'Nano Studio Voice (Chatterbox Built-in)',
+    name: 'Turbo Studio Voice (Chatterbox-Turbo 350M)',
     accent: 'Natural English',
     gender: 'Default',
-    engine: 'chatterbox_nano',
-    styleTag: 'Chatterbox conds.pt expressive default',
+    engine: 'chatterbox_turbo',
+    styleTag: 'Chatterbox-Turbo (350M) conds.pt expressive default',
   },
 ];
 
@@ -119,7 +133,7 @@ export function validateWavBuffer(buf: Buffer) {
 
   if (durationSec <= 5.0) {
     throw new Error(
-      `Reference recording is ${durationSec.toFixed(2)}s. Chatterbox Nano requires > 5.0s (10-30s clean speech strongly recommended).`
+      `Reference recording is ${durationSec.toFixed(2)}s. Chatterbox-Turbo (350M) requires > 5.0s (10-30s clean speech strongly recommended).`
     );
   }
 
@@ -255,12 +269,21 @@ export class LocalNodeVoiceStore {
     return path.join(this.voicesDir, 'voice_settings.json');
   }
 
-  private safeVoiceDir(voiceId: string) {
+  private safeVoiceDir(voiceId: string, baseDir?: string) {
     const clean = String(voiceId || '').replace(/[^a-zA-Z0-9_-]/g, '');
     if (!clean) throw new Error('Invalid voice identifier.');
-    const resolved = path.resolve(this.voicesDir, clean);
-    if (path.dirname(resolved) !== this.voicesDir) throw new Error('Invalid voice directory path.');
+    const root = path.resolve(baseDir || this.voicesDir);
+    const resolved = path.resolve(root, clean);
+    if (path.dirname(resolved) !== root) throw new Error('Invalid voice directory path.');
     return resolved;
+  }
+
+  private sessionVoicesDir(sessionId?: string | null): string | null {
+    const cleanSid = String(sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanSid) return null;
+    const baseRoot = path.dirname(this.voicesDir);
+    const sdir = path.resolve(baseRoot, 'sessions', cleanSid, 'voices');
+    return sdir;
   }
 
   getSettings(): NodeVoiceBehaviorSettings {
@@ -274,10 +297,44 @@ export class LocalNodeVoiceStore {
         }
       } catch {}
     }
+    const rawEng = String(cfg.enginePreference || 'auto').trim().toLowerCase();
+    if (rawEng.startsWith('chatterbox_')) {
+      cfg.enginePreference = 'chatterbox_turbo';
+    } else if (rawEng === 'kokoro_q8' || rawEng === 'kokoro_fp32' || rawEng === 'auto') {
+      cfg.enginePreference = rawEng as NodeVoiceBehaviorSettings['enginePreference'];
+    } else {
+      cfg.enginePreference = 'auto';
+    }
     cfg.speed = Math.max(0.5, Math.min(2.0, Number(cfg.speed) || 1.25));
     cfg.expressiveness = Math.max(0.4, Math.min(1.2, Number(cfg.expressiveness) || 0.8));
     cfg.paralinguisticRate = clampParalinguisticRate(cfg.paralinguisticRate, DEFAULT_PARALINGUISTIC_RATE);
     cfg.customParalinguisticCues = normalizeCustomParalinguisticCues(cfg.customParalinguisticCues);
+    cfg.deletedParalinguisticCues = Array.isArray(cfg.deletedParalinguisticCues)
+      ? Array.from(
+          new Set(
+            cfg.deletedParalinguisticCues
+              .map((t) =>
+                String(t || '')
+                  .trim()
+                  .replace(/^\[+|\]+$/g, '')
+                  .replace(/\s+/g, ' ')
+                  .toLowerCase()
+              )
+              .filter(Boolean)
+          )
+        )
+      : [];
+    cfg.customPersonalities = Array.isArray(cfg.customPersonalities)
+      ? cfg.customPersonalities
+          .filter((p) => p && typeof p === 'object' && typeof p.title === 'string' && p.title.trim())
+          .map((p, idx) => ({
+            id: String(p.id || `cp_${idx}`),
+            title: String(p.title).trim(),
+            instructions: typeof p.instructions === 'string' ? p.instructions : '',
+            createdAt: typeof p.createdAt === 'string' && p.createdAt ? p.createdAt : new Date().toISOString(),
+            ...(typeof p.updatedAt === 'string' && p.updatedAt ? { updatedAt: p.updatedAt } : {}),
+          }))
+      : [];
     cfg.volume = Math.max(0.0, Math.min(1.5, Number(cfg.volume ?? 1.0)));
     cfg.cpuThreads = cfg.cpuThreads === 4 || cfg.cpuThreads === 6 || cfg.cpuThreads === 8 ? cfg.cpuThreads : 6;
     cfg.dictationRefinement = Boolean(cfg.dictationRefinement);
@@ -293,33 +350,77 @@ export class LocalNodeVoiceStore {
     return this.getSettings();
   }
 
-  listCustomVoices() {
+  listCustomVoices(sessionId?: string | null) {
     fs.mkdirSync(this.voicesDir, { recursive: true });
     const out: any[] = [];
-    for (const entry of fs.readdirSync(this.voicesDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const vdir = path.join(this.voicesDir, entry.name);
-      const profilePath = path.join(vdir, 'profile.json');
-      const refWav = path.join(vdir, 'reference.wav');
-      if (!fs.existsSync(profilePath) || !fs.existsSync(refWav)) continue;
-      try {
-        const meta = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
-        meta.referenceUrl = `/api/voice/custom/${meta.id}/reference.wav`;
-        out.push(meta);
-      } catch {}
+    const seen = new Set<string>();
+    const roots: Array<{ dir: string; scope: 'global' | 'session'; sid?: string }> = [];
+    const sessDir = this.sessionVoicesDir(sessionId);
+    if (sessDir && fs.existsSync(sessDir)) {
+      roots.push({ dir: sessDir, scope: 'session', sid: String(sessionId || '') });
+    }
+    roots.push({ dir: this.voicesDir, scope: 'global' });
+
+    for (const root of roots) {
+      for (const entry of fs.readdirSync(root.dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const vdir = path.join(root.dir, entry.name);
+        const profilePath = path.join(vdir, 'profile.json');
+        const refWav = path.join(vdir, 'reference.wav');
+        if (!fs.existsSync(profilePath) || !fs.existsSync(refWav)) continue;
+        try {
+          const meta = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+          if (!meta?.id || seen.has(meta.id)) continue;
+          seen.add(meta.id);
+          if (String(meta.engine || '').toLowerCase().startsWith('chatterbox_')) {
+            meta.engine = 'chatterbox_turbo';
+          }
+          meta.scope = meta.scope === 'session' ? 'session' : root.scope;
+          if (meta.scope === 'session' && !meta.sessionId && root.sid) {
+            meta.sessionId = root.sid;
+          }
+          const qs = meta.scope === 'session' && meta.sessionId ? `?sessionId=${encodeURIComponent(meta.sessionId)}` : '';
+          meta.referenceUrl = `/api/voice/custom/${meta.id}/reference.wav${qs}`;
+          out.push(meta);
+        } catch {}
+      }
     }
     out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     return out;
   }
 
-  getCustomVoice(voiceId: string) {
-    const vdir = this.safeVoiceDir(voiceId);
-    const profilePath = path.join(vdir, 'profile.json');
-    const refWav = path.join(vdir, 'reference.wav');
+  private locateCustomVoiceDir(voiceId: string, sessionId?: string | null): { dir: string; scope: 'global' | 'session'; sessionId?: string } | null {
+    const sessDir = this.sessionVoicesDir(sessionId);
+    if (sessDir && fs.existsSync(sessDir)) {
+      const candidate = this.safeVoiceDir(voiceId, sessDir);
+      if (fs.existsSync(path.join(candidate, 'profile.json'))) {
+        return { dir: candidate, scope: 'session', sessionId: String(sessionId || '') };
+      }
+    }
+    const globalCandidate = this.safeVoiceDir(voiceId, this.voicesDir);
+    if (fs.existsSync(path.join(globalCandidate, 'profile.json'))) {
+      return { dir: globalCandidate, scope: 'global' };
+    }
+    return null;
+  }
+
+  getCustomVoice(voiceId: string, sessionId?: string | null) {
+    const found = this.locateCustomVoiceDir(voiceId, sessionId);
+    if (!found) return null;
+    const profilePath = path.join(found.dir, 'profile.json');
+    const refWav = path.join(found.dir, 'reference.wav');
     if (!fs.existsSync(profilePath) || !fs.existsSync(refWav)) return null;
     const meta = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+    if (String(meta.engine || '').toLowerCase().startsWith('chatterbox_')) {
+      meta.engine = 'chatterbox_turbo';
+    }
+    meta.scope = meta.scope === 'session' ? 'session' : found.scope;
+    if (meta.scope === 'session' && !meta.sessionId && found.sessionId) {
+      meta.sessionId = found.sessionId;
+    }
     meta.referenceWavPath = refWav;
-    meta.referenceUrl = `/api/voice/custom/${meta.id}/reference.wav`;
+    const qs = meta.scope === 'session' && meta.sessionId ? `?sessionId=${encodeURIComponent(meta.sessionId)}` : '';
+    meta.referenceUrl = `/api/voice/custom/${meta.id}/reference.wav${qs}`;
     return meta;
   }
 
@@ -328,6 +429,9 @@ export class LocalNodeVoiceStore {
     wavBuffer: Buffer;
     permissionConfirmed: boolean;
     sourceType?: string;
+    filename?: string;
+    scope?: 'global' | 'session';
+    sessionId?: string | null;
     speed?: number;
     expressiveness?: number;
     volume?: number;
@@ -339,16 +443,22 @@ export class LocalNodeVoiceStore {
     const cleanName = sanitizeVoiceName(opts.name);
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 'voice';
     const voiceId = `custom_${slug}_${crypto.randomBytes(4).toString('hex')}`;
-    const vdir = this.safeVoiceDir(voiceId);
+    const wantsSession = opts.scope === 'session' && Boolean(String(opts.sessionId || '').trim());
+    const targetRoot = wantsSession ? this.sessionVoicesDir(opts.sessionId)! : this.voicesDir;
+    fs.mkdirSync(targetRoot, { recursive: true });
+    const vdir = this.safeVoiceDir(voiceId, targetRoot);
     fs.mkdirSync(vdir, { recursive: false });
     fs.writeFileSync(path.join(vdir, 'reference.wav'), opts.wavBuffer);
     const now = new Date().toISOString();
-    const profile = {
+    const profile: Record<string, any> = {
       id: voiceId,
       name: cleanName,
-      engine: 'chatterbox_nano',
+      engine: 'chatterbox_turbo',
       isCustom: true,
-      sourceType: opts.sourceType === 'recorded' ? 'recorded' : 'imported',
+      scope: wantsSession ? 'session' : 'global',
+      ...(wantsSession ? { sessionId: String(opts.sessionId || '').trim() } : {}),
+      sourceType: opts.sourceType === 'recorded' ? 'recorded' : opts.sourceType === 'session' ? 'session' : 'imported',
+      originalFilename: opts.filename || 'reference.wav',
       permissionConfirmed: true,
       speed: Math.max(0.5, Math.min(2.0, Number(opts.speed) || 1.25)),
       expressiveness: Math.max(0.4, Math.min(1.2, Number(opts.expressiveness) || 0.8)),
@@ -359,16 +469,27 @@ export class LocalNodeVoiceStore {
       updatedAt: now,
     };
     fs.writeFileSync(path.join(vdir, 'profile.json'), JSON.stringify(profile, null, 2), 'utf8');
-    return this.getCustomVoice(voiceId);
+    return this.getCustomVoice(voiceId, wantsSession ? opts.sessionId : null);
   }
 
   updateCustomVoice(
     voiceId: string,
-    patch: { name?: string; wavBuffer?: Buffer; permissionConfirmed?: boolean; sourceType?: string; speed?: number; expressiveness?: number; volume?: number }
+    patch: {
+      name?: string;
+      wavBuffer?: Buffer;
+      permissionConfirmed?: boolean;
+      sourceType?: string;
+      filename?: string;
+      sessionId?: string | null;
+      speed?: number;
+      expressiveness?: number;
+      volume?: number;
+    }
   ) {
-    const vdir = this.safeVoiceDir(voiceId);
+    const found = this.locateCustomVoiceDir(voiceId, patch.sessionId);
+    if (!found) throw new Error(`Custom voice '${voiceId}' not found.`);
+    const vdir = found.dir;
     const profilePath = path.join(vdir, 'profile.json');
-    if (!fs.existsSync(profilePath)) throw new Error(`Custom voice '${voiceId}' not found.`);
     const profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
     if (patch.wavBuffer) {
       if (patch.permissionConfirmed === false) {
@@ -378,7 +499,8 @@ export class LocalNodeVoiceStore {
       fs.writeFileSync(path.join(vdir, 'reference.wav'), patch.wavBuffer);
       profile.validation = validation;
       profile.referenceBytes = patch.wavBuffer.length;
-      profile.sourceType = patch.sourceType === 'recorded' ? 'recorded' : 'imported';
+      profile.sourceType = patch.sourceType === 'recorded' ? 'recorded' : patch.sourceType === 'session' ? 'session' : 'imported';
+      if (patch.filename) profile.originalFilename = patch.filename;
     }
     if (typeof patch.name === 'string' && patch.name.trim()) {
       profile.name = sanitizeVoiceName(patch.name, profile.name);
@@ -386,44 +508,48 @@ export class LocalNodeVoiceStore {
     if (patch.speed !== undefined) profile.speed = Math.max(0.5, Math.min(2.0, Number(patch.speed) || 1.25));
     if (patch.expressiveness !== undefined) profile.expressiveness = Math.max(0.4, Math.min(1.2, Number(patch.expressiveness) || 0.8));
     if (patch.volume !== undefined) profile.volume = Math.max(0.0, Math.min(1.5, Number(patch.volume ?? 1.0)));
+    profile.engine = 'chatterbox_turbo';
     profile.updatedAt = new Date().toISOString();
     fs.writeFileSync(profilePath, JSON.stringify(profile, null, 2), 'utf8');
-    return this.getCustomVoice(voiceId);
+    return this.getCustomVoice(voiceId, patch.sessionId);
   }
 
-  deleteCustomVoice(voiceId: string) {
-    const vdir = this.safeVoiceDir(voiceId);
-    if (!fs.existsSync(vdir)) throw new Error(`Custom voice '${voiceId}' not found.`);
-    fs.rmSync(vdir, { recursive: true, force: true });
+  deleteCustomVoice(voiceId: string, sessionId?: string | null) {
+    const found = this.locateCustomVoiceDir(voiceId, sessionId);
+    if (!found) throw new Error(`Custom voice '${voiceId}' not found.`);
+    fs.rmSync(found.dir, { recursive: true, force: true });
     const settings = this.getSettings();
     if (settings.voiceId === voiceId) {
-      this.updateSettings({ voiceId: 'chatterbox_default' });
+      this.updateSettings({ voiceId: 'af_heart' });
     }
-    return { deleted: true, voiceId };
+    return { deleted: true, voiceId, scope: found.scope };
   }
 
-  getStatePayload() {
-    const nanoDir = path.join(process.cwd(), 'windows_app', 'resources', 'models', 'tts', 'chatterbox-nano');
-    const kokoroDir = path.join(process.cwd(), 'windows_app', 'resources', 'models', 'tts', 'kokoro-82m');
+  getStatePayload(sessionId?: string | null) {
+    const turboDir = path.join(process.cwd(), 'windows_app', 'models', 'tts', 'chatterbox-turbo');
+    const kokoroDir = path.join(process.cwd(), 'windows_app', 'models', 'tts', 'kokoro-82m');
     return {
       voicesDir: this.voicesDir,
       chatterboxVoices: CHATTERBOX_VOICES_CATALOG,
       kokoroVoices: KOKORO_VOICES_CATALOG,
-      customVoices: this.listCustomVoices(),
+      customVoices: this.listCustomVoices(sessionId),
       supportedTags: SUPPORTED_PARALINGUISTIC_TAGS,
       settings: this.getSettings(),
       modelStatus: {
         offlineSpeechGuaranteed: true,
         voiceSynthesisCost: '$0 / unlimited',
         sidecarAvailable: false,
+        cloudPreviewNote:
+          'Cloud Preview uses Kokoro-82M v1.0 ONNX neural synthesis for the 11 built-in voices. Real offline Chatterbox-Turbo (350M) neural voice cloning runs natively inside the local Windows app (windows_app/).',
         reasoningDependencyNote:
-          'Development Preview uses real Kokoro-82M v1.0 ONNX neural synthesis (via kokoro-js Browser WASM & Server ONNX) for all 11 built-in voices. Custom cloned voices and Chatterbox Nano run locally via the Windows Python backend.',
-        chatterboxNano: {
-          installed: fs.existsSync(path.join(nanoDir, 't3_nano_v1.safetensors')),
+          'Cloud Preview uses real Kokoro-82M v1.0 ONNX neural synthesis for all 11 built-in voices. Custom cloned voices and Chatterbox-Turbo (350M) run 100% locally inside windows_app/.',
+        chatterboxTurbo: {
+          installed: fs.existsSync(path.join(turboDir, 't3_turbo_v1.safetensors')),
           loadedInMemory: false,
-          modelDir: nanoDir,
-          repoId: 'ResembleAI/chatterbox-nano',
-          className: "ChatterboxTurboTTS(device='cpu', nano=True)",
+          modelDir: turboDir,
+          repoId: 'ResembleAI/chatterbox-turbo',
+          className: 'ChatterboxTurboTTS(device=auto)',
+          parameters: '350M',
           license: 'MIT',
         },
         kokoroOnnx: {

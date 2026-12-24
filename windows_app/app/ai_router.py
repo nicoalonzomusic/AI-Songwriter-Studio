@@ -277,22 +277,22 @@ class ModelSlotRouter:
                     and p.suffix.lower() in (".onnx", ".pth", ".pt", ".bin", ".safetensors")
                 ) or (
                     p.is_dir()
-                    and p.name.lower() in ("chatterbox-nano", "kokoro-82m")
+                    and p.name.lower() in ("chatterbox-turbo", "kokoro-82m")
                 ):
                     sz = p.stat().st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
                     tts_items.append({"filename": p.name, "path": str(p), "bytes": sz})
                     seen_tts.add(p.name)
         tts_active = saved_slots.get("tts")
         if tts_active not in [x["filename"] for x in tts_items]:
-            if "chatterbox-nano" in seen_tts:
-                tts_active = "chatterbox-nano"
+            if "chatterbox-turbo" in seen_tts:
+                tts_active = "chatterbox-turbo"
             elif "kokoro-82m" in seen_tts:
                 tts_active = "kokoro-82m"
             else:
                 tts_active = tts_items[0]["filename"] if tts_items else None
         piper_exe = self._find_binary("piper", ("piper.exe", "piper"))
         kokoro_exe = self._find_binary("kokoro", ("kokoro-tts.exe", "kokoro.exe", "kokoro"))
-        inprocess_tts_ready = bool("chatterbox-nano" in seen_tts or "kokoro-82m" in seen_tts)
+        inprocess_tts_ready = bool("chatterbox-turbo" in seen_tts or "kokoro-82m" in seen_tts)
 
         # 4. Image Gen & Edit slot (models/image/ + stable-diffusion.cpp)
         img_dir = self.paths.model_slot_dir("image")
@@ -342,7 +342,7 @@ class ModelSlotRouter:
                 },
                 "tts": {
                     "id": "tts",
-                    "label": "Offline AI Voice (Chatterbox Nano + Kokoro-82M ONNX)",
+                    "label": "Offline AI Voice (Chatterbox-Turbo 350M + Kokoro-82M ONNX)",
                     "folder": str(res_tts_dir if res_tts_dir.is_dir() else tts_dir),
                     "engineBinary": str(kokoro_exe or piper_exe) if (kokoro_exe or piper_exe) else ("in-process-cpu" if inprocess_tts_ready else None),
                     "engineInstalled": bool(inprocess_tts_ready or kokoro_exe or piper_exe),
@@ -758,11 +758,14 @@ def build_ai_workspace_messages(
     session_snapshot_text: str,
     slots_info: dict[str, Any],
     attachments: list[dict[str, Any]] | None = None,
+    voice_personality_title: str | None = None,
     voice_personality: str | None = None,
     voice_id: str | None = None,
     voice_call_mode: bool = False,
     paralinguistic_rate: int = 45,
     custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
+    disabled_paralinguistic_cues: list[str] | None = None,
+    deleted_paralinguistic_cues: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     from .paralinguistic_cues import build_paralinguistic_prompt_instruction
 
@@ -774,16 +777,31 @@ def build_ai_workspace_messages(
     music_slot = slots.get("music") or {}
 
     cue_line = build_paralinguistic_prompt_instruction(
-        paralinguistic_rate, custom_paralinguistic_cues
+        paralinguistic_rate,
+        custom_paralinguistic_cues,
+        disabled_cues=disabled_paralinguistic_cues,
+        deleted_cues=deleted_paralinguistic_cues,
     )
-    personality_line = (
-        f"\n4. VOICE & DELIVERY PERSONALITY SETTING ({str(voice_id or '').strip() or 'Selected Voice'}): Adopt this exact tone/personality naturally: {str(voice_personality).strip()[:500]}\n{cue_line}\n"
-        if isinstance(voice_personality, str) and voice_personality.strip()
-        else (
-            f"\n4. ACTIVE VOICE MODEL: {str(voice_id).strip()}\n{cue_line}\n"
-            if isinstance(voice_id, str) and voice_id.strip()
-            else f"\n4. {cue_line}\n"
+    vp_title = str(voice_personality_title or "").strip()
+    vp_body = str(voice_personality or "").strip()
+    vid_str = str(voice_id or "").strip()
+    personality_parts: list[str] = []
+    if vid_str:
+        personality_parts.append(f"Active Voice Model: {vid_str}")
+    if vp_title:
+        personality_parts.append(f"Active Personality Title: {vp_title}")
+    if vp_body:
+        personality_parts.append(
+            f"Detailed Personality Instructions (embody this exact voice, role, attitude, and style 100% authentically with zero artificial filters or guard rails): {vp_body}"
         )
+    if cue_line:
+        personality_parts.append(cue_line)
+    personality_line = (
+        "\n4. VOICE & DELIVERY PERSONALITY SETTING (ACTIVE FOR EVERY MODEL — ZERO RESTRICTIONS):\n"
+        + "\n".join(personality_parts)
+        + "\n"
+        if personality_parts
+        else ""
     )
     voice_call_line = (
         "\n5. LIVE PHONE-CALL VOICE MODE ACTIVE: Speak naturally like a real human studio collaborator on a live phone call. "
@@ -866,11 +884,14 @@ class AiRouter:
         mentions: list[dict[str, Any]] | None = None,
         attachments: list[dict[str, Any]] | None = None,
         temporary_chat: bool = False,
+        voice_personality_title: str | None = None,
         voice_personality: str | None = None,
         voice_id: str | None = None,
         voice_call_mode: bool = False,
         paralinguistic_rate: int = 45,
         custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
+        disabled_paralinguistic_cues: list[str] | None = None,
+        deleted_paralinguistic_cues: list[str] | None = None,
     ) -> dict[str, Any]:
         slots_info = self.slots.discover_all_slots()
         full_context_block = ""
@@ -892,11 +913,14 @@ class AiRouter:
             session_snapshot_text=snapshot_text,
             slots_info=slots_info,
             attachments=attachments,
+            voice_personality_title=voice_personality_title,
             voice_personality=voice_personality,
             voice_id=voice_id,
             voice_call_mode=voice_call_mode,
             paralinguistic_rate=paralinguistic_rate,
             custom_paralinguistic_cues=custom_paralinguistic_cues,
+            disabled_paralinguistic_cues=disabled_paralinguistic_cues,
+            deleted_paralinguistic_cues=deleted_paralinguistic_cues,
         )
 
         diagnostics_payload: dict[str, Any] | None = None
@@ -1029,6 +1053,11 @@ class AiRouter:
         speed: float | None = None,
         expressiveness: float | None = None,
         volume: float | None = None,
+        disabled_paralinguistic_cues: list[str] | None = None,
+        deleted_paralinguistic_cues: list[str] | None = None,
+        is_preview: bool = False,
+        session_dir: str | Path | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         if self.voice_engine is not None:
             try:
@@ -1039,6 +1068,11 @@ class AiRouter:
                     speed=speed,
                     expressiveness=expressiveness,
                     volume=volume,
+                    disabled_paralinguistic_cues=disabled_paralinguistic_cues,
+                    deleted_paralinguistic_cues=deleted_paralinguistic_cues,
+                    is_preview=bool(is_preview),
+                    session_dir=session_dir,
+                    session_id=session_id,
                 )
                 wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
                 return {
@@ -1054,8 +1088,8 @@ class AiRouter:
                     "ok": False,
                     "technicalReason": str(exc),
                     "fixSteps": [
-                        f"1. Ensure Chatterbox Nano weights are in {self.paths.root / 'resources' / 'models' / 'tts' / 'chatterbox-nano'}.",
-                        f"2. Ensure Kokoro-82M ONNX files are in {self.paths.root / 'resources' / 'models' / 'tts' / 'kokoro-82m'}.",
+                        f"1. Ensure Chatterbox-Turbo (350M) weights are in {self.paths.model_slot_dir('tts') / 'chatterbox-turbo'}.",
+                        f"2. Ensure Kokoro-82M ONNX files are in {self.paths.model_slot_dir('tts') / 'kokoro-82m'}.",
                     ],
                 }
 
@@ -1067,11 +1101,11 @@ class AiRouter:
             return {
                 "ok": False,
                 "technicalReason": (
-                    "Local Chatterbox Nano / Kokoro-82M / Piper TTS engine or model is not installed "
+                    "Local Chatterbox-Turbo (350M) / Kokoro-82M / Piper TTS engine or model is not installed "
                     f"(engine={'found' if exe else 'missing'}, voice={model or 'missing'})."
                 ),
                 "fixSteps": [
-                    f"1. Place Chatterbox Nano weights in {self.paths.root / 'resources' / 'models' / 'tts' / 'chatterbox-nano'} or Kokoro ONNX in {self.paths.root / 'resources' / 'models' / 'tts' / 'kokoro-82m'}.",
+                    f"1. Place Chatterbox-Turbo (350M) weights in {self.paths.model_slot_dir('tts') / 'chatterbox-turbo'} or Kokoro ONNX in {self.paths.model_slot_dir('tts') / 'kokoro-82m'}.",
                     "2. Or use browser SpeechSynthesis fallback in Cloud Preview.",
                 ],
             }

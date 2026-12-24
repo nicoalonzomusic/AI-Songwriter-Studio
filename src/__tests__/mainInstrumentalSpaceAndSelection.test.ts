@@ -236,5 +236,9 @@ assert.ok(appTsx.includes('srcNode.loopStart = loopStart'), 'Gapless loop must u
 assert.ok(appTsx.includes('srcNode.loopEnd = Math.min(dur, Math.max(loopStart + 0.001, loopEnd))'), 'Gapless loop must use selected loopEnd');
 assert.ok(modalsTsx.includes('const shouldSnap = !compact && gridActive && Boolean(effBpm)'), 'Fullscreen waveform drag-highlight must snap when Grid is ON');
 assert.ok(winAppJs.includes('toggleMainInstrumentalPlayRef();'), 'Windows app must also toggle Main Instrumental on Spacebar outside typing');
+assert.ok(modalsTsx.includes('z-[10015]'), 'MainInstrumentalFullscreenModal must stack above the z-[9999] top menu and Rhyme Zone bars');
+assert.ok(modalsTsx.includes('z-[10025]'), 'MarkerEditorModal must stack above MainInstrumentalFullscreenModal');
+assert.ok(modalsTsx.includes('title="BPM"'), 'Set BPM button in Main Instrumental fullscreen preview must have tooltip "BPM"');
+assert.ok(modalsTsx.includes('title="Key"'), 'Set Key button in Main Instrumental fullscreen preview must have tooltip "Key"');
 
 console.log('Main Instrumental Spacebar + Range Selection + Grid Snap tests: ALL PASSED');

@@ -5382,6 +5382,36 @@ body.lyrics-font-xlarge .lyrics-textarea {
   gap: 6px;
 }
 
+.ai-voice-badge-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ai-voice-del-x {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid #09090b;
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 6;
+  padding: 0;
+}
+
+.ai-voice-del-x:hover {
+  background: #ef4444;
+}
+
 .ai-voice-preset-btn,
 .ai-voice-tag-btn {
   padding: 4px 9px;
@@ -5391,6 +5421,20 @@ body.lyrics-font-xlarge .lyrics-textarea {
   color: var(--text);
   font-size: 11px;
   cursor: pointer;
+  user-select: none;
+}
+
+.ai-voice-tag-btn.is-disabled {
+  opacity: 0.45;
+  text-decoration: line-through;
+  background: #101012;
+  color: #71717a;
+}
+
+.ai-voice-tag-btn.is-custom-active {
+  border-color: #52525b;
+  background: #202024;
+  color: #f4f4f5;
 }
 
 .ai-voice-preset-btn.active {

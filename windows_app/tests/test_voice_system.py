@@ -1,4 +1,4 @@
-"""Unit & integration tests for the offline Chatterbox Nano + Kokoro ONNX voice system."""
+"""Unit & integration tests for the offline Chatterbox-Turbo (350M) + Kokoro ONNX voice system."""
 
 from __future__ import annotations
 
@@ -21,6 +21,12 @@ from app.ai_router import ModelSlotRouter
 from app.config import AppPaths, apply_process_cache_env
 from app.server import create_server
 from app.storage_guard import audit_effective_env_locations
+from app.paralinguistic_cues import sanitize_text_for_chatterbox_turbo
+from app.voice_cloning_engine import (
+    ChatterboxTurboBackend,
+    preprocess_reference_audio,
+    select_inference_device,
+)
 from app.voice_engine import (
     OfflineVoiceEngine,
     normalize_speech_text,
@@ -139,7 +145,26 @@ class TestVoiceSystem(unittest.TestCase):
             payload = lib.list_all_voices_payload()
             self.assertEqual(len(payload["kokoroVoices"]), 11)
             self.assertEqual(len(payload["chatterboxVoices"]), 1)
+            self.assertEqual(payload["chatterboxVoices"][0]["engine"], "chatterbox_turbo")
             self.assertEqual(len(payload["customVoices"]), 1)
+
+            # Session-only voice isolation (<SessionDir>/AI Data/voices/<voice_id>)
+            sess_a = Path(tmp) / "Sessions" / "TrackAlpha"
+            sess_b = Path(tmp) / "Sessions" / "TrackBeta"
+            sv = lib.create_custom_voice(
+                name="Session Lead",
+                wav_bytes=wav_a,
+                permission_confirmed=True,
+                scope="session",
+                session_dir=sess_a,
+                session_id="sess_alpha",
+            )
+            self.assertEqual(sv["scope"], "session")
+            self.assertTrue(str(sv["referenceWavPath"]).startswith(str(sess_a)))
+            self.assertEqual(len(lib.list_custom_voices()), 1)
+            self.assertEqual(len(lib.list_custom_voices(session_dir=sess_a, session_id="sess_alpha")), 2)
+            self.assertEqual(len(lib.list_custom_voices(session_dir=sess_b, session_id="sess_beta")), 1)
+            self.assertTrue(lib.delete_custom_voice(sv["id"], session_dir=sess_a)["deleted"])
 
     def test_text_normalization_dictation_refinement_and_sentence_splitting(self) -> None:
         norm = normalize_speech_text(
@@ -161,6 +186,12 @@ class TestVoiceSystem(unittest.TestCase):
         sentences = split_into_sentences("First phrase here. Second phrase now! Third one right here?")
         self.assertEqual(len(sentences), 3)
 
+        turbo_text = sanitize_text_for_chatterbox_turbo(
+            "Nice take [laugh] take a breath [sigh] check mic [cough] ready [chuckle]!"
+        )
+        for tag in ("[laugh]", "[sigh]", "[cough]", "[chuckle]"):
+            self.assertIn(tag, turbo_text)
+
     def test_model_slot_router_and_d_drive_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "MyAIApplication"
@@ -171,21 +202,20 @@ class TestVoiceSystem(unittest.TestCase):
             self.assertTrue(audit["all_scoped_to_root"])
             self.assertFalse(audit["any_on_c_drive"])
 
-            # Populate fake Chatterbox Nano & Kokoro ONNX dirs under resources/models/tts
-            cb_dir = root / "resources" / "models" / "tts" / "chatterbox-nano"
+            # Populate fake Chatterbox-Turbo (350M) & Kokoro ONNX dirs under D:\SongwriterAI\models\tts
+            cb_dir = root / "models" / "tts" / "chatterbox-turbo"
             cb_dir.mkdir(parents=True, exist_ok=True)
             for fname in (
-                "t3_nano_v1.safetensors",
+                "t3_turbo_v1.safetensors",
                 "s3gen_meanflow.safetensors",
                 "ve.safetensors",
-                "t3_nano_v1.yaml",
                 "vocab.json",
                 "merges.txt",
                 "tokenizer_config.json",
             ):
                 (cb_dir / fname).write_bytes(b"stub")
 
-            kok_dir = root / "resources" / "models" / "tts" / "kokoro-82m"
+            kok_dir = root / "models" / "tts" / "kokoro-82m"
             (kok_dir / "onnx").mkdir(parents=True, exist_ok=True)
             (kok_dir / "voices").mkdir(parents=True, exist_ok=True)
             (kok_dir / "onnx" / "model_quantized.onnx").write_bytes(b"onnx_q8")
@@ -195,12 +225,12 @@ class TestVoiceSystem(unittest.TestCase):
             discovered = router.discover_all_slots()
             tts_slot = discovered["slots"]["tts"]
             self.assertEqual(tts_slot["status"], "ready")
-            self.assertIn("chatterbox-nano", [m["filename"] for m in tts_slot["models"]])
+            self.assertIn("chatterbox-turbo", [m["filename"] for m in tts_slot["models"]])
             self.assertIn("kokoro-82m", [m["filename"] for m in tts_slot["models"]])
 
             eng = OfflineVoiceEngine(paths)
             status = eng.get_model_status()
-            self.assertTrue(status["chatterboxNano"]["installed"])
+            self.assertTrue(status["chatterboxTurbo"]["installed"])
             self.assertTrue(status["kokoroOnnx"]["installed"])
             self.assertIn("af_sarah", status["kokoroOnnx"]["installedVoices"])
             self.assertEqual(status["hardware"]["selectedInferenceDevice"], "cpu")
@@ -218,14 +248,13 @@ class TestVoiceSystem(unittest.TestCase):
                 name="Test Clone", wav_bytes=make_test_wav(6.2, amp=0.25), permission_confirmed=True
             )
 
-            # Stage nano files
-            cb_dir = root / "resources" / "models" / "tts" / "chatterbox-nano"
+            # Stage Chatterbox-Turbo (350M) files
+            cb_dir = root / "models" / "tts" / "chatterbox-turbo"
             cb_dir.mkdir(parents=True, exist_ok=True)
             for fname in (
-                "t3_nano_v1.safetensors",
+                "t3_turbo_v1.safetensors",
                 "s3gen_meanflow.safetensors",
                 "ve.safetensors",
-                "t3_nano_v1.yaml",
                 "vocab.json",
                 "merges.txt",
                 "tokenizer_config.json",
@@ -252,8 +281,8 @@ class TestVoiceSystem(unittest.TestCase):
                 conds = None
 
                 @classmethod
-                def from_local(cls, ckpt_dir: str, device: str = "cpu", nano: bool = False) -> "_FakeChatterbox":
-                    load_calls.append((ckpt_dir, device, nano))
+                def from_local(cls, ckpt_dir: str, device: str = "cpu") -> "_FakeChatterbox":
+                    load_calls.append((ckpt_dir, device))
                     return cls()
 
                 def prepare_conditionals(self, _wav_path: str, norm_loudness: bool = True) -> None:
@@ -284,9 +313,9 @@ class TestVoiceSystem(unittest.TestCase):
                 wav2, m2 = eng.synthesize_sentence("Second sentence.", voice_id=cv["id"])
                 self.assertTrue(wav1.startswith(b"RIFF"))
                 self.assertTrue(wav2.startswith(b"RIFF"))
-                self.assertEqual(m1["engine"], "chatterbox_nano")
+                self.assertEqual(m1["engine"], "chatterbox_turbo")
                 self.assertEqual(len(load_calls), 1)  # singleton stayed in RAM!
-                self.assertEqual(load_calls[0][1:], ("cpu", True))
+                self.assertEqual(load_calls[0][1], "cpu")
                 # Conditioning cached cleanly to conds.pt on first synthesis
                 self.assertTrue((Path(cv["referenceWavPath"]).parent / "conds.pt").is_file())
 
@@ -302,6 +331,119 @@ class TestVoiceSystem(unittest.TestCase):
                 _ = m2
             finally:
                 ve_mod.apply_post_processing_dsp = orig_dsp
+                if orig_cb is not None:
+                    sys.modules["chatterbox"] = orig_cb
+                else:
+                    sys.modules.pop("chatterbox", None)
+                if orig_cb_t is not None:
+                    sys.modules["chatterbox.tts_turbo"] = orig_cb_t
+                else:
+                    sys.modules.pop("chatterbox.tts_turbo", None)
+
+    def test_vram_guard_oom_fallback_and_audio_preprocessing(self) -> None:
+        # VRAM guard >= 2.5 GB -> cuda, < 2.5 GB -> cpu
+        cuda_ok = select_inference_device(
+            min_free_vram_gb=2.5,
+            vram_probe={"cudaAvailable": True, "freeVramGb": 2.75, "totalVramGb": 3.0, "deviceName": "GTX 1060"},
+        )
+        self.assertEqual(cuda_ok["device"], "cuda")
+
+        cuda_low = select_inference_device(
+            min_free_vram_gb=2.5,
+            vram_probe={"cudaAvailable": True, "freeVramGb": 2.1, "totalVramGb": 3.0, "deviceName": "GTX 1060"},
+        )
+        self.assertEqual(cuda_low["device"], "cpu")
+
+        # Reference audio preprocessing: trims leading/trailing silence, resamples to 24 kHz mono, normalizes loudness
+        sr = 48000
+        lead_silence = [0.0] * int(sr * 0.5)
+        tone = [0.12 * math.sin(2.0 * math.pi * 220.0 * (i / sr)) for i in range(int(sr * 6.0))]
+        tail_silence = [0.0] * int(sr * 0.5)
+        raw_samples = lead_silence + tone + tail_silence
+        raw_buf = io.BytesIO()
+        with wave.open(raw_buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            frames = bytearray()
+            for s in raw_samples:
+                v = int(round(s * 32767.0))
+                frames += struct.pack("<hh", v, v)
+            wf.writeframes(bytes(frames))
+
+        cleaned_wav, info = preprocess_reference_audio(raw_buf.getvalue(), filename="take.wav")
+        self.assertTrue(cleaned_wav.startswith(b"RIFF"))
+        self.assertEqual(info["sampleRate"], 24000)
+        self.assertEqual(info["channels"], 1)
+        self.assertGreater(info["trimmedStartMs"], 200)
+        self.assertGreater(info["trimmedEndMs"], 200)
+        self.assertGreater(info["durationSec"], 5.0)
+        self.assertLess(info["durationSec"], 6.6)
+
+        # CUDA OOM fallback -> CPU RAM
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MyAIApplication"
+            paths = AppPaths.from_root(root)
+            paths.ensure_managed_dirs()
+            cb_dir = root / "models" / "tts" / "chatterbox-turbo"
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "t3_turbo_v1.safetensors",
+                "s3gen_meanflow.safetensors",
+                "ve.safetensors",
+                "vocab.json",
+                "merges.txt",
+                "tokenizer_config.json",
+            ):
+                (cb_dir / fname).write_bytes(b"stub")
+
+            devices_tried: list[str] = []
+
+            class _OomChatterbox:
+                sr = 24000
+                conds = None
+
+                @classmethod
+                def from_local(cls, _ckpt_dir: str, device: str = "cpu") -> "_OomChatterbox":
+                    devices_tried.append(device)
+                    if device == "cuda":
+                        raise RuntimeError("CUDA out of memory. Tried to allocate 2.30 GiB")
+                    return cls()
+
+                def generate(self, text: str, **_kwargs: Any) -> _FakeTensor:
+                    _ = text
+                    return _FakeTensor([0.1 * math.sin(i * 0.1) for i in range(2400)])
+
+            fake_cb_pkg = types.ModuleType("chatterbox")
+            fake_cb_turbo = types.ModuleType("chatterbox.tts_turbo")
+            fake_cb_turbo.ChatterboxTurboTTS = _OomChatterbox
+            fake_cb_turbo.Conditionals = object
+            fake_cb_pkg.tts_turbo = fake_cb_turbo
+
+            import app.voice_cloning_engine as vce_mod
+            orig_probe = vce_mod.select_inference_device
+            orig_cb = sys.modules.get("chatterbox")
+            orig_cb_t = sys.modules.get("chatterbox.tts_turbo")
+            vce_mod.select_inference_device = lambda **_kw: {
+                "device": "cuda",
+                "reason": "test",
+                "minFreeVramGb": 2.5,
+                "cudaAvailable": True,
+                "freeVramGb": 2.8,
+                "totalVramGb": 3.0,
+                "deviceName": "GTX 1060",
+            }
+            sys.modules["chatterbox"] = fake_cb_pkg
+            sys.modules["chatterbox.tts_turbo"] = fake_cb_turbo
+            try:
+                backend = ChatterboxTurboBackend()
+                _arr, _sr, meta = backend.synthesize("Hello [laugh]!", paths=paths)
+                self.assertEqual(devices_tried, ["cuda", "cpu"])
+                self.assertEqual(meta["deviceUsed"], "cpu")
+                self.assertTrue(meta["cudaFallbackToCpu"])
+                self.assertEqual(meta["engine"], "chatterbox_turbo")
+            finally:
+                vce_mod.select_inference_device = orig_probe
                 if orig_cb is not None:
                     sys.modules["chatterbox"] = orig_cb
                 else:

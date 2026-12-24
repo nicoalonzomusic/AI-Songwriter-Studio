@@ -509,29 +509,39 @@ export function searchAiThreadsInSession(
   return hits;
 }
 
-export type AiVoiceEnginePreference = 'auto' | 'chatterbox_nano' | 'kokoro_q8' | 'kokoro_fp32';
+export type AiVoiceEnginePreference = 'auto' | 'chatterbox_turbo' | 'kokoro_q8' | 'kokoro_fp32';
 
 export interface AiBuiltinVoiceDef {
   id: string;
   name: string;
   accent: string;
   gender: string;
-  engine: 'chatterbox_nano' | 'kokoro_onnx';
+  engine: 'chatterbox_turbo' | 'kokoro_onnx';
   styleTag: string;
 }
 
 export interface AiCustomVoiceProfile {
   id: string;
   name: string;
-  engine: 'chatterbox_nano';
+  engine: 'chatterbox_turbo';
   isCustom: true;
-  sourceType: 'recorded' | 'imported';
+  scope?: 'global' | 'session';
+  sessionId?: string;
+  sourceType: 'recorded' | 'imported' | 'session';
+  originalFilename?: string;
   permissionConfirmed: boolean;
   speed: number;
   expressiveness: number;
   volume: number;
   referenceUrl?: string;
   hasCachedConditioning?: boolean;
+  preprocessing?: {
+    trimmedMs?: number;
+    normalizedRmsDbfs?: number;
+    sampleRate?: number;
+    channels?: number;
+    finalDurationSec?: number;
+  };
   validation?: {
     valid: boolean;
     durationSec: number;
@@ -544,6 +554,14 @@ export interface AiCustomVoiceProfile {
   };
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CustomVoicePersonality {
+  id: string;
+  title: string;
+  instructions: string;
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export interface AiVoiceBehaviorSettings {
@@ -559,9 +577,12 @@ export interface AiVoiceBehaviorSettings {
     triggers: string[];
     description?: string;
   }>;
+  deletedParalinguisticCues?: string[];
   volume: number;
   personalityPreset: string;
+  personalityTitle?: string;
   personalityInstructions: string;
+  customPersonalities?: CustomVoicePersonality[];
   dictationRefinement: boolean;
   autoSpeakReplies: boolean;
   cpuThreads: 4 | 6 | 8;
@@ -580,11 +601,11 @@ export interface AiVoiceSystemState {
 export const CHATTERBOX_BUILTIN_VOICES: AiBuiltinVoiceDef[] = [
   {
     id: 'chatterbox_default',
-    name: 'Nano Studio Voice (Chatterbox Built-in)',
+    name: 'Turbo Studio Voice (Chatterbox-Turbo 350M)',
     accent: 'Natural English',
     gender: 'Default',
-    engine: 'chatterbox_nano',
-    styleTag: 'Expressive Chatterbox Nano default',
+    engine: 'chatterbox_turbo',
+    styleTag: 'Expressive Chatterbox-Turbo (350M) default',
   },
 ];
 
@@ -637,9 +658,12 @@ export const DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS: AiVoiceBehaviorSettings = {
   expressiveness: 0.8,
   paralinguisticRate: 45,
   customParalinguisticCues: [],
+  deletedParalinguisticCues: [],
   volume: 1.0,
   personalityPreset: 'natural',
+  personalityTitle: 'Natural',
   personalityInstructions: VOICE_PERSONALITY_PRESETS[0].instructions,
+  customPersonalities: [],
   dictationRefinement: true,
   autoSpeakReplies: false,
   cpuThreads: 6,
@@ -649,12 +673,11 @@ export function normalizeAiVoiceBehaviorSettings(
   raw?: Partial<AiVoiceBehaviorSettings> | null
 ): AiVoiceBehaviorSettings {
   const d = DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS;
-  const eng =
-    raw?.enginePreference === 'chatterbox_nano' ||
-    raw?.enginePreference === 'kokoro_q8' ||
-    raw?.enginePreference === 'kokoro_fp32' ||
-    raw?.enginePreference === 'auto'
-      ? raw.enginePreference
+  const rawEng = String(raw?.enginePreference || '').trim().toLowerCase();
+  const eng: AiVoiceEnginePreference = rawEng.startsWith('chatterbox_')
+    ? 'chatterbox_turbo'
+    : rawEng === 'kokoro_q8' || rawEng === 'kokoro_fp32' || rawEng === 'auto'
+      ? (rawEng as AiVoiceEnginePreference)
       : d.enginePreference;
   const spdNum = Number(raw?.speed);
   const expNum = Number(raw?.expressiveness);
@@ -664,23 +687,58 @@ export function normalizeAiVoiceBehaviorSettings(
   const rawCustom = Array.isArray(raw?.customParalinguisticCues) ? raw!.customParalinguisticCues : [];
   const customParalinguisticCues = rawCustom
     .filter((c) => c && typeof c === 'object' && typeof c.tag === 'string' && c.tag.trim())
-    .slice(0, 40)
-    .map((c) => {
+    .map((c, idx) => {
       const cleanTag = String(c.tag)
         .trim()
         .replace(/^\[+|\]+$/g, '')
         .replace(/\s+/g, ' ')
         .toLowerCase();
       return {
-        id: String(c.id || `custom_${cleanTag.replace(/[^a-z0-9]+/g, '_')}`).slice(0, 48),
+        id: String(c.id || `custom_${cleanTag.replace(/[^a-z0-9]+/g, '_')}_${idx}`).slice(0, 72),
         tag: `[${cleanTag}]`,
-        style: String(c.style || 'chuckle'),
+        style: String(c.style || 'tone_directive'),
         triggers: Array.isArray(c.triggers)
-          ? c.triggers.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean).slice(0, 12)
+          ? c.triggers.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean).slice(0, 20)
           : [],
-        ...(c.description ? { description: String(c.description).trim().slice(0, 140) } : {}),
+        ...(c.description ? { description: String(c.description).trim().slice(0, 500) } : {}),
       };
     });
+  const deletedParalinguisticCues = Array.isArray(raw?.deletedParalinguisticCues)
+    ? Array.from(
+        new Set(
+          raw!.deletedParalinguisticCues
+            .map((t) =>
+              String(t || '')
+                .trim()
+                .replace(/^\[+|\]+$/g, '')
+                .replace(/\s+/g, ' ')
+                .toLowerCase()
+            )
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const customPersonalities: CustomVoicePersonality[] = Array.isArray(raw?.customPersonalities)
+    ? raw!.customPersonalities
+        .filter((p) => p && typeof p === 'object' && typeof p.title === 'string' && p.title.trim())
+        .map((p, idx) => ({
+          id: String(p.id || `cp_${idx}_${Date.now()}`),
+          title: String(p.title).trim(),
+          instructions: typeof p.instructions === 'string' ? p.instructions : '',
+          createdAt: typeof p.createdAt === 'string' && p.createdAt ? p.createdAt : new Date().toISOString(),
+          ...(typeof p.updatedAt === 'string' && p.updatedAt ? { updatedAt: p.updatedAt } : {}),
+        }))
+    : [];
+  const presetId =
+    typeof raw?.personalityPreset === 'string' && raw.personalityPreset.trim()
+      ? raw.personalityPreset.trim()
+      : d.personalityPreset;
+  const matchedCustom = customPersonalities.find((p) => p.id === presetId);
+  const matchedBuiltin = VOICE_PERSONALITY_PRESETS.find((p) => p.id === presetId);
+  const personalityTitle =
+    typeof raw?.personalityTitle === 'string' && raw.personalityTitle.trim()
+      ? raw.personalityTitle.trim()
+      : matchedCustom?.title || matchedBuiltin?.label || d.personalityTitle;
   return {
     voiceId: typeof raw?.voiceId === 'string' && raw.voiceId.trim() ? raw.voiceId.trim() : d.voiceId,
     enginePreference: eng,
@@ -688,15 +746,15 @@ export function normalizeAiVoiceBehaviorSettings(
     expressiveness: Number.isFinite(expNum) ? Math.max(0.4, Math.min(1.2, expNum)) : d.expressiveness,
     paralinguisticRate: Number.isFinite(paraNum) ? Math.max(0, Math.min(100, Math.round(paraNum))) : d.paralinguisticRate,
     customParalinguisticCues,
+    deletedParalinguisticCues,
     volume: Number.isFinite(volNum) ? Math.max(0.0, Math.min(1.5, volNum)) : d.volume,
-    personalityPreset:
-      typeof raw?.personalityPreset === 'string' && raw.personalityPreset.trim()
-        ? raw.personalityPreset.trim()
-        : d.personalityPreset,
+    personalityPreset: presetId,
+    personalityTitle,
     personalityInstructions:
       typeof raw?.personalityInstructions === 'string'
         ? raw.personalityInstructions
         : d.personalityInstructions,
+    customPersonalities,
     dictationRefinement:
       raw?.dictationRefinement !== undefined ? Boolean(raw.dictationRefinement) : d.dictationRefinement,
     autoSpeakReplies:

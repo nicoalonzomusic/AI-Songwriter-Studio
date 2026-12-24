@@ -3,8 +3,8 @@ setlocal enabledelayedexpansion
 
 REM ============================================================================
 REM AI Songwriter Studio - Self-Contained Windows 11 x64 Installer Builder
-REM Stages bundled Python 3.11 + CPU Torch + Chatterbox Nano + Kokoro 82M ONNX
-REM and produces an offline NSIS installer defaulting to D:\MyAIApplication
+REM Stages bundled Python 3.11 + Torch + Chatterbox-Turbo (350M) + Kokoro 82M ONNX
+REM and produces an offline NSIS installer defaulting to D:\SongwriterAI
 REM ============================================================================
 
 set "ROOT_DIR=%~dp0"
@@ -47,7 +47,7 @@ echo [2/5] Installing CPU-only PyTorch 2.6.0 & offline TTS dependencies...
 "%PY_EXE%" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
 "%PY_EXE%" -m pip install -r "%ROOT_DIR%\requirements.txt"
 
-echo [3/5] Staging & SHA256-verifying Chatterbox Nano + Kokoro 82M ONNX models...
+echo [3/5] Staging & verifying Chatterbox-Turbo (350M) + Kokoro 82M ONNX models...
 "%PY_EXE%" "%ROOT_DIR%\STAGE_OFFLINE_MODELS.py" --dest "%ROOT_DIR%"
 if errorlevel 1 (
   echo ERROR: Offline voice model staging or SHA256 check failed.
@@ -63,7 +63,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [5/5] Building Windows 11 x64 NSIS Installer (default: D:\MyAIApplication)...
+echo [5/5] Building Windows 11 x64 NSIS Installer (default: D:\SongwriterAI)...
 call npm run dist
 if errorlevel 1 (
   popd
@@ -74,5 +74,5 @@ popd
 
 echo.
 echo SUCCESS! Installer generated under: "%ROOT_DIR%\dist_installer"
-echo Default install path: D:\MyAIApplication (100%% offline, zero C: writes).
+echo Default install path: D:\SongwriterAI (100%% offline, zero C: writes).
 endlocal

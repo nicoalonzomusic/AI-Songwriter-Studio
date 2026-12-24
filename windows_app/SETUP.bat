@@ -90,7 +90,7 @@ if /I not "%CONFIRM%"=="Y" (
 REM 3. Create D:\SongwriterAI folder structure
 echo.
 echo [1/5] Creating SongwriterAI folders on D:...
-for %%D in (app assets bin runtime runtime\python runtime\llama runtime\foobar2000 models models\stt models\tts models\llm models\image models\image\flux2-klein-4b models\image\flux3-image-klein models\upscalers env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
+for %%D in (app assets bin runtime runtime\python runtime\llama runtime\foobar2000 models models\stt models\tts models\tts\chatterbox-turbo models\tts\kokoro-82m models\llm models\image models\image\flux2-klein-4b models\image\flux3-image-klein models\upscalers voices env cache cache\pip cache\huggingface cache\torch cache\llama cache\pycache temp projects logs downloads) do (
     if not exist "%ROOT%\%%D" (
         mkdir "%ROOT%\%%D"
         if errorlevel 1 (
@@ -447,6 +447,33 @@ if /I "%INSTALL_STT%"=="Y" (
             "%PY_EXE%" -c "import os; from huggingface_hub import snapshot_download; d=os.environ['SW_STT_DIR']; os.makedirs(d, exist_ok=True); snapshot_download(repo_id='Systran/faster-whisper-large-v3-turbo', local_dir=d, local_dir_use_symlinks=False); print('[OK] Downloaded faster-whisper-large-v3-turbo to', d)"
             if errorlevel 1 (
                 echo [WARN] Model download failed or offline. Drop any CTranslate2 faster-whisper folder ^(containing model.bin^) into "%ROOT%\models\stt\".
+            )
+        )
+    ) else (
+        echo [WARN] Python runtime missing at "%PY_EXE%". Complete step 2 first.
+    )
+)
+
+REM 13. Optional Offline Create Voice Engine (Chatterbox-Turbo 350M strictly on D:\SongwriterAI\)
+echo.
+echo [Optional] Offline Create Voice Engine (Chatterbox-Turbo 350M on D:)
+echo   - Model weights folder : "%ROOT%\models\tts\chatterbox-turbo\"
+echo   - Global voices folder : "%ROOT%\voices\"
+echo   - License              : MIT (ResembleAI/chatterbox-turbo, 350M single-step distilled)
+echo   - Zero API cost ($0), unlimited, 100%% offline (GTX 1060 3GB VRAM guard + auto CPU RAM fallback)
+set /p "INSTALL_TURBO=Install chatterbox-tts + download Chatterbox-Turbo (350M) onto D:\SongwriterAI\models\tts\chatterbox-turbo\? [Y/N]: "
+if /I "%INSTALL_TURBO%"=="Y" (
+    if exist "%PY_EXE%" (
+        echo Installing chatterbox-tts and Hugging Face Hub into D: Python runtime...
+        "%PY_EXE%" -m pip install --cache-dir "%PIP_CACHE_DIR%" chatterbox-tts huggingface_hub soundfile
+        if errorlevel 1 (
+            echo [WARN] Could not install chatterbox-tts now. Run with internet once or stage wheels in downloads\wheels\.
+        ) else (
+            echo [OK] chatterbox-tts installed on D:.
+            set "SW_TURBO_DIR=%ROOT%\models\tts\chatterbox-turbo"
+            "%PY_EXE%" -c "import os; from huggingface_hub import snapshot_download; d=os.environ['SW_TURBO_DIR']; os.makedirs(d, exist_ok=True); snapshot_download(repo_id='ResembleAI/chatterbox-turbo', local_dir=d, local_dir_use_symlinks=False); print('[OK] Downloaded ResembleAI/chatterbox-turbo weights to', d)"
+            if errorlevel 1 (
+                echo [WARN] Model download failed or offline. Place ResembleAI/chatterbox-turbo weights directly into "%ROOT%\models\tts\chatterbox-turbo\".
             )
         )
     ) else (

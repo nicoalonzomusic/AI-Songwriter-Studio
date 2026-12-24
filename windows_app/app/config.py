@@ -60,7 +60,11 @@ class AppPaths:
 
     @property
     def voices_dir(self) -> Path:
-        return self.data_dir / "voices"
+        return self.root / "voices"
+
+    @property
+    def chatterbox_turbo_dir(self) -> Path:
+        return self.model_slot_dir("tts") / "chatterbox-turbo"
 
     @property
     def resources_models_dir(self) -> Path:
@@ -127,6 +131,7 @@ class AppPaths:
             self.model_slot_dir("llm"),
             self.model_slot_dir("stt"),
             self.model_slot_dir("tts"),
+            self.chatterbox_turbo_dir,
             self.model_slot_dir("image"),
             self.flux2_dir,
             self.flux3_dir,

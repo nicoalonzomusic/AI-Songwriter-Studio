@@ -2,12 +2,12 @@
 Shared Paralinguistic Cue engine for the Windows desktop backend (Python).
 
 Mirrors `src/paralinguisticCues.ts`:
-- Built-in catalog of 32+ expressive non-verbal vocal cues.
-- Strict bracket tag stripping so non-native engines (Kokoro-82M FP32/Q8, fallback TTS)
-  NEVER read cue names like "laugh", "chuckle", "sigh", "gasp", "cough", "clear throat" out loud.
+- Rich catalog of expressive non-verbal vocal cues + creative emotional/character cues.
+- Strict bracket tag stripping so Kokoro-82M / non-native engines NEVER read cue names aloud
+  and NEVER splice synthetic noise distortion bursts into real speech!
 - Exact 0%–100% deterministic rate control (0% = completely OFF).
-- Custom user paralinguistic cue normalization, prompt instructions, and contextual triggers.
-- Realistic procedural PCM vocalization synthesis and seamless WAV splicing for non-native engines.
+- Unrestricted custom user paralinguistic cues + session disabled / deleted cue filtering.
+- Smooth cosine-faded WAV/PCM chunk splicing & soft-knee peak limiting.
 """
 
 from __future__ import annotations
@@ -18,10 +18,23 @@ import random
 import re
 import struct
 import wave
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 DEFAULT_PARALINGUISTIC_RATE = 45
+
+CHATTERBOX_NATIVE_PARALINGUISTIC_KEYS = {
+    "laugh",
+    "chuckle",
+    "sigh",
+    "gasp",
+    "cough",
+    "clear throat",
+    "groan",
+    "sniff",
+    "shush",
+    "smack",
+}
 
 VALID_ACOUSTIC_STYLES = {
     "laugh",
@@ -53,6 +66,7 @@ VALID_ACOUSTIC_STYLES = {
     "whoa",
     "cheer",
     "phew",
+    "tone_directive",
 }
 
 BUILTIN_PARALINGUISTIC_CUES: List[Dict[str, Any]] = [
@@ -88,6 +102,26 @@ BUILTIN_PARALINGUISTIC_CUES: List[Dict[str, Any]] = [
     {"id": "whoa", "tag": "[whoa]", "style": "whoa", "placement": "before", "triggers": ["incredible", "amazing", "mind blown", "insane", "breathtaking"], "aliases": ["woah"]},
     {"id": "cheer", "tag": "[cheer]", "style": "cheer", "placement": "after", "triggers": ["congrats", "congratulations", "nailed it", "awesome", "bravo", "woohoo", "yay"], "aliases": ["cheers", "woohoo", "yay"]},
     {"id": "phew", "tag": "[phew]", "style": "phew", "placement": "before", "triggers": ["phew", "close call", "relief", "thank goodness", "fixed it"], "aliases": ["relieved sigh"]},
+    # Creative emotional, relational, humor & character cues
+    {"id": "intimate", "tag": "[intimate]", "style": "tone_directive", "placement": "before", "triggers": ["close to you", "just us", "intimate"], "aliases": ["velvet"]},
+    {"id": "flirty", "tag": "[flirty]", "style": "tone_directive", "placement": "before", "triggers": ["flirt", "wink", "charming", "gorgeous"], "aliases": ["flirting"]},
+    {"id": "tease", "tag": "[tease]", "style": "tone_directive", "placement": "before", "triggers": ["teasing", "admit it"], "aliases": ["teasing"]},
+    {"id": "breathy", "tag": "[breathy]", "style": "whisper_breath", "placement": "before", "triggers": ["breathless", "closer"], "aliases": ["airy"]},
+    {"id": "naughty", "tag": "[naughty]", "style": "tone_directive", "placement": "before", "triggers": ["naughty", "after dark", "mischief"], "aliases": ["wicked", "bold"]},
+    {"id": "sweet", "tag": "[sweet]", "style": "tone_directive", "placement": "before", "triggers": ["sweetheart", "affectionate"], "aliases": ["nice", "kind"]},
+    {"id": "gentle", "tag": "[gentle]", "style": "tone_directive", "placement": "before", "triggers": ["take your time", "breathe"], "aliases": ["soothing", "tender"]},
+    {"id": "happy", "tag": "[happy]", "style": "tone_directive", "placement": "before", "triggers": ["so happy", "thrilled", "loving this"], "aliases": ["joyful", "cheerful"]},
+    {"id": "optimistic", "tag": "[optimistic]", "style": "tone_directive", "placement": "before", "triggers": ["we got this", "bright side"], "aliases": ["hopeful"]},
+    {"id": "playful", "tag": "[playful]", "style": "tone_directive", "placement": "before", "triggers": ["watch this"], "aliases": ["spirited"]},
+    {"id": "silly", "tag": "[silly]", "style": "tone_directive", "placement": "before", "triggers": ["goofy", "bananas"], "aliases": ["zany"]},
+    {"id": "roasting", "tag": "[roasting]", "style": "tone_directive", "placement": "before", "triggers": ["roast", "exposed"], "aliases": ["roast", "savage"]},
+    {"id": "sarcastic", "tag": "[sarcastic]", "style": "tone_directive", "placement": "before", "triggers": ["genius move"], "aliases": ["deadpan", "dry wit"]},
+    {"id": "angry", "tag": "[angry]", "style": "tone_directive", "placement": "before", "triggers": ["furious", "unacceptable"], "aliases": ["furious", "heated"]},
+    {"id": "heroic", "tag": "[heroic voice]", "style": "tone_directive", "placement": "before", "triggers": ["suit up", "destiny"], "aliases": ["superhero", "batman tone"]},
+    {"id": "villain_chuckle", "tag": "[villain grin]", "style": "chuckle", "placement": "before", "triggers": ["master plan"], "aliases": ["menacing"]},
+    {"id": "narrator", "tag": "[narrator tone]", "style": "tone_directive", "placement": "before", "triggers": ["once upon", "in a world"], "aliases": ["storyteller"]},
+    {"id": "news_anchor", "tag": "[news anchor]", "style": "tone_directive", "placement": "before", "triggers": ["breaking news"], "aliases": ["reporter"]},
+    {"id": "fantasy", "tag": "[fantasy bard]", "style": "tone_directive", "placement": "before", "triggers": ["dragon", "kingdom"], "aliases": ["fantasy"]},
 ]
 
 SUPPORTED_PARALINGUISTIC_TAG_STRINGS = [c["tag"] for c in BUILTIN_PARALINGUISTIC_CUES]
@@ -115,26 +149,26 @@ def normalize_cue_tag_key(raw: str) -> str:
 def normalize_custom_paralinguistic_cues(raw_cues: Any) -> List[Dict[str, Any]]:
     if not isinstance(raw_cues, list):
         return []
-    seen = set()
+    seen: Set[str] = set()
     out: List[Dict[str, Any]] = []
     for item in raw_cues:
         if not isinstance(item, dict):
             continue
         key = normalize_cue_tag_key(item.get("tag", ""))
-        if not key or len(key) > 36 or key in seen:
+        if not key or len(key) > 160 or key in seen:
             continue
         seen.add(key)
-        style = str(item.get("style") or "chuckle")
+        style = str(item.get("style") or "tone_directive")
         if style not in VALID_ACOUSTIC_STYLES:
-            style = "chuckle"
+            style = "tone_directive"
         raw_triggers = item.get("triggers")
         if isinstance(raw_triggers, list):
-            triggers = [str(t).strip().lower() for t in raw_triggers if str(t).strip()][:12]
+            triggers = [str(t).strip().lower() for t in raw_triggers if str(t).strip()][:20]
         else:
-            triggers = [t.strip().lower() for t in str(raw_triggers or "").split(",") if t.strip()][:12]
-        desc = str(item.get("description") or "").strip()[:140]
+            triggers = [t.strip().lower() for t in str(raw_triggers or "").split(",") if t.strip()][:20]
+        desc = str(item.get("description") or "").strip()[:500]
         entry: Dict[str, Any] = {
-            "id": str(item.get("id") or f"custom_{re.sub(r'[^a-z0-9]+', '_', key)}")[:48],
+            "id": str(item.get("id") or f"custom_{re.sub(r'[^a-z0-9]+', '_', key)}_{len(out)}")[:72],
             "tag": f"[{key}]",
             "style": style,
             "triggers": triggers,
@@ -142,21 +176,39 @@ def normalize_custom_paralinguistic_cues(raw_cues: Any) -> List[Dict[str, Any]]:
         if desc:
             entry["description"] = desc
         out.append(entry)
-        if len(out) >= 40:
-            break
     return out
 
 
-def _build_lookup(custom_cues: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Tuple[str, str, bool]]:
+def _build_excluded_set(
+    disabled_cues: Optional[List[str]] = None,
+    deleted_cues: Optional[List[str]] = None,
+) -> Set[str]:
+    s: Set[str] = set()
+    for raw in list(disabled_cues or []) + list(deleted_cues or []):
+        k = normalize_cue_tag_key(str(raw or ""))
+        if k:
+            s.add(k)
+    return s
+
+
+def _build_lookup(
+    custom_cues: Optional[List[Dict[str, Any]]] = None,
+    excluded_keys: Optional[Set[str]] = None,
+) -> Dict[str, Tuple[str, str, bool]]:
     table: Dict[str, Tuple[str, str, bool]] = {}
+    excl = excluded_keys or set()
     for c in BUILTIN_PARALINGUISTIC_CUES:
         key = normalize_cue_tag_key(c["tag"])
+        if key in excl or c["id"].lower() in excl:
+            continue
         table[key] = (c["tag"], c["style"], False)
         table[c["id"].replace("_", " ")] = (c["tag"], c["style"], False)
         for alias in c.get("aliases") or []:
             table[normalize_cue_tag_key(alias)] = (c["tag"], c["style"], False)
     for cc in normalize_custom_paralinguistic_cues(custom_cues or []):
         key = normalize_cue_tag_key(cc["tag"])
+        if key in excl:
+            continue
         table[key] = (cc["tag"], cc["style"], True)
     return table
 
@@ -164,16 +216,18 @@ def _build_lookup(custom_cues: Optional[List[Dict[str, Any]]] = None) -> Dict[st
 def resolve_paralinguistic_cue(
     inner: str,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
+    excluded_cues: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     key = normalize_cue_tag_key(inner)
     if not key or _SONG_SECTION_RE.match(key):
         return None
-    table = _build_lookup(custom_cues)
+    excl = _build_excluded_set(excluded_cues) if excluded_cues else None
+    table = _build_lookup(custom_cues, excl)
     hit = table.get(key)
     if hit:
         return {"tag": hit[0], "key": normalize_cue_tag_key(hit[0]), "style": hit[1], "is_custom": hit[2]}
     words = key.split(" ")
-    if len(words) <= 3:
+    if len(words) <= 4:
         for w in words:
             h = table.get(w)
             if h:
@@ -193,37 +247,70 @@ def strip_all_paralinguistic_tags(
     out = str(text)
 
     def _replace_star(m: re.Match) -> str:
-        return " " if resolve_paralinguistic_cue(m.group(1), custom_cues) else m.group(0)
+        inner = m.group(1).strip()
+        if resolve_paralinguistic_cue(inner, custom_cues) or re.match(r"^[a-z\s-]{2,26}s?$", inner, re.IGNORECASE):
+            return " "
+        return m.group(0)
 
     def _replace_bracket(m: re.Match) -> str:
         inner = m.group(1).strip()
         if resolve_paralinguistic_cue(inner, custom_cues):
             return " "
         if (
-            re.match(r"^[a-z][a-z\s'!.,-]{1,28}$", inner, re.IGNORECASE)
+            re.match(r"^[a-z0-9][a-z0-9\s'!.,:;/&()_-]{0,140}$", inner, re.IGNORECASE)
             and not _SONG_SECTION_RE.match(inner)
             and "http" not in inner.lower()
         ):
             return " "
         return m.group(0)
 
-    out = re.sub(r"\*([a-zA-Z][a-zA-Z\s-]{1,24})\*", _replace_star, out)
-    out = re.sub(r"\[([^\]\r\n]{1,42})\]", _replace_bracket, out)
+    out = re.sub(r"\*([a-zA-Z][a-zA-Z\s-]{1,42})\*", _replace_star, out)
+    out = re.sub(r"\[([^\]\r\n]{1,180})\]", _replace_bracket, out)
     out = re.sub(r"\s+([,.;:!?])", r"\1", out)
-    out = re.sub(r"([,.;:!?])\s*([,.;:!?])", r"\1", out)
+    out = re.sub(r"([,.;:!?])\s*([,.;:!?])/g" if False else r"([,.;:!?])\s*([,.;:!?])", r"\1", out)
     out = re.sub(r"\s{2,}", " ", out)
     out = re.sub(r"^\s*[,;:\-–—]+\s*", "", out)
     return out.strip()
 
 
+def sanitize_text_for_chatterbox_turbo(
+    text: str,
+    custom_cues: Optional[List[Dict[str, Any]]] = None,
+    disabled_cues: Optional[List[str]] = None,
+    deleted_cues: Optional[List[str]] = None,
+) -> str:
+    """Keep only valid non-excluded Chatterbox-Turbo (350M) native tags; strip all other tags cleanly."""
+    if not text:
+        return ""
+    excl = _build_excluded_set(disabled_cues, deleted_cues)
+
+    def _repl_bracket(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        if _SONG_SECTION_RE.match(inner):
+            return m.group(0)
+        resolved = resolve_paralinguistic_cue(inner, custom_cues, list(excl))
+        if resolved and resolved["key"] in CHATTERBOX_NATIVE_PARALINGUISTIC_KEYS and resolved["key"] not in excl:
+            return f"[{resolved['key']}]"
+        if re.match(r"^[a-z0-9][a-z0-9\s'!.,:;/&()_-]{0,140}$", inner, re.IGNORECASE) and "http" not in inner.lower():
+            return " "
+        return m.group(0)
+
+    out = re.sub(r"\*([a-zA-Z][a-zA-Z\s-]{1,42})\*", " ", str(text))
+    out = re.sub(r"\[([^\]\r\n]{1,180})\]", _repl_bracket, out)
+    out = re.sub(r"\s+([,.;:!?])", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out
+
+
 def parse_text_with_paralinguistic_cues(
     text: str,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
+    excluded_cues: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     if not text:
         return []
     raw = str(text)
-    token_re = re.compile(r"(\[[^\]\r\n]{1,42}\]|\*[a-zA-Z][a-zA-Z\s-]{1,24}\*)")
+    token_re = re.compile(r"(\[[^\]\r\n]{1,180}\]|\*[a-zA-Z][a-zA-Z\s-]{1,42}\*)")
     segments: List[Dict[str, Any]] = []
     last = 0
     for m in token_re.finditer(raw):
@@ -232,7 +319,7 @@ def parse_text_with_paralinguistic_cues(
             if piece:
                 segments.append({"kind": "text", "text": piece})
         tok = m.group(0)
-        resolved = resolve_paralinguistic_cue(tok[1:-1], custom_cues)
+        resolved = resolve_paralinguistic_cue(tok[1:-1], custom_cues, excluded_cues)
         if resolved:
             segments.append(
                 {
@@ -248,7 +335,9 @@ def parse_text_with_paralinguistic_cues(
             if cleaned:
                 segments.append({"kind": "text", "text": cleaned})
         else:
-            segments.append({"kind": "text", "text": tok.replace("*", "").strip()})
+            cleaned_star = strip_all_paralinguistic_tags(tok, custom_cues)
+            if cleaned_star:
+                segments.append({"kind": "text", "text": cleaned_star})
         last = m.end()
     if last < len(raw):
         tail = strip_all_paralinguistic_tags(raw[last:], custom_cues)
@@ -284,16 +373,22 @@ def _detect_contextual_cue(
     clause: str,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
     last_tag: str = "",
+    excluded_keys: Optional[Set[str]] = None,
 ) -> Optional[Tuple[str, str]]:
     lower = clause.lower().strip()
     if len(lower) < 3:
         return None
+    excl = excluded_keys or set()
     for cc in normalize_custom_paralinguistic_cues(custom_cues or []):
+        if normalize_cue_tag_key(cc["tag"]) in excl:
+            continue
         for trig in cc["triggers"]:
             if trig and trig in lower:
                 return (cc["tag"], "before")
     candidates: List[Tuple[float, str, str]] = []
     for cue in BUILTIN_PARALINGUISTIC_CUES:
+        if normalize_cue_tag_key(cue["tag"]) in excl or cue["id"].lower() in excl:
+            continue
         for trig in cue["triggers"]:
             if re.search(rf"(^|[^a-z0-9]){re.escape(trig)}([^a-z0-9]|$)", lower):
                 score = 2.0 if len(trig) >= 6 else 1.0
@@ -302,13 +397,13 @@ def _detect_contextual_cue(
                 candidates.append((score, cue["tag"], cue["placement"]))
                 break
     if not candidates:
-        if re.match(r"^(oh|wait|what|whoa|wow|no way|hold on)\b", lower) and ("!" in lower or "?" in lower):
+        if re.match(r"^(oh|wait|what|whoa|wow|no way|hold on)\b", lower) and ("!" in lower or "?" in lower) and "gasp" not in excl:
             candidates.append((1.1, "[gasp]", "before"))
-        elif re.search(r"\bha(ha)+\b", lower):
+        elif re.search(r"\bha(ha)+\b", lower) and "laugh" not in excl:
             candidates.append((1.5, "[laugh]", "after"))
-        elif "..." in clause and len(lower) > 18:
+        elif "..." in clause and len(lower) > 18 and "hmm" not in excl:
             candidates.append((0.7, "[hmm]", "before"))
-        elif lower.endswith("?") and len(lower) > 16:
+        elif lower.endswith("?") and len(lower) > 16 and "hmm" not in excl:
             candidates.append((0.55, "[hmm]", "before"))
     if not candidates:
         return None
@@ -320,6 +415,7 @@ def apply_paralinguistic_rate_to_text(
     text: str,
     rate_percent: int,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
+    excluded_cues: Optional[List[str]] = None,
 ) -> str:
     rate = clamp_paralinguistic_rate(rate_percent)
     if not text:
@@ -327,7 +423,8 @@ def apply_paralinguistic_rate_to_text(
     if rate <= 0:
         return strip_all_paralinguistic_tags(text, custom_cues)
 
-    parsed = parse_text_with_paralinguistic_cues(text, custom_cues)
+    excl = _build_excluded_set(excluded_cues)
+    parsed = parse_text_with_paralinguistic_cues(text, custom_cues, excluded_cues)
     has_explicit = any(s["kind"] == "cue" for s in parsed)
     if has_explicit:
         out: List[str] = []
@@ -336,7 +433,7 @@ def apply_paralinguistic_rate_to_text(
             if seg["kind"] == "text":
                 out.append(seg["text"])
             else:
-                if should_emit_cue_for_slot(rate, slot):
+                if seg["key"] not in excl and should_emit_cue_for_slot(rate, slot):
                     out.append(seg["rawTag"])
                 slot += 1
         return re.sub(r"\s{2,}", " ", re.sub(r"\s+([,.;:!?])", r"\1", " ".join(out))).strip()
@@ -346,15 +443,23 @@ def apply_paralinguistic_rate_to_text(
     if not clauses:
         return clean
 
-    pool = [(cc["tag"], "before") for cc in normalize_custom_paralinguistic_cues(custom_cues or [])] + [
-        ("[inhale]", "before"),
-        ("[hmm]", "before"),
-        ("[chuckle]", "after"),
-        ("[exhale]", "after"),
-        ("[sigh]", "before"),
-        ("[mhm]", "before"),
-        ("[pause]", "after"),
-        ("[clear throat]", "before"),
+    pool = [
+        (cc["tag"], "before")
+        for cc in normalize_custom_paralinguistic_cues(custom_cues or [])
+        if normalize_cue_tag_key(cc["tag"]) not in excl
+    ] + [
+        item
+        for item in [
+            ("[inhale]", "before"),
+            ("[hmm]", "before"),
+            ("[chuckle]", "after"),
+            ("[exhale]", "after"),
+            ("[sigh]", "before"),
+            ("[mhm]", "before"),
+            ("[pause]", "after"),
+            ("[clear throat]", "before"),
+        ]
+        if normalize_cue_tag_key(item[0]) not in excl
     ]
     out_clauses: List[str] = []
     emitted = 0
@@ -363,8 +468,14 @@ def apply_paralinguistic_rate_to_text(
         if not should_emit_cue_for_slot(rate, i):
             out_clauses.append(clause)
             continue
-        detected = _detect_contextual_cue(clause, custom_cues, last_tag)
-        tag, place = detected if detected else pool[emitted % len(pool)]
+        detected = _detect_contextual_cue(clause, custom_cues, last_tag, excl)
+        if detected:
+            tag, place = detected
+        elif pool:
+            tag, place = pool[emitted % len(pool)]
+        else:
+            out_clauses.append(clause)
+            continue
         emitted += 1
         last_tag = tag
         if place == "after":
@@ -377,31 +488,44 @@ def apply_paralinguistic_rate_to_text(
 def build_paralinguistic_prompt_instruction(
     rate_percent: int,
     custom_cues: Optional[List[Dict[str, Any]]] = None,
+    disabled_cues: Optional[List[str]] = None,
+    deleted_cues: Optional[List[str]] = None,
 ) -> str:
     rate = clamp_paralinguistic_rate(rate_percent)
+    excl = _build_excluded_set(disabled_cues, deleted_cues)
     if rate <= 0:
         return (
             "Paralinguistic expressive cues are OFF (0%). Do NOT include bracketed vocal cues "
             "like [laugh], [chuckle], [sigh], [gasp], [hmm], [clear throat], or [cough] anywhere in your reply."
         )
-    tags = ", ".join(SUPPORTED_PARALINGUISTIC_TAG_STRINGS)
-    custom = normalize_custom_paralinguistic_cues(custom_cues or [])
+    active_tags = [
+        c["tag"]
+        for c in BUILTIN_PARALINGUISTIC_CUES
+        if normalize_cue_tag_key(c["tag"]) not in excl and c["id"].lower() not in excl
+    ]
+    tags = ", ".join(active_tags)
+    custom = [
+        cc
+        for cc in normalize_custom_paralinguistic_cues(custom_cues or [])
+        if normalize_cue_tag_key(cc["tag"]) not in excl
+    ]
     custom_line = ""
     if custom:
         items = []
         for cc in custom:
             trig = f" (triggers: {', '.join(cc['triggers'])})" if cc["triggers"] else ""
             desc = f" — {cc['description']}" if cc.get("description") else ""
-            items.append(f"{cc['tag']}{trig}{desc}")
-        custom_line = f"\nCustom user paralinguistic cues (use naturally when fitting): {'; '.join(items)}."
+            items.append(f"- {cc['tag']}{trig}{desc}")
+        custom_line = "\nACTIVE CUSTOM USER EXPRESSIVE CUES & STYLE DIRECTIVES (perform authentically with zero restrictions):\n" + "\n".join(items)
+    excl_line = ""
+    if excl:
+        excl_line = "\nDE-ACTIVATED / DISABLED CUES (DO NOT emit or use these right now): " + ", ".join(f"[{k}]" for k in sorted(excl)) + "."
     return (
-        f"Natural vocal expressiveness is enabled at {rate}% frequency.\n"
-        f"Weave short inline bracketed vocal cues naturally where a real human would perform them, "
-        f"targeting roughly {rate}% of sentences (0% = none, 50% = about half, 100% = nearly every line). "
-        f"Examples: [laugh]/[chuckle] when funny, [sigh] when thinking or problematic, [gasp] when surprising or troubling, "
-        f"[hmm] when pondering, [clear throat] when refocusing, [phew] on relief, [cheer] on excitement.\n"
-        f"Available built-in cues: {tags}."
-        f"{custom_line}"
+        f"Natural vocal & tonal expressiveness is enabled at {rate}% frequency.\n"
+        f"Do NOT mention or explain tags. Weave active inline bracketed cues AND let your word choice, attitude, tone, and character phrasing embody them naturally, "
+        f"targeting roughly {rate}% of sentences/conversational beats.\n"
+        f"Active built-in cues: {tags}."
+        f"{custom_line}{excl_line}"
     )
 
 
@@ -414,34 +538,6 @@ def infer_base_pitch_hz(voice_id: str = "") -> float:
     return 178.0
 
 
-def _biquad_bandpass(samples: List[float], sr: int, center_hz: float, q: float) -> List[float]:
-    fc = max(40.0, min(sr * 0.45, center_hz))
-    w0 = 2.0 * math.pi * fc / sr
-    alpha = math.sin(w0) / (2.0 * max(0.25, q))
-    b0 = alpha
-    b2 = -alpha
-    a0 = 1.0 + alpha
-    a1 = -2.0 * math.cos(w0)
-    a2 = 1.0 - alpha
-    x1 = x2 = y1 = y2 = 0.0
-    out: List[float] = []
-    for x0 in samples:
-        y0 = (b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2) / a0
-        out.append(y0)
-        x2, x1 = x1, x0
-        y2, y1 = y1, y0
-    return out
-
-
-def _glottal_pulse(phase: float) -> float:
-    p = phase - math.floor(phase)
-    if p < 0.4:
-        return 0.5 * (1.0 - math.cos(math.pi * p / 0.4))
-    if p < 0.68:
-        return math.cos(math.pi * (p - 0.4) / 0.56)
-    return 0.0
-
-
 def synthesize_paralinguistic_cue_pcm(
     style_or_tag: str,
     sample_rate: int = 24000,
@@ -450,208 +546,15 @@ def synthesize_paralinguistic_cue_pcm(
     custom_cues: Optional[List[Dict[str, Any]]] = None,
     seed: int = 1337,
 ) -> List[float]:
+    """Retained for standalone unit tests only; spoken neural TTS paths must never splice synthetic noise bursts."""
     sr = max(8000, int(sample_rate or 24000))
     resolved = resolve_paralinguistic_cue(style_or_tag, custom_cues)
-    if resolved:
-        style = resolved["style"]
-    elif style_or_tag in VALID_ACOUSTIC_STYLES:
-        style = style_or_tag
-    else:
-        style = "chuckle"
-
-    if style == "pause":
-        return [0.0] * int(sr * 0.36)
+    style = resolved["style"] if resolved else (style_or_tag if style_or_tag in VALID_ACOUSTIC_STYLES else "chuckle")
+    if style in ("pause", "tone_directive"):
+        return [0.0] * int(sr * 0.24)
     if style == "long_pause":
-        return [0.0] * int(sr * 0.78)
-
-    f0 = infer_base_pitch_hz(voice_id)
-    vol = max(0.15, min(1.0, float(volume or 1.0)))
-    rng = random.Random(seed ^ (len(style) * 7919))
-
-    durations = {
-        "laugh": 0.64,
-        "chuckle": 0.44,
-        "giggle": 0.48,
-        "snicker": 0.36,
-        "sigh": 0.58,
-        "exhale": 0.44,
-        "inhale": 0.28,
-        "gasp": 0.36,
-        "hmm": 0.44,
-        "affirm": 0.34,
-        "clear_throat": 0.39,
-        "cough": 0.36,
-        "sniff": 0.25,
-        "snort": 0.25,
-        "yawn": 0.76,
-        "groan": 0.54,
-        "scoff": 0.29,
-        "whisper_breath": 0.30,
-        "shush": 0.38,
-        "smack": 0.12,
-        "tsks": 0.22,
-        "hum": 0.56,
-        "pant": 0.44,
-        "sob": 0.52,
-        "whoa": 0.40,
-        "cheer": 0.50,
-        "phew": 0.44,
-    }
-    out = [0.0] * int(sr * durations.get(style, 0.42))
-
-    def add_voiced(start: float, dur: float, p1: float, p2: float, f1: float, f2: float, gain: float, breath: float, att: float = 0.15, rel: float = 0.4):
-        s_idx = max(0, int(start * sr))
-        length = min(max(1, int(dur * sr)), len(out) - s_idx)
-        if length <= 0:
-            return
-        exc: List[float] = []
-        ph = 0.0
-        for i in range(length):
-            t = i / length
-            vib = 1.0 + 0.012 * math.sin(2.0 * math.pi * 5.2 * (i / sr))
-            ph += ((p1 + (p2 - p1) * t) * vib) / sr
-            g = _glottal_pulse(ph) - 0.35
-            n = (rng.random() * 2.0 - 1.0) * breath
-            exc.append(g * (1.0 - breath * 0.45) + n)
-        b1 = _biquad_bandpass(exc, sr, f1, 4.5)
-        b2 = _biquad_bandpass(exc, sr, f2, 6.0)
-        att_l = max(1, int(length * att))
-        rel_l = max(1, int(length * rel))
-        for i in range(length):
-            env = 1.0
-            if i < att_l:
-                env = 0.5 * (1.0 - math.cos(math.pi * i / att_l))
-            elif i > length - rel_l:
-                r = max(0.0, (length - i) / rel_l)
-                env = 0.5 * (1.0 - math.cos(math.pi * r))
-            out[s_idx + i] += (b1[i] * 0.72 + b2[i] * 0.38) * env * gain
-
-    def add_noise(start: float, dur: float, hz: float, q: float, gain: float, att: float = 0.12, rel: float = 0.55):
-        s_idx = max(0, int(start * sr))
-        length = min(max(1, int(dur * sr)), len(out) - s_idx)
-        if length <= 0:
-            return
-        raw = [rng.random() * 2.0 - 1.0 for _ in range(length)]
-        filt = _biquad_bandpass(raw, sr, hz, q)
-        att_l = max(1, int(length * att))
-        rel_l = max(1, int(length * rel))
-        for i in range(length):
-            env = 1.0
-            if i < att_l:
-                env = math.sin(0.5 * math.pi * i / att_l)
-            elif i > length - rel_l:
-                r = max(0.0, (length - i) / rel_l)
-                env = r * r
-            out[s_idx + i] += filt[i] * env * gain
-
-    if style == "laugh":
-        for t, d, p1, p2, g in [
-            (0.02, 0.12, f0 * 1.38, f0 * 1.12, 0.95),
-            (0.16, 0.11, f0 * 1.32, f0 * 1.06, 0.85),
-            (0.29, 0.11, f0 * 1.24, f0 * 0.98, 0.74),
-            (0.42, 0.14, f0 * 1.16, f0 * 0.90, 0.52),
-        ]:
-            add_noise(t, 0.045, 1350, 1.8, 0.42 * g, 0.12, 0.7)
-            add_voiced(t + 0.015, d, p1, p2, 680, 1280, 0.85 * g, 0.35, 0.15, 0.48)
-    elif style == "chuckle":
-        for t, d, p1, p2, g in [
-            (0.02, 0.10, f0 * 1.16, f0 * 0.96, 0.65),
-            (0.14, 0.10, f0 * 1.12, f0 * 0.92, 0.58),
-            (0.26, 0.11, f0 * 1.05, f0 * 0.88, 0.42),
-        ]:
-            add_noise(t, 0.05, 1050, 2.0, 0.38 * g, 0.15, 0.65)
-            add_voiced(t + 0.01, d, p1, p2, 460, 1180, 0.56 * g, 0.42, 0.2, 0.5)
-    elif style == "giggle":
-        for i, t in enumerate([0.02, 0.115, 0.21, 0.31]):
-            g = 0.78 - i * 0.13
-            add_noise(t, 0.035, 1900, 2.2, 0.32 * g, 0.1, 0.6)
-            add_voiced(t + 0.008, 0.085, f0 * 1.56 - i * 6, f0 * 1.38 - i * 5, 420, 2150, 0.68 * g, 0.3, 0.16, 0.45)
-    elif style == "snicker":
-        add_noise(0.02, 0.09, 2200, 2.6, 0.48, 0.1, 0.6)
-        add_noise(0.12, 0.08, 1950, 2.5, 0.42, 0.1, 0.6)
-        add_voiced(0.04, 0.14, f0 * 1.18, f0, 360, 1500, 0.36, 0.55)
-    elif style == "sigh":
-        add_noise(0.01, 0.52, 920, 1.35, 0.58, 0.14, 0.62)
-        add_noise(0.04, 0.44, 1750, 2.0, 0.28, 0.12, 0.68)
-        add_voiced(0.02, 0.44, f0 * 1.14, f0 * 0.72, 540, 1340, 0.48, 0.62, 0.15, 0.58)
-    elif style == "exhale":
-        add_noise(0.01, 0.40, 1100, 1.5, 0.55, 0.16, 0.66)
-        add_noise(0.03, 0.34, 2100, 2.4, 0.24, 0.15, 0.70)
-    elif style == "inhale":
-        add_noise(0.01, 0.24, 1850, 1.6, 0.52, 0.55, 0.18)
-        add_noise(0.04, 0.19, 2900, 2.1, 0.22, 0.50, 0.20)
-    elif style == "gasp":
-        add_noise(0.01, 0.22, 1650, 1.45, 0.68, 0.22, 0.28)
-        add_noise(0.02, 0.19, 2700, 2.2, 0.38, 0.18, 0.30)
-        add_voiced(0.025, 0.19, f0 * 1.15, f0 * 1.62, 620, 1480, 0.56, 0.58, 0.18, 0.35)
-    elif style == "hmm":
-        add_voiced(0.02, 0.39, f0 * 0.96, f0 * 1.18, 290, 960, 0.78, 0.12, 0.18, 0.38)
-    elif style == "affirm":
-        add_voiced(0.02, 0.12, f0 * 0.94, f0 * 0.98, 420, 1120, 0.58, 0.18, 0.2, 0.35)
-        add_voiced(0.15, 0.16, f0 * 1.0, f0 * 1.24, 310, 980, 0.72, 0.16, 0.18, 0.4)
-    elif style == "clear_throat":
-        add_noise(0.015, 0.085, 860, 1.9, 0.72, 0.08, 0.55)
-        add_voiced(0.015, 0.09, f0 * 0.82, f0 * 0.78, 490, 1280, 0.62, 0.55, 0.08, 0.48)
-        add_noise(0.155, 0.145, 980, 1.75, 0.66, 0.08, 0.60)
-        add_voiced(0.155, 0.135, f0 * 0.90, f0 * 0.80, 520, 1340, 0.54, 0.58, 0.08, 0.52)
-    elif style == "cough":
-        add_noise(0.015, 0.09, 780, 1.35, 0.92, 0.04, 0.68)
-        add_voiced(0.015, 0.075, f0 * 0.95, f0 * 0.72, 540, 1320, 0.65, 0.65, 0.06, 0.65)
-        add_noise(0.145, 0.11, 920, 1.5, 0.68, 0.05, 0.72)
-    elif style == "sniff":
-        add_noise(0.02, 0.16, 2600, 1.9, 0.58, 0.35, 0.30)
-        add_noise(0.03, 0.14, 4100, 2.8, 0.25, 0.35, 0.30)
-    elif style == "snort":
-        add_noise(0.015, 0.14, 1550, 1.8, 0.72, 0.08, 0.55)
-        add_voiced(0.02, 0.12, f0 * 0.88, f0 * 0.74, 340, 920, 0.45, 0.65)
-    elif style == "yawn":
-        add_noise(0.02, 0.68, 760, 1.7, 0.34, 0.28, 0.45)
-        add_voiced(0.04, 0.66, f0 * 1.18, f0 * 0.66, 620, 1180, 0.68, 0.45, 0.28, 0.48)
-    elif style == "groan":
-        add_voiced(0.02, 0.48, f0 * 0.88, f0 * 0.68, 490, 1120, 0.82, 0.28, 0.16, 0.46)
-    elif style == "scoff":
-        add_noise(0.015, 0.15, 1950, 1.9, 0.65, 0.06, 0.68)
-        add_voiced(0.02, 0.11, f0 * 1.05, f0 * 0.75, 520, 1380, 0.36, 0.65, 0.06, 0.65)
-    elif style == "shush":
-        add_noise(0.015, 0.33, 2900, 2.2, 0.58, 0.12, 0.55)
-        add_noise(0.02, 0.31, 4600, 3.0, 0.28, 0.14, 0.58)
-    elif style == "smack":
-        add_noise(0.025, 0.045, 2400, 3.2, 0.65, 0.05, 0.82)
-    elif style == "tsks":
-        add_noise(0.015, 0.04, 3400, 3.2, 0.62, 0.04, 0.82)
-        add_noise(0.105, 0.04, 3250, 3.2, 0.56, 0.04, 0.82)
-    elif style == "hum":
-        add_voiced(0.02, 0.25, f0, f0 * 1.12, 280, 940, 0.70, 0.08, 0.18, 0.32)
-        add_voiced(0.26, 0.27, f0 * 1.12, f0, 280, 960, 0.66, 0.10, 0.15, 0.42)
-    elif style == "pant":
-        add_noise(0.015, 0.14, 1500, 1.5, 0.55, 0.18, 0.55)
-        add_noise(0.21, 0.17, 1450, 1.5, 0.50, 0.18, 0.55)
-    elif style == "sob":
-        add_noise(0.02, 0.12, 2100, 2.0, 0.45, 0.28, 0.35)
-        add_voiced(0.14, 0.28, f0 * 1.18, f0 * 0.85, 580, 1420, 0.62, 0.42, 0.15, 0.52)
-    elif style == "whoa":
-        add_voiced(0.02, 0.35, f0 * 0.98, f0 * 1.46, 510, 980, 0.76, 0.20, 0.16, 0.38)
-    elif style == "cheer":
-        add_voiced(0.02, 0.18, f0 * 1.12, f0 * 1.44, 650, 1480, 0.74, 0.22, 0.12, 0.35)
-        add_voiced(0.19, 0.24, f0 * 1.38, f0 * 1.62, 690, 1620, 0.72, 0.24, 0.12, 0.48)
-    elif style == "phew":
-        add_noise(0.015, 0.38, 1250, 1.7, 0.62, 0.08, 0.68)
-        add_voiced(0.03, 0.28, f0 * 1.24, f0 * 0.82, 410, 1020, 0.36, 0.68, 0.12, 0.60)
-    else:
-        add_noise(0.02, 0.25, 1650, 1.7, 0.42, 0.22, 0.55)
-
-    peak = max((abs(x) for x in out), default=0.0)
-    target = 0.36 * vol
-    if peak > 1e-5:
-        drive = 1.35
-        norm = math.tanh(drive)
-        out = [(math.tanh((x / peak) * drive) / norm) * target for x in out]
-    fade = min(len(out) // 4, 280)
-    for i in range(fade):
-        w = 0.5 * (1.0 - math.cos(math.pi * i / fade))
-        out[i] *= w
-        out[len(out) - 1 - i] *= w
-    return out
+        return [0.0] * int(sr * 0.65)
+    return [0.0] * int(sr * 0.25)
 
 
 def decode_wav_bytes_to_mono_floats(wav_bytes: bytes) -> Optional[Tuple[List[float], int]]:
@@ -689,15 +592,27 @@ def encode_mono_floats_to_wav_bytes(samples: List[float], sample_rate: int = 240
 
 
 def splice_pcm_chunks(chunks: List[List[float]], sample_rate: int = 24000, gap_ms: int = 38) -> List[float]:
-    non_empty = [c for c in chunks if c]
+    non_empty = [list(c) for c in chunks if c]
     if not non_empty:
         return []
+    fade = min(max(1, int(0.005 * sample_rate)), 160)
+
+    def _apply_edge_fade(arr: List[float]) -> List[float]:
+        out_arr = list(arr)
+        f = min(fade, len(out_arr) // 4)
+        if f > 1:
+            for i in range(f):
+                w = 0.5 * (1.0 - math.cos(math.pi * i / f))
+                out_arr[i] *= w
+                out_arr[len(out_arr) - 1 - i] *= w
+        return out_arr
+
     if len(non_empty) == 1:
-        return non_empty[0]
-    gap = [0.0] * max(0, int((max(0, gap_ms) / 1000.0) * sample_rate))
+        return _apply_edge_fade(non_empty[0])
+    gap = [0.0] * max(0, int((max(0, gap_ms) / 1000.0) * sampleRate)) if (sampleRate := sample_rate) else []
     out: List[float] = []
     for i, c in enumerate(non_empty):
-        out.extend(c)
+        out.extend(_apply_edge_fade(c))
         if i < len(non_empty) - 1 and gap:
             out.extend(gap)
     return out

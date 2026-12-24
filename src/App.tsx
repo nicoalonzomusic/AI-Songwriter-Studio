@@ -7813,29 +7813,26 @@ export default function App() {
     const filesToAdd = validFiles.slice(0, remainingSlots);
     const skippedExtra = validFiles.length - filesToAdd.length;
     const baseTs = Date.now();
-    const added: PreviewImageRef[] = [];
-    for (let i = 0; i < filesToAdd.length; i++) {
-      const file = filesToAdd[i];
+    const added: PreviewImageRef[] = filesToAdd.map((file, i) => {
       const url = trackMediaBlobUrl(URL.createObjectURL(file)) || URL.createObjectURL(file);
-      const localDetails = await analyzePreviewImageFileDetailed(file);
-      added.push({
+      return {
         id: `img_${baseTs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
         name: file.name,
         url,
         file,
-        description: localDetails.description,
-        dimensionsText: localDetails.dimensionsText,
-        width: localDetails.width,
-        height: localDetails.height,
-        regionNotes: localDetails.regionNotes,
-        vibeSummary: localDetails.vibeSummary,
+        description: `Uploaded Artwork (${file.name})`,
+        dimensionsText: '',
+        width: 0,
+        height: 0,
+        regionNotes: {},
+        vibeSummary: `Uploaded Artwork (${file.name})`,
         userLockedDescription: false,
         crop: { zoom: 1, panX: 0, panY: 0 },
-        imageBase64: localDetails.imageBase64,
-        mimeType: localDetails.mimeType,
-        aiAnalyzing: Boolean(localDetails.imageBase64),
-      });
-    }
+        imageBase64: undefined,
+        mimeType: file.type || 'image/jpeg',
+        aiAnalyzing: true,
+      };
+    });
     pushLyricsHistory(preSnap);
     const startIdx = imageRefs.length;
     setImageRefs((prev) => [...prev, ...added].slice(0, MAX_IMAGE_REFERENCES));
@@ -7846,41 +7843,66 @@ export default function App() {
     }
 
     for (const imgItem of added) {
-      if (!imgItem.imageBase64) continue;
-      fetch('/api/preview/analyze-image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: imgItem.imageBase64,
-          mimeType: imgItem.mimeType || 'image/jpeg',
-          fileName: imgItem.name,
-          width: imgItem.width,
-          height: imgItem.height,
-        }),
-      })
-        .then(async (r) => (r.ok ? r.json() : null))
-        .then((vision) => {
+      if (!imgItem.file) continue;
+      void analyzePreviewImageFileDetailed(imgItem.file)
+        .then((localDetails) => {
           setImageRefs((prev) =>
             prev.map((curr) => {
               if (curr.id !== imgItem.id) return curr;
-              if (!vision || typeof vision.description !== 'string' || !vision.description.trim() || curr.userLockedDescription) {
-                return { ...curr, aiAnalyzing: false };
-              }
-              const aiDesc = vision.description.trim();
-              const mergedRegions =
-                vision.regionNotes && typeof vision.regionNotes === 'object'
-                  ? { ...curr.regionNotes, ...vision.regionNotes }
-                  : curr.regionNotes;
-              const dims = curr.dimensionsText;
+              const nextDesc = curr.userLockedDescription ? curr.description : localDetails.description;
+              const nextVibe = curr.userLockedDescription
+                ? `${curr.description}${localDetails.dimensionsText ? ` ${localDetails.dimensionsText}` : ''}`.trim()
+                : localDetails.vibeSummary;
               return {
                 ...curr,
-                description: aiDesc,
-                regionNotes: mergedRegions,
-                vibeSummary: `${aiDesc}${dims ? ` ${dims}` : ''}`,
-                aiAnalyzing: false,
+                description: nextDesc,
+                dimensionsText: localDetails.dimensionsText,
+                width: localDetails.width,
+                height: localDetails.height,
+                regionNotes: localDetails.regionNotes,
+                vibeSummary: nextVibe,
+                imageBase64: localDetails.imageBase64,
+                mimeType: localDetails.mimeType || curr.mimeType,
+                aiAnalyzing: Boolean(localDetails.imageBase64),
               };
             })
           );
+          if (!localDetails.imageBase64) return null;
+          return fetch('/api/preview/analyze-image', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageBase64: localDetails.imageBase64,
+              mimeType: localDetails.mimeType || 'image/jpeg',
+              fileName: imgItem.name,
+              width: localDetails.width,
+              height: localDetails.height,
+            }),
+          })
+            .then(async (r) => (r.ok ? r.json() : null))
+            .then((vision) => {
+              setImageRefs((prev) =>
+                prev.map((curr) => {
+                  if (curr.id !== imgItem.id) return curr;
+                  if (!vision || typeof vision.description !== 'string' || !vision.description.trim() || curr.userLockedDescription) {
+                    return { ...curr, aiAnalyzing: false };
+                  }
+                  const aiDesc = vision.description.trim();
+                  const mergedRegions =
+                    vision.regionNotes && typeof vision.regionNotes === 'object'
+                      ? { ...curr.regionNotes, ...vision.regionNotes }
+                      : curr.regionNotes;
+                  const dims = curr.dimensionsText;
+                  return {
+                    ...curr,
+                    description: aiDesc,
+                    regionNotes: mergedRegions,
+                    vibeSummary: `${aiDesc}${dims ? ` ${dims}` : ''}`,
+                    aiAnalyzing: false,
+                  };
+                })
+              );
+            });
         })
         .catch(() => {
           setImageRefs((prev) =>
@@ -9693,7 +9715,7 @@ export default function App() {
                               </svg>
                             )}
                           </button>
-                          <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={audioName}>
+                          <span className="text-[11px] text-zinc-200 font-medium truncate flex-1">
                             {audioName}
                           </span>
                           <div className="flex items-center gap-1 shrink-0">
@@ -9704,11 +9726,7 @@ export default function App() {
                                   ? `Edit locked text & notes for ${audioName}`
                                   : `Add text & notes for ${audioName}`
                               }
-                              title={
-                                mainInstNotes.trim()
-                                  ? 'View / edit locked text & notes for Main Instrumental'
-                                  : 'Add text & notes for Main Instrumental'
-                              }
+                              title="Add text"
                               onClick={openPreviewMainInstNotesModal}
                               className={`w-5 h-5 rounded flex items-center justify-center border cursor-pointer ${
                                 mainInstNotes.trim()
@@ -9721,7 +9739,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={handleRemoveAudio}
-                              title="Remove Main Instrumental"
+                              title="Remove"
                               aria-label={`Remove ${audioName}`}
                               className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
                             >
@@ -9793,7 +9811,7 @@ export default function App() {
                               setMainInstVibeDraft(detectedInstVibe || '');
                               setEditingMainInstVibe(true);
                             }}
-                            title="Click to edit BPM, Key, and description (Enter or click anywhere to lock into AI)"
+                            title="Click to edit description"
                             className="w-full text-left text-[10px] text-zinc-400 hover:text-zinc-100 leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5"
                           >
                             {detectedInstVibe || 'Click to customize BPM, Key & feel...'}
@@ -9820,7 +9838,6 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={clearPreviewBpm}
-                                title="Unlock and clear BPM"
                                 aria-label="Unlock and clear BPM"
                                 className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
                               >
@@ -9859,7 +9876,6 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={clearPreviewKey}
-                                title="Unlock and clear Key"
                                 aria-label="Unlock and clear Key"
                                 className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
                               >
@@ -9917,8 +9933,8 @@ export default function App() {
                             }}
                             title={
                               audioRefs.length >= MAX_AUDIO_REFERENCES
-                                ? `Max ${MAX_AUDIO_REFERENCES} audio references reached`
-                                : `Add audio reference (${audioRefs.length}/${MAX_AUDIO_REFERENCES})`
+                                ? `Max ${MAX_AUDIO_REFERENCES} audio reached`
+                                : `Add audio (${audioRefs.length}/${MAX_AUDIO_REFERENCES})`
                             }
                             aria-label={
                               audioRefs.length >= MAX_AUDIO_REFERENCES
@@ -10009,7 +10025,6 @@ export default function App() {
                                 if (curEl && !curEl.paused) curEl.pause();
                                 setAudioRefFullscreenId(ref.id);
                               }}
-                              title="Double-click to open Fullscreen Audio Reference Preview & Plugin Inserts"
                               className="studio-hover-box transition bg-[#0e0e10] border border-zinc-800 rounded px-1.5 py-1 space-y-0.5 cursor-pointer"
                             >
                               <audio
@@ -10073,7 +10088,7 @@ export default function App() {
                                     </svg>
                                   )}
                                 </button>
-                                <span className="text-[11px] text-zinc-200 font-medium truncate flex-1" title={ref.name}>
+                                <span className="text-[11px] text-zinc-200 font-medium truncate flex-1">
                                   {ref.name}
                                 </span>
                                 <div className="relative flex items-center gap-1 shrink-0">
@@ -10084,7 +10099,7 @@ export default function App() {
                                         ? `Edit Text or Edit Audio for ${ref.name}`
                                         : `Add Text or Edit Audio for ${ref.name}`
                                     }
-                                    title="Edit lyrics or Edit audio"
+                                    title="Add text"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setAudioRefActionModalRefId(ref.id);
@@ -10100,7 +10115,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => handleRemoveRef(ref)}
-                                    title="Remove Audio Reference"
+                                    title="Remove"
                                     aria-label={`Remove ${ref.name}`}
                                     className="w-4 h-4 rounded-full border border-zinc-600 bg-[#202024] text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 inline-flex items-center justify-center cursor-pointer shrink-0"
                                   >
@@ -10174,11 +10189,7 @@ export default function App() {
                                     setRefVibeDraft(ref.vibeSummary || '');
                                     setEditingRefVibeId(ref.id);
                                   }}
-                                  title={
-                                    ref.vibeSummary
-                                      ? 'Click to edit or delete text (Enter or click anywhere to lock into AI)'
-                                      : 'Blank description (AI uses audio file directly) — Click to add text'
-                                  }
+                                  title="Click to edit description"
                                   aria-label={`Description for ${ref.name}`}
                                   className={`w-full text-left text-[10px] leading-tight truncate cursor-text rounded px-0.5 hover:bg-white/5 ${
                                     ref.vibeSummary
@@ -10199,7 +10210,7 @@ export default function App() {
                   </div>
                 </details>
 
-                <details open={setupSections.imageRef} className="pt-1 border-t border-zinc-800 text-xs open:flex-1 open:min-h-0 open:flex open:flex-col">
+                <details open={setupSections.imageRef} className="pt-1 border-t border-zinc-800 text-xs shrink-0">
                   <summary
                     onClick={(e) => {
                       e.preventDefault();
@@ -10247,7 +10258,7 @@ export default function App() {
                       )}
                     </span>
                   </summary>
-                  <div className="pt-1 flex-1 min-h-0 flex flex-col gap-1">
+                  <div className="pt-1 flex flex-col gap-1">
                     <input
                       ref={fullscreenImageInputRef}
                       type="file"
@@ -10272,15 +10283,8 @@ export default function App() {
                     {!imageRef ? (
                       <div className="text-[11px] text-zinc-500">No image uploaded.</div>
                     ) : (
-                      <div className="flex-1 min-h-0 flex flex-col gap-1">
-                        <div
-                          className={
-                            isPreviewViewportLocked
-                              ? 'flex-1 min-h-0 w-full flex items-end justify-start'
-                              : 'w-full flex items-end justify-start'
-                          }
-                          style={isPreviewViewportLocked ? { containerType: 'size' } : undefined}
-                        >
+                      <div className="flex flex-col gap-1">
+                        <div className="w-full flex items-end justify-start">
                           <div
                             onMouseMove={(e) => {
                               const z = computeArtworkHoverZone(
@@ -10295,15 +10299,7 @@ export default function App() {
                             onMouseLeave={() => {
                               setSidebarImgHoverZone('none');
                             }}
-                            className={`group relative ${isPreviewViewportLocked ? 'max-w-full max-h-full' : 'w-full'} shrink-0`}
-                            style={
-                              isPreviewViewportLocked
-                                ? {
-                                    width: 'min(100%, 100cqw, 100cqh)',
-                                    height: 'min(100cqw, 100cqh)',
-                                  }
-                                : undefined
-                            }
+                            className="group relative w-full aspect-square shrink-0"
                           >
                             <div
                               ref={artworkThumbRef}
@@ -10378,7 +10374,6 @@ export default function App() {
                                   setArtworkModalOpen(true);
                                 }
                               }}
-                              title="Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen"
                               className={`studio-hover-box transition relative aspect-square w-full h-full rounded-lg overflow-hidden border border-zinc-700 hover:border-zinc-200 bg-[#09090b] select-none touch-none ${
                                 artworkCrop.zoom > 1
                                   ? isDraggingArtwork
@@ -10408,7 +10403,7 @@ export default function App() {
                             <button
                               type="button"
                               aria-label="Delete displayed image"
-                              title="Delete displayed image"
+                              title="Delete"
                               onMouseDown={(e) => e.stopPropagation()}
                               onTouchStart={(e) => e.stopPropagation()}
                               onClick={(e) => {
@@ -10431,7 +10426,6 @@ export default function App() {
                                 <button
                                   type="button"
                                   aria-label="Previous image"
-                                  title="Previous image"
                                   onMouseDown={(e) => e.stopPropagation()}
                                   onTouchStart={(e) => e.stopPropagation()}
                                   onClick={(e) => {
@@ -10450,7 +10444,6 @@ export default function App() {
                                 <button
                                   type="button"
                                   aria-label="Next image"
-                                  title="Next image"
                                   onMouseDown={(e) => e.stopPropagation()}
                                   onTouchStart={(e) => e.stopPropagation()}
                                   onClick={(e) => {
@@ -10481,6 +10474,7 @@ export default function App() {
                 role="separator"
                 aria-orientation="vertical"
                 aria-label="Resize Setup sidebar"
+                data-resizing={isResizingSetup ? 'true' : 'false'}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   setupResizeRef.current = { resizing: true, startX: e.clientX, startWidth: effectiveSetupWidth };
@@ -10496,15 +10490,9 @@ export default function App() {
                   setIsResizingSetup(true);
                 }}
                 style={{ left: `${effectiveSetupWidth - 5}px` }}
-                className="block absolute top-0 bottom-0 w-2.5 cursor-col-resize z-20 select-none group touch-none"
+                className="sidebar-resize-handle block absolute top-0 bottom-0 w-2.5 cursor-col-resize z-20 select-none group touch-none"
               >
-                <div
-                  className={`mx-auto h-full transition-colors duration-150 ${
-                    isResizingSetup
-                      ? 'w-[2px] bg-zinc-500/60'
-                      : 'w-[2px] bg-transparent group-hover:bg-zinc-500/60'
-                  }`}
-                />
+                <div className="sidebar-resize-indicator mx-auto h-full" />
               </div>
             )}
 
@@ -12446,7 +12434,7 @@ export default function App() {
                   type="button"
                   onClick={() => setRefActionChooserOpen(false)}
                   aria-label="Close audio source chooser"
-                  title="Close audio source chooser"
+                  title="Close"
                   className="absolute top-3.5 right-3.5 w-7 h-7 rounded-full border border-zinc-600 bg-[#202024] text-zinc-100 hover:bg-zinc-100 hover:text-zinc-950 hover:border-zinc-100 flex items-center justify-center cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -12622,7 +12610,7 @@ export default function App() {
                   if (artworkHoverTargetRef.current === 'full') artworkHoverTargetRef.current = null;
                 }
               }}
-              className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-6"
+              className="fixed inset-0 z-[10015] bg-black/95 flex items-center justify-center p-6"
             >
               <div className="fixed top-4 right-5 flex items-center gap-2 z-20">
                 <button
@@ -12654,7 +12642,7 @@ export default function App() {
                 <button
                   type="button"
                   aria-label="Exit Full Screen Artwork"
-                  title="Exit Full Screen Artwork"
+                  title="Exit"
                   onClick={() => {
                     setArtworkModalEditingField(null);
                     setFullImgHoverZone('none');
@@ -12768,7 +12756,6 @@ export default function App() {
                             if (!e.touches.length) return;
                             startDragMeta('filename', e.touches[0].clientY);
                           }}
-                          title="Uploaded filename (read-only) — drag above or below image to reorder"
                           className={`px-2 py-0.5 rounded-md cursor-ns-resize select-none touch-none hover:bg-white/5 ${
                             draggingMetaKey === 'filename' ? 'opacity-65 bg-white/10' : ''
                           }`}
@@ -12798,7 +12785,6 @@ export default function App() {
                           if (!e.touches.length || artworkModalEditingField === 'description') return;
                           startDragMeta('description', e.touches[0].clientY);
                         }}
-                        title="Click description to edit (Enter to lock) — drag above or below image to reorder"
                         className={`px-2 py-0.5 rounded-md cursor-ns-resize select-none touch-none hover:bg-white/5 ${
                           draggingMetaKey === 'description' ? 'opacity-65 bg-white/10' : ''
                         }`}
@@ -12865,7 +12851,6 @@ export default function App() {
                                 setModalDescDraft(imageRef.description || '');
                                 setArtworkModalEditingField('description');
                               }}
-                              title="Click to edit visual description (press Enter to lock)"
                               className="px-2 py-0.5 rounded border border-transparent hover:border-zinc-700 hover:text-zinc-100 hover:bg-white/5 cursor-text text-zinc-400 whitespace-pre-wrap break-words max-w-[min(560px,82vw)] text-center leading-relaxed"
                             >
                               {imageRef.aiAnalyzing && !imageRef.userLockedDescription
@@ -12963,7 +12948,6 @@ export default function App() {
                             setIsDraggingArtwork(true);
                           }
                         }}
-                        title="Scroll to zoom in/out, drag any direction to crop, or use arrow keys while hovering"
                         className={`group relative aspect-square w-[min(74vh,82vw)] h-[min(74vh,82vw)] shrink-0 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 select-none touch-none ${
                           artworkCrop.zoom > 1
                             ? isDraggingArtwork
@@ -12992,7 +12976,7 @@ export default function App() {
                         <button
                           type="button"
                           aria-label="Delete displayed image"
-                          title="Delete displayed image"
+                          title="Delete"
                           onMouseDown={(e) => e.stopPropagation()}
                           onTouchStart={(e) => e.stopPropagation()}
                           onClick={(e) => {
@@ -13013,7 +12997,6 @@ export default function App() {
                             <button
                               type="button"
                               aria-label="Previous image"
-                              title="Previous image"
                               onMouseDown={(e) => e.stopPropagation()}
                               onTouchStart={(e) => e.stopPropagation()}
                               onClick={(e) => {
@@ -13032,7 +13015,6 @@ export default function App() {
                             <button
                               type="button"
                               aria-label="Next image"
-                              title="Next image"
                               onMouseDown={(e) => e.stopPropagation()}
                               onTouchStart={(e) => e.stopPropagation()}
                               onClick={(e) => {
@@ -14989,6 +14971,27 @@ export default function App() {
             return null;
           }}
           onExecuteStudioActions={async (actions: AiStudioAction[]) => executeStudioActionsInApp(actions)}
+          sessionAudioCandidates={[
+            ...(mainAudioFile
+              ? [{ id: 'main_instrumental', name: audioName || mainAudioFile.name, folder: 'Audio Files', sizeBytes: mainAudioFile.size }]
+              : []),
+            ...audioRefs
+              .filter((r) => Boolean(r.file))
+              .map((r) => ({ id: `audio_ref:${r.id}`, name: r.name, folder: 'Audio References', sizeBytes: r.file?.size || 0 })),
+          ]}
+          onLoadSessionAudio={async (candidateId: string) => {
+            if (candidateId === 'main_instrumental' && mainAudioFile) {
+              return { name: audioName || mainAudioFile.name, blob: mainAudioFile };
+            }
+            if (candidateId.startsWith('audio_ref:')) {
+              const refId = candidateId.slice('audio_ref:'.length);
+              const found = audioRefs.find((r) => r.id === refId);
+              if (found?.file) {
+                return { name: found.name, blob: found.file };
+              }
+            }
+            return null;
+          }}
           onUseLibraryImageAsReference={async (item, blob) => {
             const file = blob instanceof File
               ? blob

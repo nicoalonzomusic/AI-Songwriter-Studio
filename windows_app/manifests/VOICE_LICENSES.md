@@ -2,10 +2,10 @@
 
 All bundled speech components are free of closed-weight or telemetry dependencies and execute 100% locally on CPU.
 
-1. **Chatterbox Nano (`ResembleAI/chatterbox-nano`, `ResembleAI/chatterbox`)**
+1. **Chatterbox-Turbo (350M) (`ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox`)**
    - License: **MIT License**
    - Upstream Repo: https://github.com/resemble-ai/chatterbox (commit `ab55923c27757c90cfcc407baa57dc25a7d25217`)
-   - Model Checkpoint: https://huggingface.co/ResembleAI/chatterbox-nano (commit `71ccd1d0081b430592cea481f4307e764e07bc64`)
+   - Model Checkpoint: https://huggingface.co/ResembleAI/chatterbox-turbo
 
 2. **Kokoro 82M v1.0 ONNX (`onnx-community/Kokoro-82M-v1.0-ONNX`)**
    - License: **Apache License 2.0**
@@ -25,4 +25,4 @@ All bundled speech components are free of closed-weight or telemetry dependencie
    - License: **MIT License**
 
 ## Voice Cloning Ownership Notice
-Custom cloned voices created inside `D:\MyAIApplication\data\voices\<voice_id>\` remain strictly on local disk and are never uploaded externally. Users must confirm ownership or explicit permission from the speaker before saving any custom voice reference.
+Custom cloned voices created inside `D:\SongwriterAI\voices\<voice_id>\` (or session-scoped `<SessionName>\AI Data\voices\<voice_id>\`) remain strictly on local disk and are never uploaded externally. Users must confirm ownership or explicit permission from the speaker before saving any custom voice reference.

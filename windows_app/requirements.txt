@@ -12,7 +12,7 @@ python-rtmidi>=1.5.8
 # Offline Speech-to-Text (faster-whisper large-v3-turbo int8 on D:\SongwriterAI\models\stt\)
 faster-whisper>=1.1.0
 
-# Offline CPU Speech Synthesis (Chatterbox Nano + Kokoro 82M ONNX)
+# Offline Speech Synthesis (Chatterbox-Turbo 350M + Kokoro 82M ONNX)
 # Install torch/torchaudio CPU wheels first via:
 #   pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
 torch==2.6.0

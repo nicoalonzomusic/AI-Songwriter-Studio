@@ -35,7 +35,12 @@ import {
   KokoroAudioAnalysis,
   kokoroBrowserEngine,
 } from './kokoroBrowserEngine';
-import { blobToBase64, encodeFloat32ChunksToWavBlob, SpeechQueueController } from './voiceAudioUtils';
+import {
+  blobToBase64,
+  encodeFloat32ChunksToWavBlob,
+  preprocessAudioFileToWavBlob,
+  SpeechQueueController,
+} from './voiceAudioUtils';
 import {
   BUILTIN_PARALINGUISTIC_CUES,
   DEFAULT_PARALINGUISTIC_RATE,
@@ -43,12 +48,41 @@ import {
   ParalinguisticAcousticStyle,
   normalizeCueTagKey,
 } from './paralinguisticCues';
+import { RankedAudioInputDevice, listBrowserAudioInputs } from './audioInputAndTranscribe';
+
+const TURBO_NATIVE_PARALINGUISTIC_TAGS = [
+  '[laugh]',
+  '[sigh]',
+  '[cough]',
+  '[chuckle]',
+  '[gasp]',
+  '[clear throat]',
+  '[groan]',
+  '[sniff]',
+  '[shush]',
+];
+
+export interface SessionAudioCandidateItem {
+  id: string;
+  name: string;
+  folder: string;
+  sizeBytes?: number;
+}
 
 export interface AiVoiceBehaviorSectionProps {
   voiceState: AiVoiceSystemState | null;
   settings: AiVoiceBehaviorSettings;
   speakingActive: boolean;
   speechQueue: SpeechQueueController;
+  sessionId?: string | null;
+  sessionName?: string;
+  sessionAudioCandidates?: SessionAudioCandidateItem[];
+  onLoadSessionAudio?: (candidateId: string) => Promise<{ name: string; blob: Blob } | null>;
+  audioInputs?: RankedAudioInputDevice[];
+  preferredAudioInputId?: string;
+  onRefreshAudioInputs?: () => Promise<void>;
+  sessionDisabledCues?: string[];
+  onToggleSessionCue?: (cueTag: string) => void;
   onUpdateSettings: (patch: Partial<AiVoiceBehaviorSettings>) => Promise<void>;
   onRefreshVoiceState: () => Promise<void>;
   onSpeakingChange: (speaking: boolean) => void;
@@ -89,6 +123,15 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
   settings,
   speakingActive,
   speechQueue,
+  sessionId = null,
+  sessionName = '',
+  sessionAudioCandidates = [],
+  onLoadSessionAudio,
+  audioInputs: propAudioInputs,
+  preferredAudioInputId = '',
+  onRefreshAudioInputs,
+  sessionDisabledCues = [],
+  onToggleSessionCue,
   onUpdateSettings,
   onRefreshVoiceState,
   onSpeakingChange,
@@ -107,6 +150,21 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
   );
   const [statusNotice, setStatusNotice] = useState('');
   const [errorNotice, setErrorNotice] = useState('');
+
+  // Custom Personality creator & long-press delete state
+  const [customPersonalityOpen, setCustomPersonalityOpen] = useState(false);
+  const [newPersonalityTitle, setNewPersonalityTitle] = useState('');
+  const [newPersonalityBody, setNewPersonalityBody] = useState('');
+  const [deletePersonalityId, setDeletePersonalityId] = useState<string | null>(null);
+  const personalityHoldTimerRef = useRef<number>(0);
+  const personalityLongPressedRef = useRef(false);
+
+  // Expressive Cues expand, session toggle, top Custom creator, and long-press delete state
+  const [showAllCues, setShowAllCues] = useState(false);
+  const [customCueOpen, setCustomCueOpen] = useState(false);
+  const [deleteCueKey, setDeleteCueKey] = useState<string | null>(null);
+  const cueHoldTimerRef = useRef<number>(0);
+  const cueLongPressedRef = useRef(false);
 
   // Track which voice card is currently generating or playing
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
@@ -131,23 +189,47 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
     voices?: Array<{ voiceId: string; embeddingSha256: string; byteLength: number; firstVectorNorm: number }>;
   }>({ checked: false });
 
-  // Create Voice modal/subpanel state
+  // Create Voice modal/subpanel state (Chatterbox-Turbo 350M)
   const [createOpen, setCreateOpen] = useState(false);
   const [newVoiceName, setNewVoiceName] = useState('');
   const [newVoicePerm, setNewVoicePerm] = useState(false);
+  const [newVoiceScope, setNewVoiceScope] = useState<'global' | 'session'>('global');
+  const [localAudioInputs, setLocalAudioInputs] = useState<RankedAudioInputDevice[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [recordingRef, setRecordingRef] = useState(false);
   const [recordElapsedSec, setRecordElapsedSec] = useState(0);
   const [recordRmsLevel, setRecordRmsLevel] = useState(0);
   const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
+  const [capturedFilename, setCapturedFilename] = useState<string>('reference.wav');
+  const [capturedSummary, setCapturedSummary] = useState<string>('');
   const [capturedPreviewUrl, setCapturedPreviewUrl] = useState('');
-  const [capturedSourceType, setCapturedSourceType] = useState<'recorded' | 'imported'>('recorded');
+  const [capturedSourceType, setCapturedSourceType] = useState<'recorded' | 'imported' | 'session'>('recorded');
+  const [preprocessingRef, setPreprocessingRef] = useState(false);
   const [creatingVoice, setCreatingVoice] = useState(false);
+  const [selectedSessionAudioId, setSelectedSessionAudioId] = useState('');
 
   // Per-voice edit / rename / replace / delete states
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [replacingId, setReplacingId] = useState<string | null>(null);
+
+  const micList = propAudioInputs && propAudioInputs.length > 0 ? propAudioInputs : localAudioInputs;
+  const activeMicId = selectedMicId || preferredAudioInputId || micList[0]?.deviceId || '';
+
+  useEffect(() => {
+    if (!createOpen) return;
+    if (propAudioInputs && propAudioInputs.length > 0) {
+      if (!selectedMicId) setSelectedMicId(preferredAudioInputId || propAudioInputs[0].deviceId);
+      return;
+    }
+    listBrowserAudioInputs()
+      .then((list) => {
+        setLocalAudioInputs(list);
+        if (!selectedMicId && list[0]) setSelectedMicId(list[0].deviceId);
+      })
+      .catch(() => {});
+  }, [createOpen, propAudioInputs, preferredAudioInputId, selectedMicId]);
 
   const importWavRef = useRef<HTMLInputElement | null>(null);
   const replaceWavRef = useRef<HTMLInputElement | null>(null);
@@ -158,6 +240,21 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
   const recSampleRateRef = useRef<number>(24000);
   const recTimerRef = useRef<number>(0);
   const recStartTsRef = useRef<number>(0);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDeletePersonalityId(null);
+        setDeleteCueKey(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (personalityHoldTimerRef.current) window.clearTimeout(personalityHoldTimerRef.current);
+      if (cueHoldTimerRef.current) window.clearTimeout(cueHoldTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const unsub = kokoroBrowserEngine.subscribeStatus((st) => {
@@ -271,27 +368,59 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
     await onUpdateSettings({ voiceId: newVoiceId });
   };
 
+  const applyPreprocessedReference = async (
+    rawBlob: Blob,
+    sourceLabel: string,
+    sourceType: 'recorded' | 'imported' | 'session'
+  ) => {
+    setErrorNotice('');
+    setPreprocessingRef(true);
+    try {
+      const cleaned = await preprocessAudioFileToWavBlob(rawBlob, { targetSampleRate: 24000, minDurationSec: 5.0 });
+      if (capturedPreviewUrl) {
+        try {
+          URL.revokeObjectURL(capturedPreviewUrl);
+        } catch {}
+      }
+      const url = URL.createObjectURL(cleaned.blob);
+      setCapturedBlob(cleaned.blob);
+      setCapturedFilename(sourceLabel);
+      setCapturedSourceType(sourceType);
+      setCapturedPreviewUrl(url);
+      setCapturedSummary(
+        `Cleaned mono 24 kHz WAV • ${cleaned.durationSec.toFixed(1)}s (trimmed ${(cleaned.trimmedStartSec + cleaned.trimmedEndSec).toFixed(2)}s silence, ${cleaned.rmsDbfs.toFixed(1)} dBFS RMS)`
+      );
+      if (!newVoiceName.trim() && sourceType !== 'recorded') {
+        setNewVoiceName(sourceLabel.replace(/\.[^.]+$/, ''));
+      }
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreprocessingRef(false);
+    }
+  };
+
   const handleStartRecordReference = async () => {
     setErrorNotice('');
     setStatusNotice('');
     if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorNotice('Microphone capture is not available here. Use "Import WAV" instead.');
+      setErrorNotice('Microphone capture is not available here. Use "Import Audio" instead.');
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-      });
+      const audioConstraints: MediaTrackConstraints = {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        ...(activeMicId ? { deviceId: { ideal: activeMicId } } : {}),
+      };
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       const AC =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC) {
         stream.getTracks().forEach((t) => t.stop());
-        setErrorNotice('Web Audio API is unavailable for WAV capture. Use "Import WAV".');
+        setErrorNotice('Web Audio API is unavailable for WAV capture. Use "Import Audio".');
         return;
       }
       const ac = new AC();
@@ -334,37 +463,34 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
       setErrorNotice('No microphone audio frames captured.');
       return;
     }
-    const wavBlob = encodeFloat32ChunksToWavBlob(chunks, sr);
-    if (capturedPreviewUrl) {
-      try {
-        URL.revokeObjectURL(capturedPreviewUrl);
-      } catch {}
-    }
-    const url = URL.createObjectURL(wavBlob);
-    setCapturedBlob(wavBlob);
-    setCapturedPreviewUrl(url);
-    setCapturedSourceType('recorded');
+    const rawWavBlob = encodeFloat32ChunksToWavBlob(chunks, sr);
+    void applyPreprocessedReference(rawWavBlob, 'mic_recording.wav', 'recorded');
   };
 
-  const handleImportWavFile = async (file: File | null) => {
+  const handleImportAudioFile = async (file: File | null) => {
     if (!file) return;
     setErrorNotice('');
     setStatusNotice('');
-    if (!/\.wav$/i.test(file.name) && file.type && !/wav/i.test(file.type)) {
-      setErrorNotice('Custom voice references must be uncompressed PCM .wav files (> 5 seconds).');
+    if (!/\.(wav|mp3|flac|m4a)$/i.test(file.name) && file.type && !/wav|mpeg|mp3|flac|mp4|m4a|aac/i.test(file.type)) {
+      setErrorNotice('Supported formats: WAV, MP3, FLAC, or M4A (> 5.0 seconds after silence trim).');
       return;
     }
-    if (capturedPreviewUrl) {
-      try {
-        URL.revokeObjectURL(capturedPreviewUrl);
-      } catch {}
-    }
-    const url = URL.createObjectURL(file);
-    setCapturedBlob(file);
-    setCapturedPreviewUrl(url);
-    setCapturedSourceType('imported');
-    if (!newVoiceName.trim()) {
-      setNewVoiceName(file.name.replace(/\.[^.]+$/, ''));
+    await applyPreprocessedReference(file, file.name, 'imported');
+  };
+
+  const handleImportFromSessionAudio = async (candidateId: string) => {
+    if (!candidateId || !onLoadSessionAudio) return;
+    setErrorNotice('');
+    setStatusNotice('');
+    try {
+      const loaded = await onLoadSessionAudio(candidateId);
+      if (!loaded) {
+        setErrorNotice('Could not load the selected session audio file.');
+        return;
+      }
+      await applyPreprocessedReference(loaded.blob, loaded.name, 'session');
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -377,23 +503,29 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
       return;
     }
     if (!capturedBlob) {
-      setErrorNotice('Record or import a clean speech WAV (> 5 seconds; 10–30s recommended).');
+      setErrorNotice('Record, import (WAV/MP3/FLAC/M4A), or pick Session Audio (> 5 seconds; 10–30s recommended).');
       return;
     }
     if (!newVoicePerm) {
       setErrorNotice('Confirm ownership / explicit permission before creating a cloned voice.');
       return;
     }
+    const effectiveScope: 'global' | 'session' = newVoiceScope === 'session' && sessionId ? 'session' : 'global';
 
     setCreatingVoice(true);
     try {
-      const wavBase64 = await blobToBase64(capturedBlob);
+      const audioBase64 = await blobToBase64(capturedBlob);
       const resp = await fetch('/api/voice/custom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: cleanName,
-          wavBase64,
+          audioBase64,
+          wavBase64: audioBase64,
+          filename: capturedFilename,
+          scope: effectiveScope,
+          ...(sessionId ? { sessionId } : {}),
+          preprocess: true,
           permissionConfirmed: true,
           sourceType: capturedSourceType,
           speed: settings.speed,
@@ -410,11 +542,17 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
       if (data.voice?.id) {
         await onUpdateSettings({ voiceId: data.voice.id });
       }
-      setStatusNotice(`Created voice "${cleanName}" and selected it.`);
+      const whereTxt =
+        effectiveScope === 'session'
+          ? `this session (${sessionName || 'AI Data/voices'})`
+          : 'global D:\\SongwriterAI\\voices\\';
+      setStatusNotice(`Created voice "${cleanName}" in ${whereTxt} and selected it in the Voice Selector.`);
       setCreateOpen(false);
       setNewVoiceName('');
       setNewVoicePerm(false);
       setCapturedBlob(null);
+      setCapturedSummary('');
+      setSelectedSessionAudioId('');
       if (capturedPreviewUrl) {
         try {
           URL.revokeObjectURL(capturedPreviewUrl);
@@ -469,25 +607,34 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         : previewSampleText);
 
     try {
-      await speechQueue.speakStreaming(lineToSpeak, effective, (info) => {
-        if (mySeq !== previewSeqRef.current) return;
-        if (info.phase === 'synthesizing') {
-          setPreviewPhase('synthesizing');
-          setStatusNotice(`Synthesizing ${vid} (${info.sentenceIndex + 1}/${info.total})...`);
-        } else if (info.phase === 'speaking') {
-          setPreviewPhase('speaking');
-          const hashTag = info.wavSha256 ? ` • hash ${info.wavSha256.slice(0, 8)}` : '';
-          setStatusNotice(`Playing ${vid} via ${info.engine || 'Kokoro-82M'}${hashTag}`);
-        } else if (info.phase === 'done') {
-          onSpeakingChange(false);
-          setPreviewingVoiceId(null);
-          setPreviewPhase('idle');
-          setStatusNotice(`Completed playback for ${vid}.`);
-        } else if (info.phase === 'error' && info.error) {
-          setErrorNotice(info.error);
-          setStatusNotice('');
+      await speechQueue.speakStreaming(
+        lineToSpeak,
+        effective,
+        (info) => {
+          if (mySeq !== previewSeqRef.current) return;
+          if (info.phase === 'synthesizing') {
+            setPreviewPhase('synthesizing');
+            setStatusNotice(`Synthesizing ${vid} (${info.sentenceIndex + 1}/${info.total})...`);
+          } else if (info.phase === 'speaking') {
+            setPreviewPhase('speaking');
+            const hashTag = info.wavSha256 ? ` • hash ${info.wavSha256.slice(0, 8)}` : '';
+            setStatusNotice(`Playing ${vid} via ${info.engine || 'Kokoro-82M'}${hashTag}`);
+          } else if (info.phase === 'done') {
+            onSpeakingChange(false);
+            setPreviewingVoiceId(null);
+            setPreviewPhase('idle');
+            setStatusNotice(`Completed playback for ${vid}.`);
+          } else if (info.phase === 'error' && info.error) {
+            setErrorNotice(info.error);
+            setStatusNotice('');
+          }
+        },
+        {
+          isPreview: true,
+          disabledParalinguisticCues: sessionDisabledCues,
+          sessionId,
         }
-      });
+      );
     } catch (err) {
       if (mySeq !== previewSeqRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -646,7 +793,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
       const resp = await fetch(`/api/voice/custom/${encodeURIComponent(voice.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: clean }),
+        body: JSON.stringify({ name: clean, ...(sessionId ? { sessionId } : {}) }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) {
@@ -664,12 +811,17 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
     if (!file) return;
     setErrorNotice('');
     try {
-      const wavBase64 = await blobToBase64(file);
+      const cleaned = await preprocessAudioFileToWavBlob(file, { targetSampleRate: 24000, minDurationSec: 5.0 });
+      const audioBase64 = await blobToBase64(cleaned.blob);
       const resp = await fetch(`/api/voice/custom/${encodeURIComponent(voiceId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          wavBase64,
+          audioBase64,
+          wavBase64: audioBase64,
+          filename: file.name,
+          preprocess: true,
+          ...(sessionId ? { sessionId } : {}),
           permissionConfirmed: true,
           sourceType: 'imported',
         }),
@@ -680,7 +832,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         return;
       }
       await onRefreshVoiceState();
-      setStatusNotice('Replaced reference recording and invalidated cached speaker conditioning (conds.pt).');
+      setStatusNotice('Replaced reference audio (preprocessed mono 24 kHz WAV) and invalidated cached speaker conditioning (conds.pt).');
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -690,7 +842,8 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
 
   const handleDeleteCustomVoice = async (voiceId: string) => {
     setErrorNotice('');
-    const resp = await fetch(`/api/voice/custom/${encodeURIComponent(voiceId)}`, {
+    const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+    const resp = await fetch(`/api/voice/custom/${encodeURIComponent(voiceId)}${qs}`, {
       method: 'DELETE',
     });
     const data = await resp.json().catch(() => ({}));
@@ -710,12 +863,12 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
     await fetch(`/api/voice/custom/${encodeURIComponent(voice.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
+      body: JSON.stringify({ ...patch, ...(sessionId ? { sessionId } : {}) }),
     });
     await onRefreshVoiceState();
   };
 
-  const chatterboxReady = Boolean(modelStatus?.chatterboxNano?.installed || modelStatus?.chatterbox_nano?.ready);
+  const chatterboxReady = Boolean(modelStatus?.chatterboxTurbo?.installed || modelStatus?.chatterbox_turbo?.ready);
   const kokoroReady = Boolean(modelStatus?.kokoroOnnx?.installed || modelStatus?.kokoro_onnx?.ready);
 
   return (
@@ -725,7 +878,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         <div>
           <h3 className="text-sm font-bold text-zinc-100">Voice</h3>
           <p className="text-[11px] text-zinc-400">
-            Official Kokoro-82M v1.0 ONNX (11 neural voices in AI Studio Live Preview) + Chatterbox Nano cloning on Windows.
+            Official Kokoro-82M v1.0 ONNX (11 neural voices in Cloud Preview) + Chatterbox-Turbo (350M) offline cloning in windows_app/.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -801,14 +954,14 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         </div>
       )}
 
-      {/* Create Voice Subpanel */}
+      {/* Create Voice (Chatterbox-Turbo 350M) Subpanel */}
       {createOpen && (
         <div className="p-3.5 rounded-xl bg-[#0e0e10] border border-zinc-600 space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <div className="text-xs font-bold text-zinc-100">Create Voice (Chatterbox Nano Cloning)</div>
+              <div className="text-xs font-bold text-zinc-100">Create Voice (Chatterbox-Turbo 350M)</div>
               <div className="text-[11px] text-zinc-400">
-                Requires uncompressed WAV &gt; 5.0 seconds (10–30s clean speech recommended). No raw voice upload to cloud.
+                100% offline MIT-licensed cloning in <span className="font-mono">windows_app/</span> ($0, unlimited). Record or import WAV / MP3 / FLAC / M4A (&gt; 5.0s; 10–30s clean speech recommended).
               </div>
             </div>
             <button
@@ -818,21 +971,90 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
                 setCreateOpen(false);
               }}
               className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
-              aria-label="Close Create Voice"
+              aria-label="Close Create Voice (Chatterbox-Turbo 350M)"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
+          {!chatterboxReady && (
+            <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/40 border border-amber-800/70 text-[11px] text-amber-200">
+              Cloud Preview saves and validates your voice profile &amp; reference audio locally. Real offline neural Chatterbox-Turbo (350M) cloning runs natively inside <span className="font-mono">windows_app/</span> on D:\SongwriterAI\.
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-zinc-300">Voice Name</label>
+              <input
+                type="text"
+                value={newVoiceName}
+                onChange={(e) => setNewVoiceName(e.target.value)}
+                placeholder="e.g., Studio Producer Warm, Nico Natural"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#141417] border border-zinc-700 text-zinc-100 focus:outline-none focus:border-zinc-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-zinc-300">Save Scope</label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setNewVoiceScope('global')}
+                  className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                    newVoiceScope === 'global'
+                      ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                      : 'bg-[#141417] text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                  }`}
+                >
+                  Global (D:\voices)
+                </button>
+                <button
+                  type="button"
+                  disabled={!sessionId}
+                  onClick={() => setNewVoiceScope('session')}
+                  className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer disabled:opacity-40 ${
+                    newVoiceScope === 'session'
+                      ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                      : 'bg-[#141417] text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                  }`}
+                >
+                  Session Only
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div className="space-y-1">
-            <label className="text-[11px] font-semibold text-zinc-300">Voice Name</label>
-            <input
-              type="text"
-              value={newVoiceName}
-              onChange={(e) => setNewVoiceName(e.target.value)}
-              placeholder="e.g., Studio Producer Warm, Nico Natural"
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#141417] border border-zinc-700 text-zinc-100 focus:outline-none focus:border-zinc-500"
-            />
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] font-semibold text-zinc-300">Microphone Input (Auto-prefers Apollo Twin USB)</label>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onRefreshAudioInputs) void onRefreshAudioInputs();
+                  else void listBrowserAudioInputs().then(setLocalAudioInputs).catch(() => {});
+                }}
+                className="text-[10px] text-zinc-400 hover:text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" /> Refresh Mics
+              </button>
+            </div>
+            <select
+              aria-label="Create Voice Microphone Input"
+              value={activeMicId}
+              onChange={(e) => setSelectedMicId(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[#141417] border border-zinc-700 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
+            >
+              {micList.length === 0 ? (
+                <option value="">Default System Microphone (Apollo Twin USB auto-selected on Windows)</option>
+              ) : (
+                micList.map((mic) => (
+                  <option key={mic.deviceId} value={mic.deviceId}>
+                    {mic.label}{mic.isApollo ? ' ★ Preferred' : ''}
+                  </option>
+                ))
+              )}
+            </select>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -862,15 +1084,15 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#202024] hover:bg-zinc-700 border border-zinc-600 text-zinc-100 font-semibold cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 text-zinc-300" />
-              <span>Import WAV</span>
+              <span>Import WAV / MP3 / FLAC / M4A</span>
             </button>
             <input
               ref={importWavRef}
               type="file"
-              accept=".wav,audio/wav"
+              accept=".wav,.mp3,.flac,.m4a,audio/wav,audio/mpeg,audio/flac,audio/mp4,audio/x-m4a"
               className="hidden"
               onChange={(e) => {
-                void handleImportWavFile(e.target.files?.[0] || null);
+                void handleImportAudioFile(e.target.files?.[0] || null);
                 e.target.value = '';
               }}
             />
@@ -890,10 +1112,49 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
             )}
           </div>
 
+          {onLoadSessionAudio && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Import from Session Audio"
+                value={selectedSessionAudioId}
+                onChange={(e) => setSelectedSessionAudioId(e.target.value)}
+                className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-[#141417] border border-zinc-700 text-[11px] text-zinc-100"
+              >
+                <option value="">
+                  {sessionAudioCandidates.length > 0
+                    ? 'Select from Session Audio Files / References...'
+                    : 'No audio files in this session yet'}
+                </option>
+                {sessionAudioCandidates.map((cand) => (
+                  <option key={cand.id} value={cand.id}>
+                    [{cand.folder}] {cand.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!selectedSessionAudioId || preprocessingRef}
+                onClick={() => void handleImportFromSessionAudio(selectedSessionAudioId)}
+                className="px-2.5 py-1.5 rounded-lg bg-[#202024] hover:bg-zinc-700 border border-zinc-600 text-[11px] font-semibold text-zinc-100 disabled:opacity-40 cursor-pointer"
+              >
+                Import from Session
+              </button>
+            </div>
+          )}
+
+          {preprocessingRef && (
+            <div className="text-[11px] text-sky-300">
+              Preprocessing audio: converting to mono 24 kHz WAV, trimming silence, normalizing loudness...
+            </div>
+          )}
+
           {capturedPreviewUrl && (
             <div className="p-2.5 rounded-lg bg-[#141417] border border-zinc-800 space-y-1.5">
-              <div className="text-[11px] text-zinc-300 font-medium">
-                Captured Reference ({capturedSourceType === 'recorded' ? 'Recorded WAV' : 'Imported WAV'}):
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-300 font-medium">
+                <span>
+                  Reference ({capturedSourceType === 'recorded' ? 'Recorded' : capturedSourceType === 'session' ? 'Session Audio' : 'Imported'}): {capturedFilename}
+                </span>
+                {capturedSummary && <span className="text-[10px] font-mono text-emerald-300">{capturedSummary}</span>}
               </div>
               <audio controls src={capturedPreviewUrl} className="w-full h-8" />
             </div>
@@ -922,11 +1183,11 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
             </button>
             <button
               type="button"
-              disabled={creatingVoice}
+              disabled={creatingVoice || preprocessingRef}
               onClick={() => void handleSaveCustomVoice()}
               className="px-3.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-bold cursor-pointer disabled:opacity-50"
             >
-              {creatingVoice ? 'Validating & Saving...' : 'Save Voice'}
+              {creatingVoice ? 'Saving Voice...' : 'Save Voice'}
             </button>
           </div>
         </div>
@@ -938,7 +1199,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
           <div>
             <div className="font-semibold text-zinc-100">Voice</div>
             <div className="text-[11px] text-zinc-400">
-              Select any of the 11 Kokoro-82M voices (active in AI Studio Live Preview) or Windows Chatterbox Nano voices.
+              Select any of the 11 Kokoro-82M voices (active in Cloud Preview) or local Chatterbox-Turbo (350M) voices.
             </div>
           </div>
           <button
@@ -982,7 +1243,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
               </option>
             ))}
           </optgroup>
-          <optgroup label="Chatterbox Nano Built-in (Local Windows Python Backend)">
+          <optgroup label="Chatterbox-Turbo (350M) Built-in (Local Windows Python Backend)">
             {chatterboxVoices.map((bv) => (
               <option key={bv.id} value={bv.id}>
                 {bv.name}
@@ -995,9 +1256,27 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
           type="text"
           value={previewSampleText}
           onChange={(e) => setPreviewSampleText(e.target.value)}
-          placeholder="Sample line to test selected voice..."
+          placeholder="Sample line to test selected voice (supports [laugh], [sigh], [cough], [chuckle] on Chatterbox-Turbo)..."
           className="w-full bg-[#141417] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-200 focus:outline-none"
         />
+
+        {!isKokoroSelected && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+            <span className="text-[10px] text-zinc-400 mr-1">Chatterbox-Turbo tags:</span>
+            {TURBO_NATIVE_PARALINGUISTIC_TAGS.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={() =>
+                  setPreviewSampleText((prev) => (prev.trim() ? `${prev.trim()} ${tag}` : tag))
+                }
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] font-mono text-emerald-300 cursor-pointer"
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Individual Voice Cards with Preview buttons (Section 7) */}
         <div className="space-y-2.5 pt-1">
@@ -1217,7 +1496,7 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
             <div className="text-[11px] text-zinc-400">
               {isKokoroSelected
                 ? 'Applied natively via Kokoro ONNX inference speed tensor.'
-                : 'Applied via pitch-preserving post-processing time-scale DSP on Chatterbox Nano output.'}
+                : 'Applied via pitch-preserving post-processing time-scale DSP on Chatterbox-Turbo (350M) output.'}
             </div>
           </div>
           <span className="font-mono font-semibold text-zinc-100">{settings.speed.toFixed(2)}x</span>
@@ -1234,32 +1513,38 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
         />
       </div>
 
-      {/* 3. PERSONALITY (Grok Behavior Control 3) */}
+      {/* 3. PERSONALITY (Built-in + Unlimited Custom Personalities + Long-Press Delete + Live Unrestricted Editing) */}
       <div className="p-3 rounded-xl bg-[#0e0e10] border border-zinc-800 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div>
             <div className="font-semibold text-zinc-100">Personality</div>
             <div className="text-[11px] text-zinc-400">
-              Shapes how the AI phrases spoken and written replies in this session.
+              Applies live across any selected voice &amp; AI model. Hold any Custom button briefly to reveal &times; and delete it.
             </div>
           </div>
+          {settings.personalityTitle && (
+            <span className="px-2 py-0.5 rounded bg-[#18181b] border border-zinc-700 text-[10px] font-semibold text-zinc-200 shrink-0">
+              Active: {settings.personalityTitle}
+            </span>
+          )}
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          {VOICE_PERSONALITY_PRESETS.map((preset) => {
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {VOICE_PERSONALITY_PRESETS.filter((p) => p.id !== 'custom').map((preset) => {
             const active = settings.personalityPreset === preset.id;
             return (
               <button
                 key={preset.id}
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setDeletePersonalityId(null);
+                  setCustomPersonalityOpen(false);
                   void onUpdateSettings({
                     personalityPreset: preset.id,
-                    personalityInstructions:
-                      preset.id === 'custom'
-                        ? settings.personalityInstructions
-                        : preset.instructions,
-                  })
-                }
+                    personalityTitle: preset.label,
+                    personalityInstructions: preset.instructions,
+                  });
+                }}
                 className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
                   active
                     ? 'bg-zinc-100 text-zinc-950 border-zinc-100 font-semibold'
@@ -1270,25 +1555,190 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
               </button>
             );
           })}
+
+          {(settings.customPersonalities || []).map((cp) => {
+            const active = settings.personalityPreset === cp.id;
+            const showX = deletePersonalityId === cp.id;
+            return (
+              <div key={cp.id} className="relative inline-flex items-center">
+                <button
+                  type="button"
+                  onPointerDown={() => {
+                    personalityLongPressedRef.current = false;
+                    if (personalityHoldTimerRef.current) window.clearTimeout(personalityHoldTimerRef.current);
+                    personalityHoldTimerRef.current = window.setTimeout(() => {
+                      personalityLongPressedRef.current = true;
+                      setDeletePersonalityId(cp.id);
+                    }, 620);
+                  }}
+                  onPointerUp={() => {
+                    if (personalityHoldTimerRef.current) window.clearTimeout(personalityHoldTimerRef.current);
+                  }}
+                  onPointerLeave={() => {
+                    if (personalityHoldTimerRef.current) window.clearTimeout(personalityHoldTimerRef.current);
+                  }}
+                  onPointerCancel={() => {
+                    if (personalityHoldTimerRef.current) window.clearTimeout(personalityHoldTimerRef.current);
+                  }}
+                  onClick={() => {
+                    if (personalityLongPressedRef.current) {
+                      personalityLongPressedRef.current = false;
+                      return;
+                    }
+                    setDeletePersonalityId(null);
+                    setCustomPersonalityOpen(false);
+                    void onUpdateSettings({
+                      personalityPreset: cp.id,
+                      personalityTitle: cp.title,
+                      personalityInstructions: cp.instructions,
+                    });
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none ${
+                    active
+                      ? 'bg-zinc-100 text-zinc-950 border-zinc-100 font-semibold'
+                      : 'bg-[#141417] text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                  }`}
+                >
+                  {cp.title}
+                </button>
+                {showX && (
+                  <button
+                    type="button"
+                    aria-label={`Delete personality ${cp.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const nextCustom = (settings.customPersonalities || []).filter((x) => x.id !== cp.id);
+                      setDeletePersonalityId(null);
+                      const fallback = VOICE_PERSONALITY_PRESETS[0];
+                      void onUpdateSettings(
+                        settings.personalityPreset === cp.id
+                          ? {
+                              customPersonalities: nextCustom,
+                              personalityPreset: fallback.id,
+                              personalityTitle: fallback.label,
+                              personalityInstructions: fallback.instructions,
+                            }
+                          : { customPersonalities: nextCustom }
+                      );
+                    }}
+                    className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-red-600 hover:bg-red-500 text-white border border-zinc-950 flex items-center justify-center text-[10px] leading-none cursor-pointer z-10"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => {
+              setDeletePersonalityId(null);
+              setCustomPersonalityOpen((v) => !v);
+            }}
+            className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer inline-flex items-center gap-1 ${
+              customPersonalityOpen
+                ? 'bg-zinc-200 text-zinc-950 border-zinc-200 font-semibold'
+                : 'bg-[#141417] text-zinc-200 border-zinc-600 hover:border-zinc-400'
+            }`}
+          >
+            <Plus className="w-3 h-3" />
+            <span>Custom</span>
+          </button>
         </div>
+
+        {customPersonalityOpen && (
+          <div className="p-2.5 rounded-lg bg-[#141417] border border-zinc-700 space-y-2">
+            <div className="text-[11px] font-semibold text-zinc-200">
+              Create Custom Personality (Unlimited &amp; Unrestricted)
+            </div>
+            <input
+              type="text"
+              value={newPersonalityTitle}
+              onChange={(e) => setNewPersonalityTitle(e.target.value)}
+              placeholder="Title (e.g., Lover, Friend, Teacher, Superhero, Batman, Reporter, Naughty, Girlfriend...)"
+              aria-label="Custom Personality Title"
+              className="w-full bg-[#0e0e10] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
+            />
+            <textarea
+              rows={3}
+              value={newPersonalityBody}
+              onChange={(e) => setNewPersonalityBody(e.target.value)}
+              placeholder="Detailed Personality instructions (unrestricted — how this voice thinks, talks, acts, flirts, teaches, narrates, or responds)..."
+              aria-label="Custom Personality Instructions"
+              className="w-full bg-[#0e0e10] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCustomPersonalityOpen(false)}
+                className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!newPersonalityTitle.trim()}
+                onClick={() => {
+                  const cleanTitle = newPersonalityTitle.trim();
+                  if (!cleanTitle) return;
+                  const newItem = {
+                    id: `cp_${cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 32) || 'custom'}_${Date.now().toString(36)}`,
+                    title: cleanTitle,
+                    instructions: newPersonalityBody,
+                    createdAt: new Date().toISOString(),
+                  };
+                  const nextList = [...(settings.customPersonalities || []), newItem];
+                  void onUpdateSettings({
+                    customPersonalities: nextList,
+                    personalityPreset: newItem.id,
+                    personalityTitle: newItem.title,
+                    personalityInstructions: newItem.instructions,
+                  });
+                  setNewPersonalityTitle('');
+                  setNewPersonalityBody('');
+                  setCustomPersonalityOpen(false);
+                }}
+                className="px-3 py-1 rounded bg-zinc-100 hover:bg-white disabled:opacity-40 text-zinc-950 text-[11px] font-semibold cursor-pointer"
+              >
+                Create Personality
+              </button>
+            </div>
+          </div>
+        )}
+
         <textarea
-          rows={2}
+          rows={3}
           value={settings.personalityInstructions}
-          onChange={(e) =>
+          onChange={(e) => {
+            const val = e.target.value;
+            const customList = settings.customPersonalities || [];
+            const activeCustomIdx = customList.findIndex((p) => p.id === settings.personalityPreset);
+            if (activeCustomIdx >= 0) {
+              const updatedList = customList.map((p, idx) =>
+                idx === activeCustomIdx ? { ...p, instructions: val, updatedAt: new Date().toISOString() } : p
+              );
+              void onUpdateSettings({
+                customPersonalities: updatedList,
+                personalityInstructions: val,
+              });
+              return;
+            }
+            const matchedBuiltin = VOICE_PERSONALITY_PRESETS.find((p) => p.id === settings.personalityPreset);
+            const matchesBuiltin = matchedBuiltin && matchedBuiltin.id !== 'custom' && val === matchedBuiltin.instructions;
             void onUpdateSettings({
-              personalityPreset:
-                e.target.value === activePersonalityPresetObj.instructions
-                  ? settings.personalityPreset
-                  : 'custom',
-              personalityInstructions: e.target.value,
-            })
-          }
-          placeholder="Custom speaking tone & personality instructions..."
+              personalityPreset: matchesBuiltin ? matchedBuiltin!.id : 'custom',
+              personalityTitle: matchesBuiltin ? matchedBuiltin!.label : (settings.personalityTitle || 'Custom'),
+              personalityInstructions: val,
+            });
+          }}
+          placeholder="Detailed personality & speaking instructions (editable live anytime with zero limits)..."
+          aria-label="Detailed Personality Instructions"
           className="w-full bg-[#141417] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
         />
       </div>
 
-      {/* 4. DICTATION REFINEMENT (Grok Behavior Control 4) */}
+      {/* 4. DICTATION REFINEMENT */}
       <div className="p-3 rounded-xl bg-[#0e0e10] border border-zinc-800 flex items-center justify-between gap-3">
         <div>
           <div className="font-semibold text-zinc-100">Dictation Refinement</div>
@@ -1402,30 +1852,175 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
               className="w-full accent-zinc-200 cursor-pointer"
             />
             <div className="text-[11px] text-zinc-400">
-              Automatically performs laughs, chuckles, sighs, gasps, hmm, throat clears, coughs, and all {PARALINGUISTIC_TAGS.length} built-in + custom cues realistically across every voice and engine (never spoken as words). Set 0% to turn completely off.
+              Click any cue to de-activate/re-activate it for this session. Long-click any cue to reveal &times; and delete it. Use Custom at the top to add unrestricted tones, emotions, or characters.
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-1">
-            {PARALINGUISTIC_TAGS.slice(0, 18).map((tag) => (
-              <span
-                key={tag}
-                className="px-1.5 py-0.5 rounded bg-[#141417] border border-zinc-800 text-[10px] font-mono text-zinc-400"
-              >
-                {tag}
-              </span>
-            ))}
-            {PARALINGUISTIC_TAGS.length > 18 && (
-              <span className="px-1.5 py-0.5 rounded bg-[#141417] border border-zinc-800 text-[10px] font-mono text-zinc-500">
-                +{PARALINGUISTIC_TAGS.length - 18} more auto
+          {/* Custom button at the VERY TOP of Expressive Paralinguistic Cues */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteCueKey(null);
+                setCustomCueOpen((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                customCueOpen
+                  ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                  : 'bg-[#141417] text-zinc-200 border-zinc-600 hover:border-zinc-400'
+              }`}
+            >
+              <Plus className="w-3 h-3" />
+              <span>Custom</span>
+            </button>
+            {sessionDisabledCues.length > 0 && (
+              <span className="text-[10px] text-zinc-400">
+                {sessionDisabledCues.length} paused this session
               </span>
             )}
           </div>
 
-          <CustomParalinguisticCuesEditor
-            customCues={settings.customParalinguisticCues || []}
-            onChange={(next) => void onUpdateSettings({ customParalinguisticCues: next })}
-          />
+          {customCueOpen && (
+            <CustomParalinguisticCuesEditor
+              customCues={settings.customParalinguisticCues || []}
+              onChange={(next, addedKey) => {
+                const nextDeleted = addedKey
+                  ? (settings.deletedParalinguisticCues || []).filter((d) => d !== addedKey)
+                  : settings.deletedParalinguisticCues || [];
+                void onUpdateSettings({
+                  customParalinguisticCues: next,
+                  deletedParalinguisticCues: nextDeleted,
+                });
+                setCustomCueOpen(false);
+              }}
+              onCancel={() => setCustomCueOpen(false)}
+            />
+          )}
+
+          {(() => {
+            const deletedSet = new Set(
+              (settings.deletedParalinguisticCues || []).map((t) => normalizeCueTagKey(t))
+            );
+            const disabledSet = new Set(sessionDisabledCues.map((t) => normalizeCueTagKey(t)));
+            const customItems = (settings.customParalinguisticCues || [])
+              .filter((cc) => !deletedSet.has(normalizeCueTagKey(cc.tag)))
+              .map((cc) => ({
+                key: normalizeCueTagKey(cc.tag),
+                tag: cc.tag,
+                title: cc.description || `Custom cue (${cc.style})`,
+                isCustom: true as const,
+                customId: cc.id,
+              }));
+            const builtinItems = PARALINGUISTIC_TAGS.filter(
+              (tag) =>
+                !deletedSet.has(normalizeCueTagKey(tag)) &&
+                !customItems.some((ci) => ci.key === normalizeCueTagKey(tag))
+            ).map((tag) => ({
+              key: normalizeCueTagKey(tag),
+              tag,
+              title: 'Click to toggle for this session • Hold to delete',
+              isCustom: false as const,
+              customId: '',
+            }));
+            const allItems = [...customItems, ...builtinItems];
+            const visibleItems = showAllCues ? allItems : allItems.slice(0, 18);
+            const hiddenCount = Math.max(0, allItems.length - visibleItems.length);
+
+            return (
+              <div className="flex flex-wrap gap-1.5 items-center">
+                {visibleItems.map((item) => {
+                  const isSessionDisabled = disabledSet.has(item.key);
+                  const showX = deleteCueKey === item.key;
+                  return (
+                    <div key={item.key} className="relative inline-flex items-center">
+                      <button
+                        type="button"
+                        onPointerDown={() => {
+                          cueLongPressedRef.current = false;
+                          if (cueHoldTimerRef.current) window.clearTimeout(cueHoldTimerRef.current);
+                          cueHoldTimerRef.current = window.setTimeout(() => {
+                            cueLongPressedRef.current = true;
+                            setDeleteCueKey(item.key);
+                          }, 620);
+                        }}
+                        onPointerUp={() => {
+                          if (cueHoldTimerRef.current) window.clearTimeout(cueHoldTimerRef.current);
+                        }}
+                        onPointerLeave={() => {
+                          if (cueHoldTimerRef.current) window.clearTimeout(cueHoldTimerRef.current);
+                        }}
+                        onPointerCancel={() => {
+                          if (cueHoldTimerRef.current) window.clearTimeout(cueHoldTimerRef.current);
+                        }}
+                        onClick={() => {
+                          if (cueLongPressedRef.current) {
+                            cueLongPressedRef.current = false;
+                            return;
+                          }
+                          setDeleteCueKey(null);
+                          onToggleSessionCue?.(item.tag);
+                        }}
+                        aria-pressed={!isSessionDisabled}
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer select-none transition-colors ${
+                          isSessionDisabled
+                            ? 'bg-[#0b0b0d] border-zinc-800 text-zinc-600 line-through opacity-55'
+                            : item.isCustom
+                              ? 'bg-[#202024] border-zinc-500 text-zinc-100 font-semibold hover:border-zinc-300'
+                              : 'bg-[#141417] border-zinc-700 text-zinc-300 hover:border-zinc-500'
+                        }`}
+                      >
+                        {item.tag}
+                      </button>
+                      {showX && (
+                        <button
+                          type="button"
+                          aria-label={`Delete cue ${item.tag}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteCueKey(null);
+                            if (item.isCustom) {
+                              void onUpdateSettings({
+                                customParalinguisticCues: (settings.customParalinguisticCues || []).filter(
+                                  (c) => normalizeCueTagKey(c.tag) !== item.key
+                                ),
+                              });
+                            } else {
+                              void onUpdateSettings({
+                                deletedParalinguisticCues: Array.from(
+                                  new Set([...(settings.deletedParalinguisticCues || []), item.key])
+                                ),
+                              });
+                            }
+                          }}
+                          className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-red-600 hover:bg-red-500 text-white border border-zinc-950 flex items-center justify-center text-[9px] leading-none cursor-pointer z-10"
+                        >
+                          <X className="w-2 h-2" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {hiddenCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllCues(true)}
+                    className="px-2 py-0.5 rounded bg-[#18181b] hover:bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-300 cursor-pointer"
+                  >
+                    +{hiddenCount} more auto
+                  </button>
+                )}
+                {showAllCues && allItems.length > 18 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllCues(false)}
+                    className="px-2 py-0.5 rounded bg-[#18181b] hover:bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400 cursor-pointer"
+                  >
+                    Show fewer
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -1489,8 +2084,11 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
                           className="w-full px-2 py-0.5 rounded bg-[#0e0e10] border border-zinc-600 text-xs text-zinc-100 focus:outline-none"
                         />
                       ) : (
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-semibold text-zinc-100 truncate">{cv.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[9px] uppercase tracking-wide text-zinc-300">
+                            {cv.scope === 'session' ? 'Session' : 'Global'}
+                          </span>
                           <span className="text-[10px] font-mono text-zinc-400">
                             {cv.validation?.durationSec?.toFixed(1) || '?'}s • {cv.validation?.qualityTier || 'ready'}
                           </span>
@@ -1632,10 +2230,10 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
               }
               className="w-full bg-[#141417] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100"
             >
-              <option value="auto">Auto (Kokoro Q8 in Live Preview / Chatterbox Nano primary on Windows)</option>
+              <option value="auto">Auto (Kokoro Q8 in Cloud Preview / Chatterbox-Turbo 350M on Windows)</option>
               <option value="kokoro_q8">Kokoro 82M Q8 ONNX (92.4 MB Fast Built-in)</option>
               <option value="kokoro_fp32">Kokoro 82M FP32 ONNX (325.5 MB Eval)</option>
-              <option value="chatterbox_nano">Chatterbox Nano (Windows CPU Primary)</option>
+              <option value="chatterbox_turbo">Chatterbox-Turbo (350M) (Windows Local Primary)</option>
             </select>
           </div>
           <div className="space-y-1">
@@ -1666,11 +2264,11 @@ export const AiVoiceBehaviorSection: React.FC<AiVoiceBehaviorSectionProps> = ({
             </span>
             <span>•</span>
             <span className={chatterboxReady ? 'text-emerald-300' : 'text-zinc-400'}>
-              Chatterbox Nano ({chatterboxReady ? 'staged ready on D:' : 'Windows Python backend required'})
+              Chatterbox-Turbo (350M) ({chatterboxReady ? 'staged ready on D:' : 'runs locally in windows_app/'})
             </span>
           </div>
           <div className="text-zinc-500">
-            In AI Studio Live Preview, Kokoro-82M v1.0 ONNX synthesizes all 11 voices via real neural inference (Browser WASM / Server ONNX). Final Windows packaging bundles all weights locally on D:\ with zero internet access.
+            In Cloud Preview, Kokoro-82M v1.0 ONNX synthesizes all 11 built-in voices via real neural inference. Real offline Chatterbox-Turbo (350M) voice cloning runs locally in <span className="font-mono">windows_app/</span> on D:\SongwriterAI\ with GTX 1060 3GB VRAM guard &amp; automatic CPU fallback.
           </div>
         </div>
       </div>
@@ -1698,11 +2296,13 @@ interface CustomCueItem {
 
 const CustomParalinguisticCuesEditor: React.FC<{
   customCues: CustomCueItem[];
-  onChange: (next: CustomCueItem[]) => void;
-}> = ({ customCues, onChange }) => {
+  onChange: (next: CustomCueItem[], addedKey?: string) => void;
+  onCancel?: () => void;
+}> = ({ customCues, onChange, onCancel }) => {
   const [tagInput, setTagInput] = useState('');
-  const [styleInput, setStyleInput] = useState<ParalinguisticAcousticStyle>('chuckle');
+  const [styleInput, setStyleInput] = useState<ParalinguisticAcousticStyle>('tone_directive');
   const [triggersInput, setTriggersInput] = useState('');
+  const [descInput, setDescInput] = useState('');
 
   const handleAdd = () => {
     const key = normalizeCueTagKey(tagInput);
@@ -1712,43 +2312,33 @@ const CustomParalinguisticCuesEditor: React.FC<{
       .split(',')
       .map((t) => t.trim().toLowerCase())
       .filter(Boolean)
-      .slice(0, 12);
-    const id = `custom_${key.replace(/[^a-z0-9]+/g, '_')}`;
+      .slice(0, 20);
+    const desc = descInput.trim();
+    const id = `custom_${key.replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString(36)}`;
     const filtered = customCues.filter((c) => normalizeCueTagKey(c.tag) !== key);
-    onChange([...filtered, { id, tag: formatted, style: styleInput, triggers }].slice(0, 40));
+    onChange(
+      [
+        ...filtered,
+        {
+          id,
+          tag: formatted,
+          style: styleInput,
+          triggers,
+          ...(desc ? { description: desc } : {}),
+        },
+      ],
+      key
+    );
     setTagInput('');
     setTriggersInput('');
+    setDescInput('');
   };
 
   return (
-    <div className="pt-2 border-t border-zinc-800/70 space-y-2">
-      <div className="text-[11px] font-semibold text-zinc-300">
-        Custom Paralinguistic Cues ({customCues.length})
+    <div className="p-2.5 rounded-lg bg-[#141417] border border-zinc-700 space-y-2">
+      <div className="text-[11px] font-semibold text-zinc-200">
+        Create Custom Paralinguistic Cue (Unrestricted)
       </div>
-      {customCues.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {customCues.map((cue) => (
-            <span
-              key={cue.id}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141417] border border-zinc-700 text-[10px] text-zinc-200"
-            >
-              <span className="font-mono">{cue.tag}</span>
-              <span className="text-zinc-500">({cue.style})</span>
-              {cue.triggers.length > 0 && (
-                <span className="text-zinc-400">[{cue.triggers.slice(0, 3).join(', ')}]</span>
-              )}
-              <button
-                type="button"
-                aria-label={`Remove custom cue ${cue.tag}`}
-                onClick={() => onChange(customCues.filter((c) => c.id !== cue.id))}
-                className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
-              >
-                <X className="w-2.5 h-2.5" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
         <input
           type="text"
@@ -1760,15 +2350,15 @@ const CustomParalinguisticCuesEditor: React.FC<{
               handleAdd();
             }
           }}
-          placeholder="[woo] or cue name"
+          placeholder="Cue / style / mood / character (e.g., [intimate], [flirty], [batman]...)"
           aria-label="Custom paralinguistic cue tag"
-          className="sm:col-span-3 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+          className="sm:col-span-7 bg-[#0e0e10] border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
         />
         <select
           value={styleInput}
           onChange={(e) => setStyleInput(e.target.value as ParalinguisticAcousticStyle)}
           aria-label="Custom paralinguistic sound style"
-          className="sm:col-span-3 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+          className="sm:col-span-5 bg-[#0e0e10] border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
         >
           {PARALINGUISTIC_ACOUSTIC_STYLE_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
@@ -1776,6 +2366,16 @@ const CustomParalinguisticCuesEditor: React.FC<{
             </option>
           ))}
         </select>
+      </div>
+      <input
+        type="text"
+        value={descInput}
+        onChange={(e) => setDescInput(e.target.value)}
+        placeholder="How the AI should perform this cue (unrestricted — any creative emotion, role, or tone)..."
+        aria-label="Custom cue description"
+        className="w-full bg-[#0e0e10] border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
+      />
+      <div className="flex items-center gap-1.5 flex-wrap">
         <input
           type="text"
           value={triggersInput}
@@ -1786,18 +2386,27 @@ const CustomParalinguisticCuesEditor: React.FC<{
               handleAdd();
             }
           }}
-          placeholder="Triggers: comma, separated"
+          placeholder="Optional auto-triggers: comma, separated"
           aria-label="Custom cue trigger keywords"
-          className="sm:col-span-4 bg-[#141417] border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-zinc-600"
+          className="flex-1 min-w-[140px] bg-[#0e0e10] border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
         />
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] cursor-pointer"
+          >
+            Cancel
+          </button>
+        )}
         <button
           type="button"
           onClick={handleAdd}
           disabled={!normalizeCueTagKey(tagInput)}
-          className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-zinc-200 hover:bg-white disabled:opacity-40 text-zinc-950 text-[11px] font-semibold cursor-pointer"
+          className="inline-flex items-center justify-center gap-1 px-3 py-1 rounded bg-zinc-100 hover:bg-white disabled:opacity-40 text-zinc-950 text-[11px] font-semibold cursor-pointer"
         >
           <Plus className="w-3 h-3" />
-          <span>Add</span>
+          <span>Add Cue</span>
         </button>
       </div>
     </div>

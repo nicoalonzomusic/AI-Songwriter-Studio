@@ -9,10 +9,13 @@
     expressiveness: 0.8,
     paralinguisticRate: 45,
     customParalinguisticCues: [],
+    deletedParalinguisticCues: [],
     volume: 1.0,
     personalityPreset: "natural",
+    personalityTitle: "Natural",
     personalityInstructions:
       "Respond naturally, warmly, and clearly like a knowledgeable studio collaborator.",
+    customPersonalities: [],
     dictationRefinement: true,
     autoSpeakReplies: false,
     cpuThreads: 6,
@@ -52,6 +55,10 @@
     "[mhm]", "[clear throat]", "[cough]", "[sniff]", "[snort]", "[yawn]",
     "[groan]", "[scoff]", "[whisper]", "[pause]", "[long pause]", "[shush]",
     "[smack]", "[tsks]", "[hum]", "[pant]", "[sob]", "[whoa]", "[cheer]", "[phew]",
+    "[intimate]", "[flirty]", "[tease]", "[breathy]", "[naughty]", "[sweet]",
+    "[gentle]", "[happy]", "[optimistic]", "[playful]", "[silly]", "[roasting]",
+    "[sarcastic]", "[angry]", "[heroic voice]", "[villain grin]", "[narrator tone]",
+    "[news anchor]", "[fantasy bard]",
   ];
 
   const FALLBACK_KOKORO_VOICES = [
@@ -104,7 +111,7 @@
     previewLibItem: null,
     lastImagePromptMode: false,
 
-    // Grok Behavior Voice + Chatterbox Nano / Kokoro 82M state
+    // Grok Behavior Voice + Chatterbox-Turbo (350M) / Kokoro 82M state
     voiceState: null,
     voiceSettings: { ...DEFAULT_VOICE_SETTINGS },
     speakingActive: false,
@@ -124,14 +131,51 @@
     recVoiceStartTs: 0,
     recVoiceActive: false,
     capturedWavBlob: null,
+    capturedWavFilename: "reference.wav",
     capturedWavUrl: "",
     capturedSourceType: "recorded",
     renamingVoiceId: null,
     confirmDeleteVoiceId: null,
     replacingVoiceId: null,
+    sessionDisabledCues: [],
+    showAllCues: false,
+    customPersonalityOpen: false,
+    customCueOpen: false,
+    deletePersonalityId: null,
+    deleteCueKey: null,
   };
 
   let voiceSettingsSaveTimer = null;
+
+  function normCueKey(raw) {
+    return String(raw || "").trim().replace(/^\[+|\]+$/g, "").replace(/\s+/g, " ").toLowerCase();
+  }
+
+  function wireLongPressAndClick(btnEl, { onClick, onLongPress }) {
+    let holdTimer = 0;
+    let longPressed = false;
+    btnEl.addEventListener("pointerdown", () => {
+      longPressed = false;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        longPressed = true;
+        onLongPress();
+      }, 620);
+    });
+    const cancelTimer = () => clearTimeout(holdTimer);
+    btnEl.addEventListener("pointerup", cancelTimer);
+    btnEl.addEventListener("pointerleave", cancelTimer);
+    btnEl.addEventListener("pointercancel", cancelTimer);
+    btnEl.addEventListener("click", (ev) => {
+      if (longPressed) {
+        longPressed = false;
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      onClick(ev);
+    });
+  }
 
   function el(id) {
     return document.getElementById(id);
@@ -352,8 +396,14 @@
             enginePreference: effective.enginePreference,
             speed: effective.speed,
             expressiveness: effective.expressiveness,
+            paralinguisticRate: opts.isPreview ? 0 : (effective.paralinguisticRate ?? 45),
+            customParalinguisticCues: effective.customParalinguisticCues || [],
+            disabledParalinguisticCues: aiState.sessionDisabledCues || [],
+            deletedParalinguisticCues: effective.deletedParalinguisticCues || [],
+            isPreview: Boolean(opts.isPreview),
             volume: effective.volume,
             cpuThreads: effective.cpuThreads,
+            ...(getActiveSessionId() ? { sessionId: getActiveSessionId() } : {}),
           }),
         });
         const data = await resp.json().catch(() => ({}));
@@ -929,7 +979,9 @@
 
   async function refreshVoiceState() {
     try {
-      const data = await apiJson("/api/voice/state");
+      const sid = getActiveSessionId();
+      const qs = sid ? `?sessionId=${encodeURIComponent(sid)}` : "";
+      const data = await apiJson(`/api/voice/state${qs}`);
       aiState.voiceState = data;
       if (data.settings && typeof data.settings === "object") {
         aiState.voiceSettings = { ...DEFAULT_VOICE_SETTINGS, ...data.settings };
@@ -944,10 +996,11 @@
     clearTimeout(voiceSettingsSaveTimer);
     voiceSettingsSaveTimer = setTimeout(async () => {
       try {
+        const sid = getActiveSessionId();
         const res = await apiJson("/api/voice/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(aiState.voiceSettings),
+          body: JSON.stringify({ ...aiState.voiceSettings, ...(sid ? { sessionId: sid } : {}) }),
         });
         aiState.voiceState = res;
         if (res.settings) {
@@ -974,7 +1027,7 @@
     const customVoices = Array.isArray(state.customVoices) ? state.customVoices : [];
     const cbVoices = Array.isArray(state.chatterboxVoices) && state.chatterboxVoices.length
       ? state.chatterboxVoices
-      : [{ id: "chatterbox_default", name: "Chatterbox Nano Built-in Default (Neutral Natural)" }];
+      : [{ id: "chatterbox_default", name: "Turbo Studio Voice (Chatterbox-Turbo 350M)" }];
     const kokoroVoices = Array.isArray(state.kokoroVoices) && state.kokoroVoices.length
       ? state.kokoroVoices
       : FALLBACK_KOKORO_VOICES;
@@ -989,7 +1042,8 @@
           const opt = document.createElement("option");
           opt.value = cv.id;
           const dur = cv.validation?.durationSec ? `${cv.validation.durationSec.toFixed(1)}s` : "?";
-          opt.textContent = `${cv.name} — Custom (${dur}, ${cv.validation?.qualityTier || "ready"})`;
+          const sc = cv.scope === "session" ? "Session" : "Global";
+          opt.textContent = `${cv.name} — Custom [${sc}] (${dur}, ${cv.validation?.qualityTier || "ready"})`;
           if (cv.id === cfg.voiceId) opt.selected = true;
           ogC.appendChild(opt);
         });
@@ -997,7 +1051,7 @@
       }
 
       const ogCb = document.createElement("optgroup");
-      ogCb.label = "Chatterbox Nano Built-in (Primary Personalized Engine)";
+      ogCb.label = "Chatterbox-Turbo (350M) Built-in (Primary Local Engine)";
       cbVoices.forEach((bv) => {
         const opt = document.createElement("option");
         opt.value = bv.id;
@@ -1028,25 +1082,115 @@
     if (el("voiceSpeedEngineNote")) {
       el("voiceSpeedEngineNote").textContent = isKokoro
         ? "Applied natively via Kokoro ONNX inference speed tensor."
-        : "Applied via pitch-preserving time-scale DSP on Chatterbox Nano output.";
+        : "Applied via pitch-preserving time-scale DSP on Chatterbox-Turbo (350M) output.";
+    }
+    const chipWrap = el("turboPreviewTagChips");
+    if (chipWrap) {
+      chipWrap.innerHTML = "";
+      if (!isKokoro) {
+        ["[laugh]", "[sigh]", "[cough]", "[chuckle]", "[gasp]", "[clear throat]", "[groan]", "[sniff]", "[shush]"].forEach((tag) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ai-voice-tag-btn";
+          btn.textContent = tag;
+          btn.addEventListener("click", () => {
+            const inp = el("inputVoicePreviewText");
+            if (inp) inp.value = `${inp.value.trim()} ${tag}`.trim();
+          });
+          chipWrap.appendChild(btn);
+        });
+      }
     }
 
     const presetsWrap = el("voicePersonalityPresets");
     if (presetsWrap) {
       presetsWrap.innerHTML = "";
-      VOICE_PERSONALITY_PRESETS.forEach((p) => {
+      VOICE_PERSONALITY_PRESETS.filter((p) => p.id !== "custom").forEach((p) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `ai-voice-preset-btn${cfg.personalityPreset === p.id ? " active" : ""}`;
         btn.textContent = p.label;
         btn.addEventListener("click", () => {
+          aiState.deletePersonalityId = null;
+          aiState.customPersonalityOpen = false;
           scheduleSaveVoiceSettings({
             personalityPreset: p.id,
-            personalityInstructions: p.id === "custom" ? cfg.personalityInstructions : p.instructions,
+            personalityTitle: p.label,
+            personalityInstructions: p.instructions,
           });
         });
         presetsWrap.appendChild(btn);
       });
+
+      const customPersonalities = Array.isArray(cfg.customPersonalities) ? cfg.customPersonalities : [];
+      customPersonalities.forEach((cp) => {
+        const wrap = document.createElement("span");
+        wrap.className = "ai-voice-badge-wrap";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `ai-voice-preset-btn${cfg.personalityPreset === cp.id ? " active" : ""}`;
+        btn.textContent = cp.title;
+        wireLongPressAndClick(btn, {
+          onClick: () => {
+            aiState.deletePersonalityId = null;
+            aiState.customPersonalityOpen = false;
+            scheduleSaveVoiceSettings({
+              personalityPreset: cp.id,
+              personalityTitle: cp.title,
+              personalityInstructions: cp.instructions || "",
+            });
+          },
+          onLongPress: () => {
+            aiState.deletePersonalityId = cp.id;
+            renderVoiceSettingsPanel();
+          },
+        });
+        wrap.appendChild(btn);
+
+        if (aiState.deletePersonalityId === cp.id) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "ai-voice-del-x";
+          delBtn.textContent = "×";
+          delBtn.setAttribute("aria-label", `Delete personality ${cp.title}`);
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const nextList = customPersonalities.filter((x) => x.id !== cp.id);
+            aiState.deletePersonalityId = null;
+            if (cfg.personalityPreset === cp.id) {
+              const fb = VOICE_PERSONALITY_PRESETS[0];
+              scheduleSaveVoiceSettings({
+                customPersonalities: nextList,
+                personalityPreset: fb.id,
+                personalityTitle: fb.label,
+                personalityInstructions: fb.instructions,
+              });
+            } else {
+              scheduleSaveVoiceSettings({ customPersonalities: nextList });
+            }
+          });
+          wrap.appendChild(delBtn);
+        }
+        presetsWrap.appendChild(wrap);
+      });
+
+      const customToggleBtn = document.createElement("button");
+      customToggleBtn.type = "button";
+      customToggleBtn.className = `ai-voice-preset-btn${aiState.customPersonalityOpen ? " active" : ""}`;
+      customToggleBtn.textContent = "+ Custom";
+      customToggleBtn.addEventListener("click", () => {
+        aiState.deletePersonalityId = null;
+        aiState.customPersonalityOpen = !aiState.customPersonalityOpen;
+        renderVoiceSettingsPanel();
+      });
+      presetsWrap.appendChild(customToggleBtn);
+    }
+
+    el("voicePersonalityCreator")?.classList.toggle("hidden", !aiState.customPersonalityOpen);
+    el("voiceCustomCueCreator")?.classList.toggle("hidden", !aiState.customCueOpen);
+    const cueTopBtn = el("btnToggleCustomCueCreator");
+    if (cueTopBtn) {
+      cueTopBtn.className = `btn btn-compact ${aiState.customCueOpen ? "btn-primary" : "btn-secondary"}`;
     }
 
     const persInput = el("inputVoicePersonality");
@@ -1079,31 +1223,97 @@
       el("valParalinguisticRate").textContent = paraRate === 0 ? "0% (Off)" : `${paraRate}%`;
     }
 
+    const deletedSet = new Set((cfg.deletedParalinguisticCues || []).map(normCueKey));
+    const disabledSet = new Set((aiState.sessionDisabledCues || []).map(normCueKey));
+
     const customList = el("customParalinguisticList");
-    if (customList) {
-      customList.innerHTML = "";
-      const items = Array.isArray(cfg.customParalinguisticCues) ? cfg.customParalinguisticCues : [];
-      items.forEach((cc) => {
-        const chip = document.createElement("span");
-        chip.className = "ai-voice-tag-btn";
-        chip.textContent = `${cc.tag} (${cc.style}) ×`;
-        chip.addEventListener("click", () => {
-          const next = items.filter((x) => x.id !== cc.id);
-          scheduleSaveVoiceSettings({ customParalinguisticCues: next });
-          renderVoiceSettingsUI(state);
-        });
-        customList.appendChild(chip);
-      });
-    }
+    if (customList) customList.innerHTML = "";
+
+    const customItems = (Array.isArray(cfg.customParalinguisticCues) ? cfg.customParalinguisticCues : [])
+      .filter((cc) => !deletedSet.has(normCueKey(cc.tag)))
+      .map((cc) => ({ key: normCueKey(cc.tag), tag: cc.tag, isCustom: true }));
+    const builtinItems = PARALINGUISTIC_TAGS
+      .filter((t) => !deletedSet.has(normCueKey(t)) && !customItems.some((c) => c.key === normCueKey(t)))
+      .map((t) => ({ key: normCueKey(t), tag: t, isCustom: false }));
+    const allCueItems = [...customItems, ...builtinItems];
+    const visibleCueItems = aiState.showAllCues ? allCueItems : allCueItems.slice(0, 18);
+    const hiddenCueCount = Math.max(0, allCueItems.length - visibleCueItems.length);
 
     const tagsWrap = el("voiceParalinguisticTags");
-    if (tagsWrap && tagsWrap.childElementCount === 0) {
-      PARALINGUISTIC_TAGS.slice(0, 18).forEach((tag) => {
-        const s = document.createElement("span");
-        s.className = "ai-voice-tag-btn";
-        s.textContent = tag;
-        tagsWrap.appendChild(s);
+    if (tagsWrap) {
+      tagsWrap.innerHTML = "";
+      visibleCueItems.forEach((item) => {
+        const isDisabled = disabledSet.has(item.key);
+        const wrap = document.createElement("span");
+        wrap.className = "ai-voice-badge-wrap";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `ai-voice-tag-btn${isDisabled ? " is-disabled" : item.isCustom ? " is-custom-active" : ""}`;
+        btn.textContent = item.tag;
+        btn.setAttribute("aria-pressed", isDisabled ? "false" : "true");
+        wireLongPressAndClick(btn, {
+          onClick: () => {
+            aiState.deleteCueKey = null;
+            if (disabledSet.has(item.key)) {
+              aiState.sessionDisabledCues = aiState.sessionDisabledCues.filter((k) => k !== item.key);
+            } else {
+              aiState.sessionDisabledCues = [...aiState.sessionDisabledCues, item.key];
+            }
+            renderVoiceSettingsPanel();
+          },
+          onLongPress: () => {
+            aiState.deleteCueKey = item.key;
+            renderVoiceSettingsPanel();
+          },
+        });
+        wrap.appendChild(btn);
+
+        if (aiState.deleteCueKey === item.key) {
+          const xBtn = document.createElement("button");
+          xBtn.type = "button";
+          xBtn.className = "ai-voice-del-x";
+          xBtn.textContent = "×";
+          xBtn.setAttribute("aria-label", `Delete cue ${item.tag}`);
+          xBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            aiState.deleteCueKey = null;
+            if (item.isCustom) {
+              const nextCustom = (cfg.customParalinguisticCues || []).filter(
+                (c) => normCueKey(c.tag) !== item.key
+              );
+              scheduleSaveVoiceSettings({ customParalinguisticCues: nextCustom });
+            } else {
+              const nextDel = Array.from(new Set([...(cfg.deletedParalinguisticCues || []), item.key]));
+              scheduleSaveVoiceSettings({ deletedParalinguisticCues: nextDel });
+            }
+          });
+          wrap.appendChild(xBtn);
+        }
+        tagsWrap.appendChild(wrap);
       });
+
+      if (hiddenCueCount > 0) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "ai-voice-tag-btn";
+        moreBtn.textContent = `+${hiddenCueCount} more auto`;
+        moreBtn.addEventListener("click", () => {
+          aiState.showAllCues = true;
+          renderVoiceSettingsPanel();
+        });
+        tagsWrap.appendChild(moreBtn);
+      } else if (aiState.showAllCues && allCueItems.length > 18) {
+        const lessBtn = document.createElement("button");
+        lessBtn.type = "button";
+        lessBtn.className = "ai-voice-tag-btn";
+        lessBtn.textContent = "Show fewer";
+        lessBtn.addEventListener("click", () => {
+          aiState.showAllCues = false;
+          renderVoiceSettingsPanel();
+        });
+        tagsWrap.appendChild(lessBtn);
+      }
     }
 
     if (el("selectVoiceEnginePref")) el("selectVoiceEnginePref").value = cfg.enginePreference || "auto";
@@ -1112,13 +1322,14 @@
     const mStat = state.modelStatus || {};
     const statusEl = el("voiceModelStatusText");
     if (statusEl) {
-      const cbTxt = mStat.chatterboxNano?.installed || mStat.chatterbox_nano?.ready
-        ? "Chatterbox Nano ready"
-        : "Chatterbox Nano missing/not staged";
+      const cbInfo = mStat.chatterboxTurbo || mStat.chatterbox_turbo || {};
+      const cbTxt = cbInfo.installed || cbInfo.ready
+        ? `Chatterbox-Turbo (350M) ready (${cbInfo.activeDevice || "auto VRAM guard"})`
+        : "Chatterbox-Turbo (350M) missing/not staged";
       const kokTxt = mStat.kokoroOnnx?.installed || mStat.kokoro_onnx?.ready
         ? "Kokoro 82M ONNX ready"
         : "Kokoro 82M ONNX missing/not staged";
-      statusEl.textContent = `Offline Speech ($0 API): ${cbTxt} • ${kokTxt}. Voices live on D:\\ under data/voices.`;
+      statusEl.textContent = `Offline Speech ($0 API): ${cbTxt} • ${kokTxt}. Global voices: D:\\SongwriterAI\\voices\\`;
     }
 
     renderCustomVoicesLibrary(customVoices);
@@ -1156,7 +1367,7 @@
               const res = await apiJson(`/api/voice/custom/${encodeURIComponent(cv.id)}`, {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: clean }),
+                body: JSON.stringify({ name: clean, ...(getActiveSessionId() ? { sessionId: getActiveSessionId() } : {}) }),
               });
               aiState.voiceState = res.state || aiState.voiceState;
               showVoiceBanner(`Renamed voice to "${clean}".`);
@@ -1175,7 +1386,8 @@
         setTimeout(() => { inp.focus(); inp.select(); }, 0);
       } else {
         const dur = cv.validation?.durationSec ? `${cv.validation.durationSec.toFixed(1)}s` : "?";
-        nameWrap.innerHTML = `<strong>${escHtml(cv.name)}</strong> <span class="mono meta-text">${dur} • ${escHtml(cv.validation?.qualityTier || "ready")}</span>`;
+        const sc = cv.scope === "session" ? "Session" : "Global";
+        nameWrap.innerHTML = `<strong>${escHtml(cv.name)}</strong> <span class="mono meta-text">[${sc}] ${dur} • ${escHtml(cv.validation?.qualityTier || "ready")}</span>`;
       }
 
       const acts = document.createElement("div");
@@ -1193,14 +1405,14 @@
       btnPrev.textContent = "Preview";
       btnPrev.addEventListener("click", () => {
         const text = el("inputVoicePreviewText")?.value?.trim() || "Testing cloned voice quality.";
-        void speakStreaming(text, { voiceId: cv.id });
+        void speakStreaming(text, { voiceId: cv.id, isPreview: true });
       });
 
       const btnRep = document.createElement("button");
       btnRep.type = "button";
       btnRep.className = "btn btn-secondary btn-compact";
-      btnRep.textContent = "Replace WAV";
-      btnRep.title = "Replace reference WAV (invalidates cached conds.pt)";
+      btnRep.textContent = "Replace Audio";
+      btnRep.title = "Replace reference audio (WAV/MP3/FLAC/M4A; invalidates cached conds.pt)";
       btnRep.addEventListener("click", () => {
         aiState.replacingVoiceId = cv.id;
         el("inputReplaceVoiceWavFile")?.click();
@@ -1227,7 +1439,9 @@
         }
         aiState.confirmDeleteVoiceId = null;
         try {
-          const res = await apiJson(`/api/voice/custom/${encodeURIComponent(cv.id)}`, { method: "DELETE" });
+          const sid = getActiveSessionId();
+          const qs = sid ? `?sessionId=${encodeURIComponent(sid)}` : "";
+          const res = await apiJson(`/api/voice/custom/${encodeURIComponent(cv.id)}${qs}`, { method: "DELETE" });
           aiState.voiceState = res.state || aiState.voiceState;
           if (aiState.voiceSettings.voiceId === cv.id) {
             aiState.voiceSettings.voiceId = "chatterbox_default";
@@ -1323,6 +1537,7 @@
         try { URL.revokeObjectURL(aiState.capturedWavUrl); } catch {}
       }
       aiState.capturedWavBlob = wavBlob;
+      aiState.capturedWavFilename = "mic_recording.wav";
       aiState.capturedWavUrl = URL.createObjectURL(wavBlob);
       aiState.capturedSourceType = "recorded";
       const prevEl = el("newVoicePreviewAudio");
@@ -1334,17 +1549,22 @@
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      showVoiceBanner("Microphone unavailable here. Use Import WAV instead.", true);
+      showVoiceBanner("Microphone unavailable here. Use Import WAV / MP3 / FLAC / M4A instead.", true);
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-      });
+      const selectedMicId = String(el("selectNewVoiceMic")?.value || "").trim();
+      const audioConstraints = {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        ...(selectedMicId ? { deviceId: { ideal: selectedMicId } } : {}),
+      };
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) {
         stream.getTracks().forEach((t) => t.stop());
-        showVoiceBanner("Web Audio API unavailable for PCM WAV capture. Use Import WAV.", true);
+        showVoiceBanner("Web Audio API unavailable for PCM WAV capture. Use Import Audio.", true);
         return;
       }
       const ac = new AC();
@@ -1385,6 +1605,57 @@
     }
   }
 
+  async function refreshCreateVoiceMicsAndSessionAudio() {
+    const micSel = el("selectNewVoiceMic");
+    if (micSel) {
+      const devices = [];
+      try {
+        const info = await apiJson("/api/audio-inputs");
+        if (Array.isArray(info?.devices)) {
+          info.devices.forEach((d) => devices.push({ id: "", label: d.name || d.label || "Microphone", preferred: /apollo|twin/i.test(String(d.name || d.label || "")) }));
+        }
+      } catch {}
+      try {
+        if (navigator.mediaDevices?.enumerateDevices) {
+          const brList = await navigator.mediaDevices.enumerateDevices();
+          brList.filter((d) => d.kind === "audioinput").forEach((d) => {
+            devices.push({ id: d.deviceId, label: d.label || "Browser Audio Input", preferred: /apollo|twin/i.test(d.label || "") });
+          });
+        }
+      } catch {}
+      devices.sort((a, b) => Number(b.preferred) - Number(a.preferred));
+      micSel.innerHTML = "";
+      if (devices.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Default Microphone (Apollo Twin USB auto-selected on Windows)";
+        micSel.appendChild(opt);
+      } else {
+        devices.forEach((d) => {
+          const opt = document.createElement("option");
+          opt.value = d.id;
+          opt.textContent = `${d.label}${d.preferred ? " ★ Preferred" : ""}`;
+          micSel.appendChild(opt);
+        });
+      }
+    }
+    const sessSel = el("selectNewVoiceSessionAudio");
+    const sid = getActiveSessionId();
+    if (sessSel && sid) {
+      try {
+        const res = await apiJson(`/api/sessions/${encodeURIComponent(sid)}/audio-candidates`);
+        sessSel.innerHTML = `<option value="">Import from Session Audio Files / References...</option>`;
+        (res.candidates || []).forEach((c) => {
+          const opt = document.createElement("option");
+          opt.value = c.url;
+          opt.dataset.filename = c.name;
+          opt.textContent = `[${c.folder}] ${c.name}`;
+          sessSel.appendChild(opt);
+        });
+      } catch {}
+    }
+  }
+
   async function saveNewCustomVoice() {
     showVoiceBanner("");
     const name = String(el("inputNewVoiceName")?.value || "").trim();
@@ -1393,7 +1664,7 @@
       return;
     }
     if (!aiState.capturedWavBlob) {
-      showVoiceBanner("Record or import an uncompressed WAV (> 5.0 seconds).", true);
+      showVoiceBanner("Record, import WAV/MP3/FLAC/M4A, or pick Session Audio (> 5.0 seconds).", true);
       return;
     }
     if (!el("chkNewVoicePermission")?.checked) {
@@ -1403,13 +1674,20 @@
     const saveBtn = el("btnSaveCreateVoice");
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const wavBase64 = await blobToBase64(aiState.capturedWavBlob);
+      const audioBase64 = await blobToBase64(aiState.capturedWavBlob);
+      const scope = el("selectNewVoiceScope")?.value === "session" ? "session" : "global";
+      const sid = getActiveSessionId();
       const res = await apiJson("/api/voice/custom", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name,
-          wavBase64,
+          audioBase64,
+          wavBase64: audioBase64,
+          filename: aiState.capturedWavFilename || "reference.wav",
+          scope,
+          ...(sid ? { sessionId: sid } : {}),
+          preprocess: true,
           permissionConfirmed: true,
           sourceType: aiState.capturedSourceType,
           speed: aiState.voiceSettings.speed,
@@ -1431,8 +1709,9 @@
       if (el("chkNewVoicePermission")) el("chkNewVoicePermission").checked = false;
       if (el("newVoiceRecordTimer")) el("newVoiceRecordTimer").textContent = "";
       if (el("newVoicePreviewAudio")) el("newVoicePreviewAudio").classList.add("hidden");
+      el("newVoicePreprocessNote")?.classList.add("hidden");
       aiState.capturedWavBlob = null;
-      showVoiceBanner(`Created custom voice "${name}" and selected it.`);
+      showVoiceBanner(`Created custom voice "${name}" (${scope}) and selected it.`);
       renderVoiceSettingsPanel();
     } catch (err) {
       showVoiceBanner(err.message, true);
@@ -1684,9 +1963,12 @@
           dawSession: dawSess,
           temporaryChat: aiState.temporaryChat,
           voiceId: aiState.voiceSettings.voiceId || "",
+          voicePersonalityTitle: aiState.voiceSettings.personalityTitle || "Natural",
           voicePersonality: aiState.voiceSettings.personalityInstructions || "",
           paralinguisticRate: aiState.voiceSettings.paralinguisticRate ?? 45,
           customParalinguisticCues: aiState.voiceSettings.customParalinguisticCues || [],
+          disabledParalinguisticCues: aiState.sessionDisabledCues || [],
+          deletedParalinguisticCues: aiState.voiceSettings.deletedParalinguisticCues || [],
           voiceCallMode: Boolean(sendChatMessage._voiceCallMode),
         }),
       });
@@ -2224,11 +2506,50 @@
       await refreshSlotsInfo();
     });
 
-    // Create Voice panel controls
+    // Create Voice (Chatterbox-Turbo 350M) panel controls
     el("btnAiOpenCreateVoice")?.addEventListener("click", () => {
       aiState.createVoiceOpen = !aiState.createVoiceOpen;
       el("aiCreateVoicePanel")?.classList.toggle("hidden", !aiState.createVoiceOpen);
       showVoiceBanner("");
+      if (aiState.createVoiceOpen) void refreshCreateVoiceMicsAndSessionAudio();
+    });
+
+    el("btnRefreshNewVoiceMics")?.addEventListener("click", () => {
+      void refreshCreateVoiceMicsAndSessionAudio();
+    });
+
+    el("btnImportSessionAudioVoice")?.addEventListener("click", async () => {
+      const sel = el("selectNewVoiceSessionAudio");
+      const url = sel?.value;
+      if (!url) return;
+      const opt = sel.options[sel.selectedIndex];
+      const fname = opt?.dataset?.filename || "session_audio.wav";
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("Failed to load session audio file.");
+        const blob = await resp.blob();
+        if (aiState.capturedWavUrl) {
+          try { URL.revokeObjectURL(aiState.capturedWavUrl); } catch {}
+        }
+        aiState.capturedWavBlob = blob;
+        aiState.capturedWavFilename = fname;
+        aiState.capturedWavUrl = URL.createObjectURL(blob);
+        aiState.capturedSourceType = "session";
+        const prevEl = el("newVoicePreviewAudio");
+        if (prevEl) {
+          prevEl.src = aiState.capturedWavUrl;
+          prevEl.classList.remove("hidden");
+        }
+        const nameEl = el("inputNewVoiceName");
+        if (nameEl && !nameEl.value.trim()) nameEl.value = fname.replace(/\.[^.]+$/, "");
+        const noteEl = el("newVoicePreprocessNote");
+        if (noteEl) {
+          noteEl.textContent = `Loaded session audio "${fname}". Backend auto-converts to mono 24 kHz WAV, trims silence, and normalizes loudness on save.`;
+          noteEl.classList.remove("hidden");
+        }
+      } catch (err) {
+        showVoiceBanner(err.message, true);
+      }
     });
 
     const closeCreateVoicePanel = () => {
@@ -2256,6 +2577,7 @@
         try { URL.revokeObjectURL(aiState.capturedWavUrl); } catch {}
       }
       aiState.capturedWavBlob = f;
+      aiState.capturedWavFilename = f.name;
       aiState.capturedWavUrl = URL.createObjectURL(f);
       aiState.capturedSourceType = "imported";
       const prevEl = el("newVoicePreviewAudio");
@@ -2266,6 +2588,11 @@
       const nameEl = el("inputNewVoiceName");
       if (nameEl && !nameEl.value.trim()) {
         nameEl.value = f.name.replace(/\.[^.]+$/, "");
+      }
+      const noteEl = el("newVoicePreprocessNote");
+      if (noteEl) {
+        noteEl.textContent = `Selected "${f.name}". Auto-converts to mono 24 kHz WAV, trims silence, and normalizes loudness on save.`;
+        noteEl.classList.remove("hidden");
       }
       showVoiceBanner("");
     });
@@ -2281,7 +2608,7 @@
 
     el("btnVoicePreviewSelected")?.addEventListener("click", () => {
       const text = el("inputVoicePreviewText")?.value?.trim() || "Hello! Testing offline speech.";
-      void speakStreaming(text);
+      void speakStreaming(text, { isPreview: true });
     });
 
     el("rangeVoiceSpeed")?.addEventListener("input", (ev) => {
@@ -2290,9 +2617,56 @@
       scheduleSaveVoiceSettings({ speed: val });
     });
 
+    el("btnSaveCustomPersonality")?.addEventListener("click", () => {
+      const title = String(el("inputCustomPersonalityTitle")?.value || "").trim();
+      const body = String(el("inputCustomPersonalityBody")?.value || "");
+      if (!title) return;
+      const newItem = {
+        id: `cp_${title.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32) || "custom"}_${Date.now().toString(36)}`,
+        title,
+        instructions: body,
+        createdAt: new Date().toISOString(),
+      };
+      const prev = Array.isArray(aiState.voiceSettings.customPersonalities)
+        ? aiState.voiceSettings.customPersonalities
+        : [];
+      aiState.customPersonalityOpen = false;
+      if (el("inputCustomPersonalityTitle")) el("inputCustomPersonalityTitle").value = "";
+      if (el("inputCustomPersonalityBody")) el("inputCustomPersonalityBody").value = "";
+      scheduleSaveVoiceSettings({
+        customPersonalities: [...prev, newItem],
+        personalityPreset: newItem.id,
+        personalityTitle: newItem.title,
+        personalityInstructions: newItem.instructions,
+      });
+    });
+
+    el("btnCancelCustomPersonality")?.addEventListener("click", () => {
+      aiState.customPersonalityOpen = false;
+      renderVoiceSettingsPanel();
+    });
+
     el("inputVoicePersonality")?.addEventListener("input", (ev) => {
       const txt = String(ev.target.value || "");
-      scheduleSaveVoiceSettings({ personalityPreset: "custom", personalityInstructions: txt });
+      const cpList = Array.isArray(aiState.voiceSettings.customPersonalities)
+        ? aiState.voiceSettings.customPersonalities
+        : [];
+      const activeIdx = cpList.findIndex((p) => p.id === aiState.voiceSettings.personalityPreset);
+      if (activeIdx >= 0) {
+        const nextList = cpList.map((p, idx) =>
+          idx === activeIdx ? { ...p, instructions: txt, updatedAt: new Date().toISOString() } : p
+        );
+        scheduleSaveVoiceSettings({
+          customPersonalities: nextList,
+          personalityInstructions: txt,
+        });
+      } else {
+        scheduleSaveVoiceSettings({
+          personalityPreset: "custom",
+          personalityTitle: aiState.voiceSettings.personalityTitle || "Custom",
+          personalityInstructions: txt,
+        });
+      }
     });
 
     el("chkDictationRefinement")?.addEventListener("change", (ev) => {
@@ -2313,23 +2687,42 @@
       scheduleSaveVoiceSettings({ paralinguisticRate: val });
     });
 
+    el("btnToggleCustomCueCreator")?.addEventListener("click", () => {
+      aiState.deleteCueKey = null;
+      aiState.customCueOpen = !aiState.customCueOpen;
+      renderVoiceSettingsPanel();
+    });
+
+    el("btnCancelCustomCue")?.addEventListener("click", () => {
+      aiState.customCueOpen = false;
+      renderVoiceSettingsPanel();
+    });
+
     el("btnAddCustomParalinguistic")?.addEventListener("click", () => {
-      const rawTag = String(el("inputCustomCueTag")?.value || "").trim().replace(/^\[+|\]+$/g, "").toLowerCase();
+      const rawTag = normCueKey(el("inputCustomCueTag")?.value || "");
       if (!rawTag) return;
-      const style = String(el("selectCustomCueStyle")?.value || "chuckle");
+      const style = String(el("selectCustomCueStyle")?.value || "tone_directive");
+      const desc = String(el("inputCustomCueDescription")?.value || "").trim();
       const triggers = String(el("inputCustomCueTriggers")?.value || "")
         .split(",")
         .map((t) => t.trim().toLowerCase())
-        .filter(Boolean);
-      const id = `custom_${rawTag.replace(/[^a-z0-9]+/g, "_")}`;
+        .filter(Boolean)
+        .slice(0, 20);
+      const id = `custom_${rawTag.replace(/[^a-z0-9]+/g, "_")}_${Date.now().toString(36)}`;
       const prev = Array.isArray(aiState.voiceSettings.customParalinguisticCues)
-        ? aiState.voiceSettings.customParalinguisticCues.filter((c) => c.id !== id)
+        ? aiState.voiceSettings.customParalinguisticCues.filter((c) => normCueKey(c.tag) !== rawTag)
         : [];
-      const next = [...prev, { id, tag: `[${rawTag}]`, style, triggers }].slice(0, 40);
-      scheduleSaveVoiceSettings({ customParalinguisticCues: next });
+      const next = [...prev, { id, tag: `[${rawTag}]`, style, triggers, ...(desc ? { description: desc } : {}) }];
+      const nextDel = (aiState.voiceSettings.deletedParalinguisticCues || []).filter((d) => normCueKey(d) !== rawTag);
+      aiState.sessionDisabledCues = (aiState.sessionDisabledCues || []).filter((k) => k !== rawTag);
+      aiState.customCueOpen = false;
       if (el("inputCustomCueTag")) el("inputCustomCueTag").value = "";
+      if (el("inputCustomCueDescription")) el("inputCustomCueDescription").value = "";
       if (el("inputCustomCueTriggers")) el("inputCustomCueTriggers").value = "";
-      renderVoiceSettingsUI(aiState.voiceState || {});
+      scheduleSaveVoiceSettings({
+        customParalinguisticCues: next,
+        deletedParalinguisticCues: nextDel,
+      });
     });
 
     el("rangeVoiceVolume")?.addEventListener("input", (ev) => {
@@ -2353,14 +2746,23 @@
       aiState.replacingVoiceId = null;
       if (!f || !vid) return;
       try {
-        const wavBase64 = await blobToBase64(f);
+        const audioBase64 = await blobToBase64(f);
+        const sid = getActiveSessionId();
         const res = await apiJson(`/api/voice/custom/${encodeURIComponent(vid)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ wavBase64, permissionConfirmed: true, sourceType: "imported" }),
+          body: JSON.stringify({
+            audioBase64,
+            wavBase64: audioBase64,
+            filename: f.name,
+            preprocess: true,
+            ...(sid ? { sessionId: sid } : {}),
+            permissionConfirmed: true,
+            sourceType: "imported",
+          }),
         });
         aiState.voiceState = res.state || aiState.voiceState;
-        showVoiceBanner("Replaced WAV recording and invalidated cached conds.pt.");
+        showVoiceBanner("Replaced reference audio (auto-preprocessed mono 24 kHz WAV) and invalidated cached conds.pt.");
         renderVoiceSettingsPanel();
       } catch (err) {
         showVoiceBanner(err.message, true);

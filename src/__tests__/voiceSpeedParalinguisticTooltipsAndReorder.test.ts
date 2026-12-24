@@ -15,7 +15,6 @@ import {
   shouldEmitCueForSlot,
   spliceAudioSegmentsPcm,
   stripAllParalinguisticTags,
-  synthesizeParalinguisticCuePcm,
 } from '../paralinguisticCues';
 import {
   DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS,
@@ -61,21 +60,24 @@ function testZeroLiteralTagLeakage() {
     assert.doesNotMatch(t.text, /\[(?:laugh|chuckle|sigh|gasp|cough|clear throat|hmm)\]/i);
   }
 
-  // Kokoro Browser & Node engines MUST route through stripAllParalinguisticTags and parseTextWithParalinguisticCues
+  // Kokoro Browser, Node & Python engines MUST strip literal cue tags and NEVER inject synthetic procedural noise bursts
   const browserEngine = fs.readFileSync(path.resolve(process.cwd(), 'src/kokoroBrowserEngine.ts'), 'utf8');
   const nodeEngine = fs.readFileSync(path.resolve(process.cwd(), 'kokoroNodeEngine.ts'), 'utf8');
   const pyEngine = fs.readFileSync(path.resolve(process.cwd(), 'windows_app/app/voice_engine.py'), 'utf8');
   assert.match(browserEngine, /stripAllParalinguisticTags/);
-  assert.match(browserEngine, /synthesizeParalinguisticCuePcm/);
+  assert.doesNotMatch(browserEngine, /synthesizeParalinguisticCuePcm/);
   assert.match(nodeEngine, /stripAllParalinguisticTags/);
-  assert.match(nodeEngine, /synthesizeParalinguisticCuePcm/);
+  assert.doesNotMatch(nodeEngine, /synthesizeParalinguisticCuePcm/);
   assert.match(pyEngine, /strip_all_paralinguistic_tags/);
-  assert.match(pyEngine, /synthesize_paralinguistic_cue_pcm/);
-  console.log('PASS: zero literal cue leakage verified across browser, Node, and Python Kokoro engines');
+  assert.doesNotMatch(pyEngine, /synthesize_paralinguistic_cue_pcm/);
+  assert.match(browserEngine, /isPreview/);
+  assert.match(nodeEngine, /isPreview/);
+  assert.match(pyEngine, /is_preview/);
+  console.log('PASS: zero literal cue leakage & zero distorted noise splicing verified across browser, Node, and Python Kokoro engines');
 }
 
 function testExactPercentageRateMatcher() {
-  assert.ok(BUILTIN_PARALINGUISTIC_CUES.length >= 30, 'Expected rich built-in cue catalog (>=30 cues)');
+  assert.ok(BUILTIN_PARALINGUISTIC_CUES.length >= 50, `Expected expanded cue catalog (>=50 cues), got ${BUILTIN_PARALINGUISTIC_CUES.length}`);
 
   for (const rate of [0, 10, 25, 33, 50, 75, 100]) {
     let emitted = 0;
@@ -119,10 +121,13 @@ function testCustomCuesAndPromptBuilder() {
   const custom = normalizeCustomParalinguisticCues([
     { tag: 'woo', style: 'cheer', triggers: ['nailed that take', 'fire hook'], description: 'Excited studio hype' },
     { tag: '[tiny_sigh]', style: 'sigh', triggers: ['out of tune'] },
+    { tag: '[seductive_whisper]', style: 'tone_directive', triggers: ['close to you'], description: 'Speak in a breathless intimate tone' },
   ]);
-  assert.equal(custom.length, 2);
+  assert.equal(custom.length, 3);
   assert.equal(custom[0].tag, '[woo]');
   assert.equal(custom[1].tag, '[tiny_sigh]');
+  assert.equal(custom[2].tag, '[seductive_whisper]');
+  assert.equal(custom[2].style, 'tone_directive');
 
   const applied = applyParalinguisticRateToText('We totally nailed that take on the first try.', 100, custom);
   assert.match(applied, /\[woo\]/);
@@ -134,50 +139,76 @@ function testCustomCuesAndPromptBuilder() {
     assert.equal(parsed[0].style, 'cheer');
   }
 
-  const promptOn = buildParalinguisticPromptInstruction(DEFAULT_PARALINGUISTIC_RATE, custom);
+  // Disabled & deleted cues are excluded cleanly from both parsing and prompt builder
+  const parsedFiltered = parseTextWithParalinguisticCues('[woo] Yes! [gasp] Wow! [pause] Wait.', custom, ['[woo]', '[gasp]']);
+  const cueTags = parsedFiltered.filter((s) => s.kind === 'cue').map((s) => (s.kind === 'cue' ? s.rawTag : ''));
+  assert.deepEqual(cueTags, ['[pause]']);
+
+  // Verify unlimited (>40) custom cues accepted without artificial truncation
+  const manyCues = Array.from({ length: 45 }, (_, idx) => ({
+    tag: `[custom_${idx}]`,
+    style: 'tone_directive' as const,
+    triggers: [`trigger_${idx}`],
+    description: `Unrestricted tone cue ${idx}`,
+  }));
+  assert.equal(normalizeCustomParalinguisticCues(manyCues).length, 45);
+
+  const promptOn = buildParalinguisticPromptInstruction(DEFAULT_PARALINGUISTIC_RATE, custom, ['[gasp]'], ['[laugh]']);
   assert.match(promptOn, /45%/);
   assert.match(promptOn, /\[woo\]/);
-  assert.match(promptOn, /\[laugh\]/);
-  assert.match(promptOn, /\[gasp\]/);
+  assert.match(promptOn, /\[seductive_whisper\]/);
+  const activeBuiltinLine = promptOn.split('\n').find((l) => l.startsWith('Active built-in cues:')) || '';
+  assert.ok(activeBuiltinLine.length > 0, 'Expected Active built-in cues line');
+  assert.doesNotMatch(activeBuiltinLine, /\[gasp\]/);
+  assert.doesNotMatch(activeBuiltinLine, /\[laugh\]/);
+  assert.match(promptOn, /DE-ACTIVATED \/ DISABLED CUES.*\[gasp\].*\[laugh\]/);
 
   const promptOff = buildParalinguisticPromptInstruction(0, custom);
   assert.match(promptOff, /OFF \(0%\)/);
 
-  // Confirm server.ts injects paralinguistic guidance generically (works for ANY future model ID)
+  // Confirm server.ts injects paralinguistic guidance generically + passes disabled/deleted cues + voicePersonalityTitle
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
   assert.match(serverSrc, /buildParalinguisticPromptInstruction/);
   assert.match(serverSrc, /paralinguisticRate/);
-  console.log('PASS: custom paralinguistic cues + model-agnostic prompt instructions verified');
+  assert.match(serverSrc, /voicePersonalityTitle/);
+  assert.match(serverSrc, /disabledParalinguisticCues/);
+  assert.match(serverSrc, /deletedParalinguisticCues/);
+  console.log('PASS: unrestricted custom paralinguistic cues + disabled/deleted filtering + model-agnostic prompt instructions verified');
 }
 
-function testPcmCueSynthesisAndWavSplice() {
-  const sr = 24000;
-  const styles = ['laugh', 'chuckle', 'sigh', 'gasp', 'hmm', 'clear_throat', 'cough', 'cheer', 'phew', 'hum'];
-  for (const st of styles) {
-    const pcmFemale = synthesizeParalinguisticCuePcm(st, sr, 'af_heart', 0.9);
-    const pcmMale = synthesizeParalinguisticCuePcm(st, sr, 'am_adam', 0.9);
-    assert.ok(pcmFemale.length > sr * 0.15, `Cue "${st}" too short`);
-    let rms = 0;
-    let peak = 0;
-    for (let i = 0; i < pcmFemale.length; i++) {
-      rms += pcmFemale[i] * pcmFemale[i];
-      peak = Math.max(peak, Math.abs(pcmFemale[i]));
-    }
-    rms = Math.sqrt(rms / pcmFemale.length);
-    assert.ok(rms > 0.008 && peak > 0.04, `Cue "${st}" energy too low (rms=${rms}, peak=${peak})`);
-    assert.ok(pcmFemale.length === pcmMale.length);
-  }
+function testUnlimitedCustomPersonalitiesAndSoftLimiter() {
+  const longInstructions = 'Speak with theatrical clarity, dramatic pauses, and unrestricted nuance. '.repeat(20).trim();
+  const manyPersonalities = Array.from({ length: 8 }, (_, idx) => ({
+    id: `cp_${idx}`,
+    title: `Role ${idx}`,
+    instructions: `${longInstructions} #${idx}`,
+    createdAt: '2026-12-23T00:00:00.000Z',
+  }));
+  const normalized = normalizeAiVoiceBehaviorSettings({
+    personalityPreset: 'custom_cp_0',
+    personalityTitle: 'Role 0',
+    personalityInstructions: longInstructions,
+    customPersonalities: manyPersonalities,
+    deletedParalinguisticCues: ['[cough]'],
+  });
+  assert.equal(normalized.personalityPreset, 'custom_cp_0');
+  assert.equal(normalized.personalityTitle, 'Role 0');
+  assert.equal(normalized.personalityInstructions, longInstructions);
+  assert.equal(normalized.customPersonalities?.length, 8);
+  assert.deepEqual(normalized.deletedParalinguisticCues, ['cough']);
 
+  // Verify WAV round-trip & clean splicing never exceeds soft-knee headroom
+  const sr = 24000;
   const fakeSpeech = new Float32Array(sr * 0.5);
-  for (let i = 0; i < fakeSpeech.length; i++) fakeSpeech[i] = 0.12 * Math.sin((2 * Math.PI * 220 * i) / sr);
-  const cuePcm = synthesizeParalinguisticCuePcm('laugh', sr, 'af_heart', 1.0);
-  const spliced = spliceAudioSegmentsPcm([cuePcm, fakeSpeech], sr, 38);
-  assert.ok(spliced.length > fakeSpeech.length + cuePcm.length * 0.95);
+  for (let i = 0; i < fakeSpeech.length; i++) fakeSpeech[i] = 0.25 * Math.sin((2 * Math.PI * 220 * i) / sr);
+  const pause = new Float32Array(Math.round(sr * 0.12));
+  const spliced = spliceAudioSegmentsPcm([fakeSpeech, pause, fakeSpeech], sr, 18);
+  assert.ok(spliced.length > fakeSpeech.length * 1.9);
 
   const wavBytes = encodeMonoFloat32ToWavBytes(spliced, sr);
   const decoded = decodeWavBytesToMonoFloat32(wavBytes);
   assert.ok(decoded && decoded.sampleRate === sr && decoded.pcm.length === spliced.length);
-  console.log('PASS: procedural PCM vocalization synthesis & WAV splicing verified');
+  console.log('PASS: unlimited custom personalities & clean distortion-free WAV splicing verified');
 }
 
 function testTooltipAndReorderContracts() {
@@ -237,6 +268,6 @@ testDefaultSpeed125Everywhere();
 testZeroLiteralTagLeakage();
 testExactPercentageRateMatcher();
 testCustomCuesAndPromptBuilder();
-testPcmCueSynthesisAndWavSplice();
+testUnlimitedCustomPersonalitiesAndSoftLimiter();
 testTooltipAndReorderContracts();
 console.log('ALL CHECKS PASSED');

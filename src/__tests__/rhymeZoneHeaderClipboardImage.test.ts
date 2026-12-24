@@ -213,6 +213,28 @@ async function run() {
   }
 
   console.log('✓ 5. Multi-reference gemini-nano-banana-3 & model-agnostic image API verified');
+
+  // 6. Image Reference instant display, fullscreen layering, and tooltip refinements
+  const modalsSrc = fs.readFileSync(path.join(root, 'src/MainInstrumentalPlayerModals.tsx'), 'utf8');
+  const setIdx = appSrc.indexOf('setImageRefs((prev) => [...prev, ...added].slice(0, MAX_IMAGE_REFERENCES));');
+  const analyzeCallIdx = appSrc.indexOf('void analyzePreviewImageFileDetailed(imgItem.file)');
+  assert.ok(setIdx !== -1 && analyzeCallIdx !== -1 && setIdx < analyzeCallIdx, 'handleImagePick must display uploaded images synchronously before background analysis');
+  assert.ok(!appSrc.includes("containerType: 'size'"), 'Image Reference sidebar must not use containerType size that collapses height to 0 in scroll aside');
+  assert.ok(appSrc.includes('className="group relative w-full aspect-square shrink-0"'), 'Image Reference thumbnail must preserve non-zero square geometry');
+  assert.ok(appSrc.includes('className="fixed inset-0 z-[10015] bg-black/95 flex items-center justify-center p-6"'), 'Fullscreen Image Preview must cover LyricsTopMenuBar');
+  assert.ok(appSrc.includes('aria-label="Exit Full Screen Artwork"\n                  title="Exit"'), 'Fullscreen Image Preview exit button tooltip must read Exit');
+  assert.ok(!appSrc.includes('title="Exit Full Screen Artwork"'), 'Legacy Exit Full Screen Artwork tooltip must be removed');
+  assert.ok(!appSrc.includes('Scroll to zoom, drag any direction to crop, arrow keys on hover, or click for full screen'), 'Image Reference thumbnail hover tooltip must be removed');
+  assert.ok(!appSrc.includes('Remove Audio Reference'), 'Legacy Remove Audio Reference tooltip must be removed');
+  assert.ok(!appSrc.includes('Clear BPM lock'), 'BPM clear x button tooltip must be removed');
+  assert.ok(!appSrc.includes('Clear Key lock'), 'Key clear x button tooltip must be removed');
+  assert.ok(!appSrc.includes('Settings — Voice & AI Models'), 'AI Settings button tooltip must read Settings — Voice & AI without Models');
+  assert.ok(appSrc.includes('title="Add text"') && appSrc.includes('title="Remove"') && appSrc.includes('title="Click to edit description"'), 'Main Instrumental and Audio Reference cards must share Add text, Remove, and Click to edit description tooltips');
+  assert.ok(modalsSrc.includes('z-[10018]'), 'AudioReferenceFullscreenModal must cover LyricsTopMenuBar');
+  assert.ok(!modalsSrc.includes('Return to Start (0:00)') && modalsSrc.includes('title="Restart"'), 'Player restart buttons must read Restart');
+  assert.ok(aiWsSrc.includes('title="Toggle sidebar"') && aiWsSrc.includes('title="Search"') && aiWsSrc.includes('title="New project"') && aiWsSrc.includes('title="Settings — Voice & AI"'), 'AI Workspace required tooltips must match');
+  console.log('✓ 6. Image Reference instant display, fullscreen layering, and tooltip contracts verified');
+
   console.log('\nALL rhymeZoneHeaderClipboardImage CHECKS PASSED');
 }
 

@@ -119,3 +119,15 @@ button:not(:disabled):not(.no-btn-box-hover):not(.text-only-hover-btn):hover,
   box-shadow: 0 0 0 1px rgba(244, 243, 239, 0.3);
 }
 
+.sidebar-resize-indicator {
+  width: 2px;
+  background-color: transparent;
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.sidebar-resize-handle:hover .sidebar-resize-indicator,
+.sidebar-resize-handle[data-resizing="true"] .sidebar-resize-indicator {
+  background-color: rgba(161, 161, 170, 0.55);
+  box-shadow: 0 0 6px rgba(161, 161, 170, 0.25);
+}
+

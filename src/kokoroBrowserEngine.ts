@@ -79,7 +79,8 @@ export function encodePcmFloat32ToWavBuffer(samples: Float32Array, sampleRate: n
   let off = 44;
   for (let i = 0; i < n; i++) {
     let val = samples[i] * gain;
-    if (gain > 1.0) val = Math.tanh(val);
+    if (val > 0.94) val = 0.94 + 0.06 * Math.tanh((val - 0.94) / 0.12);
+    else if (val < -0.94) val = -0.94 - 0.06 * Math.tanh((-0.94 - val) / 0.12);
     const clamped = Math.max(-1, Math.min(1, val));
     view.setInt16(off, clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767), true);
     off += 2;
@@ -343,6 +344,9 @@ class KokoroBrowserEngineSingleton {
       triggers: string[];
       description?: string;
     }>;
+    disabledParalinguisticCues?: string[];
+    deletedParalinguisticCues?: string[];
+    isPreview?: boolean;
     bypassCache?: boolean;
     onProgress?: (p: KokoroLoadProgress) => void;
   }): Promise<KokoroSynthesizedResult> {
@@ -362,15 +366,18 @@ class KokoroBrowserEngineSingleton {
       normalizeCustomParalinguisticCues,
       parseTextWithParalinguisticCues,
       stripAllParalinguisticTags,
-      synthesizeParalinguisticCuePcm,
       spliceAudioSegmentsPcm,
     } = await import('./paralinguisticCues');
 
-    const paralinguisticRate = clampParalinguisticRate(
-      opts.paralinguisticRate,
-      DEFAULT_PARALINGUISTIC_RATE
-    );
+    const isPreview = Boolean(opts.isPreview);
+    const paralinguisticRate = isPreview
+      ? 0
+      : clampParalinguisticRate(opts.paralinguisticRate, DEFAULT_PARALINGUISTIC_RATE);
     const customCues = normalizeCustomParalinguisticCues(opts.customParalinguisticCues || []);
+    const excludedCues = [
+      ...(Array.isArray(opts.disabledParalinguisticCues) ? opts.disabledParalinguisticCues : []),
+      ...(Array.isArray(opts.deletedParalinguisticCues) ? opts.deletedParalinguisticCues : []),
+    ];
     const text =
       paralinguisticRate <= 0
         ? stripAllParalinguisticTags(rawText, customCues)
@@ -378,13 +385,13 @@ class KokoroBrowserEngineSingleton {
     const segments =
       paralinguisticRate <= 0
         ? (text ? [{ kind: 'text' as const, text }] : [])
-        : parseTextWithParalinguisticCues(text, customCues);
+        : parseTextWithParalinguisticCues(text, customCues, excludedCues);
     const speed = Math.max(0.5, Math.min(2.0, Number(opts.speed ?? 1.25) || 1.25));
     const volume = Math.max(0.0, Math.min(1.5, Number(opts.volume ?? 1.0)));
     const dtype: KokoroDtype = opts.dtype === 'fp32' ? 'fp32' : 'q8';
 
     const cacheKey = this.buildCacheKey({
-      text: `${text}|pr=${paralinguisticRate}|cc=${customCues.map((c) => `${c.tag}:${c.style}`).join(',')}`,
+      text: `${stripAllParalinguisticTags(text, customCues)}|v2-clean|pr=${paralinguisticRate}|ex=${excludedCues.join(',')}|cc=${customCues.map((c) => `${c.tag}:${c.style}`).join(',')}`,
       voiceId,
       speed,
       volume,
@@ -418,17 +425,10 @@ class KokoroBrowserEngineSingleton {
         for (let si = 0; si < segments.length; si++) {
           const seg = segments[si];
           if (seg.kind === 'cue') {
-            if (paralinguisticRate > 0) {
-              pcmChunks.push(
-                synthesizeParalinguisticCuePcm(
-                  seg.style,
-                  sampleRate,
-                  voiceId,
-                  Math.max(0.25, Math.min(1.0, volume || 1.0)),
-                  customCues,
-                  1000 + si * 97 + seg.key.length * 13
-                )
-              );
+            // Never splice synthetic static/noise bursts into neural voice output; preserve clean silent pause beats only.
+            if (paralinguisticRate > 0 && (seg.style === 'pause' || seg.style === 'long_pause')) {
+              const pauseSec = seg.style === 'long_pause' ? 0.52 : 0.24;
+              pcmChunks.push(new Float32Array(Math.floor(sampleRate * pauseSec)));
             }
           } else {
             const spokenOnly = stripAllParalinguisticTags(seg.text, customCues);
@@ -497,8 +497,10 @@ class KokoroBrowserEngineSingleton {
           enginePreference: dtype === 'fp32' ? 'kokoro_fp32' : 'kokoro_q8',
           speed,
           volume,
+          isPreview,
           paralinguisticRate,
           customParalinguisticCues: customCues,
+          disabledParalinguisticCues: excludedCues,
         }),
       });
       const data = await resp.json().catch(() => ({}));

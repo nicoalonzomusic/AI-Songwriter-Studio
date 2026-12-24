@@ -676,7 +676,7 @@
           <div class="ai-voice-head-row">
             <div>
               <h3 class="ai-voice-section-title">Voice</h3>
-              <p class="meta-text">Offline Chatterbox Nano (custom cloning) + Kokoro 82M (11 voices) on CPU.</p>
+              <p class="meta-text">Offline Chatterbox-Turbo (350M) cloning + Kokoro 82M (11 voices) on D:\SongwriterAI\.</p>
             </div>
             <div class="ai-voice-head-actions">
               <button id="btnAiVoiceStopModal" class="btn btn-compact ai-stop-speaking-btn hidden" type="button">Stop Speaking</button>
@@ -686,27 +686,53 @@
 
           <div id="aiVoiceFeedbackBanner" class="ai-voice-banner hidden"></div>
 
-          <!-- CREATE VOICE PANEL -->
+          <!-- CREATE VOICE (CHATTERBOX-TURBO 350M) PANEL -->
           <div id="aiCreateVoicePanel" class="ai-create-voice-card hidden">
             <div class="ai-voice-head-row">
               <div>
-                <strong>Create Voice (Chatterbox Nano Cloning)</strong>
-                <div class="meta-text">Uncompressed WAV &gt; 5.0s (10–30s clean speech recommended). 100% local on D:.</div>
+                <strong>Create Voice (Chatterbox-Turbo 350M)</strong>
+                <div class="meta-text">100% offline MIT-licensed cloning on D:\SongwriterAI\ ($0, unlimited). Record or import WAV / MP3 / FLAC / M4A (&gt; 5.0s; 10–30s clean speech recommended).</div>
               </div>
               <button id="btnAiCloseCreateVoice" class="btn btn-ghost btn-compact" type="button">&times;</button>
             </div>
 
+            <div class="grid-2">
+              <div class="field">
+                <label for="inputNewVoiceName" class="field-label">Voice Name</label>
+                <input id="inputNewVoiceName" class="control" type="text" placeholder="e.g., Studio Producer Warm" />
+              </div>
+              <div class="field">
+                <label for="selectNewVoiceScope" class="field-label">Save Scope</label>
+                <select id="selectNewVoiceScope" class="control">
+                  <option value="global" selected>Global (D:\SongwriterAI\voices\)</option>
+                  <option value="session">Session Only (&lt;Session&gt;\AI Data\voices\)</option>
+                </select>
+              </div>
+            </div>
+
             <div class="field">
-              <label for="inputNewVoiceName" class="field-label">Voice Name</label>
-              <input id="inputNewVoiceName" class="control" type="text" placeholder="e.g., Studio Producer Warm" />
+              <div class="ai-voice-head-row">
+                <label for="selectNewVoiceMic" class="field-label">Microphone Input (Auto-prefers Apollo Twin USB)</label>
+                <button id="btnRefreshNewVoiceMics" class="btn btn-ghost btn-compact" type="button">Refresh</button>
+              </div>
+              <select id="selectNewVoiceMic" class="control"></select>
             </div>
 
             <div class="ai-create-voice-capture-row">
               <button id="btnNewVoiceRecord" class="btn btn-secondary btn-compact" type="button">Record Voice</button>
-              <button id="btnNewVoiceImportBtn" class="btn btn-secondary btn-compact" type="button">Import WAV</button>
-              <input id="inputNewVoiceWavFile" type="file" accept=".wav,audio/wav" class="hidden" />
+              <button id="btnNewVoiceImportBtn" class="btn btn-secondary btn-compact" type="button">Import WAV / MP3 / FLAC / M4A</button>
+              <input id="inputNewVoiceWavFile" type="file" accept=".wav,.mp3,.flac,.m4a,audio/wav,audio/mpeg,audio/flac,audio/mp4,audio/x-m4a" class="hidden" />
               <span id="newVoiceRecordTimer" class="mono meta-text"></span>
             </div>
+
+            <div class="ai-create-voice-capture-row" style="margin-top:4px">
+              <select id="selectNewVoiceSessionAudio" class="control" style="flex:1;min-width:180px">
+                <option value="">Import from Session Audio Files / References...</option>
+              </select>
+              <button id="btnImportSessionAudioVoice" class="btn btn-secondary btn-compact" type="button">Import from Session</button>
+            </div>
+
+            <div id="newVoicePreprocessNote" class="meta-text hidden"></div>
 
             <div id="newVoiceMeterWrap" class="ai-voice-meter-wrap hidden">
               <div id="newVoiceMeterFill" class="ai-voice-meter-fill"></div>
@@ -732,7 +758,8 @@
               <button id="btnVoicePreviewSelected" class="btn btn-secondary btn-compact" type="button">Preview</button>
             </div>
             <select id="selectVoiceProfile" class="control"></select>
-            <input id="inputVoicePreviewText" class="control" type="text" value="Hello! Ready to write lyrics, shape harmonies, and dial in the mix together." placeholder="Sample phrase to preview voice..." />
+            <input id="inputVoicePreviewText" class="control" type="text" value="Hello! Ready to write lyrics, shape harmonies, and dial in the mix together." placeholder="Sample phrase to preview (supports [laugh], [sigh], [cough], [chuckle] on Chatterbox-Turbo)..." />
+            <div id="turboPreviewTagChips" class="ai-voice-tags-row" style="margin-top:4px"></div>
           </div>
 
           <!-- 2. SPEED -->
@@ -742,14 +769,23 @@
               <span id="valVoiceSpeed" class="mono">1.25x</span>
             </div>
             <input id="rangeVoiceSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.25" />
-            <div id="voiceSpeedEngineNote" class="meta-text">Kokoro uses native ONNX inference speed; Chatterbox Nano uses time-scale DSP.</div>
+            <div id="voiceSpeedEngineNote" class="meta-text">Kokoro uses native ONNX inference speed; Chatterbox-Turbo (350M) uses time-scale DSP.</div>
           </div>
 
           <!-- 3. PERSONALITY -->
           <div class="ai-voice-block">
             <label class="field-label">Personality</label>
+            <div class="meta-text" style="margin-bottom:4px">Click a preset or Custom to add unlimited personalities. Long-click any Custom personality to delete it.</div>
             <div id="voicePersonalityPresets" class="ai-voice-presets-row"></div>
-            <textarea id="inputVoicePersonality" class="control" rows="2" placeholder="Describe speaking personality and tone..."></textarea>
+            <div id="voicePersonalityCreator" class="hidden" style="margin-top:6px;padding:8px;border:1px solid var(--border-strong);border-radius:8px;background:#101012;display:flex;flex-direction:column;gap:6px">
+              <input id="inputCustomPersonalityTitle" class="control" type="text" placeholder="Title (e.g., Lover, Friend, Teacher, Batman, News Anchor, Naughty, Girlfriend...)" />
+              <textarea id="inputCustomPersonalityBody" class="control" rows="3" placeholder="Detailed Personality instructions (unrestricted — how this voice thinks, speaks, flirts, teaches, acts, or responds)..."></textarea>
+              <div style="display:flex;gap:6px;justify-content:flex-end">
+                <button id="btnCancelCustomPersonality" class="btn btn-secondary btn-compact" type="button">Cancel</button>
+                <button id="btnSaveCustomPersonality" class="btn btn-primary btn-compact" type="button">Create Personality</button>
+              </div>
+            </div>
+            <textarea id="inputVoicePersonality" class="control" rows="3" placeholder="Describe speaking personality and tone..." style="margin-top:6px"></textarea>
           </div>
 
           <!-- 4. DICTATION REFINEMENT -->
@@ -794,23 +830,26 @@
                 <span id="valParalinguisticRate" class="mono">45%</span>
               </div>
               <input id="rangeParalinguisticRate" type="range" min="0" max="100" step="1" value="45" />
-              <div class="meta-text">Naturally performs laughs, chuckles, sighs, gasps, hmm, throat clears, coughs, and custom cues across every voice and engine (never read aloud as words). 0% turns cues off.</div>
+              <div class="meta-text">Click a cue to de-activate/re-activate for this session. Long-click any cue to reveal × and delete. Use Custom at the top to add any unrestricted cue, tone, or character style.</div>
             </div>
 
-            <div class="ai-voice-tags-row" id="voiceParalinguisticTags"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;flex-wrap:wrap">
+              <button id="btnToggleCustomCueCreator" class="btn btn-secondary btn-compact" type="button">+ Custom</button>
+              <span class="meta-text">Session toggle: click cue • Delete: hold cue</span>
+            </div>
 
-            <div class="field" style="margin-top:8px">
-              <div class="field-label">Custom Paralinguistic Cues</div>
-              <div id="customParalinguisticList" class="ai-voice-tags-row"></div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-                <input id="inputCustomCueTag" class="control" type="text" placeholder="[woo]" style="flex:1;min-width:90px" />
-                <select id="selectCustomCueStyle" class="control" style="flex:1;min-width:110px">
+            <div id="voiceCustomCueCreator" class="hidden" style="margin-top:6px;padding:8px;border:1px solid var(--border-strong);border-radius:8px;background:#101012;display:flex;flex-direction:column;gap:6px">
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <input id="inputCustomCueTag" class="control" type="text" placeholder="Cue / style / mood / character (e.g., [intimate], [flirty], [batman]...)" style="flex:2;min-width:160px" />
+                <select id="selectCustomCueStyle" class="control" style="flex:1;min-width:130px">
+                  <option value="tone_directive">Tone / Character / Emotion</option>
                   <option value="chuckle">Chuckle</option>
                   <option value="laugh">Laugh</option>
                   <option value="giggle">Giggle</option>
                   <option value="sigh">Sigh</option>
                   <option value="gasp">Gasp</option>
                   <option value="hmm">Hmm</option>
+                  <option value="whisper_breath">Breathy / Whisper</option>
                   <option value="clear_throat">Clear throat</option>
                   <option value="cough">Cough</option>
                   <option value="hum">Hum</option>
@@ -821,10 +860,17 @@
                   <option value="scoff">Scoff</option>
                   <option value="yawn">Yawn</option>
                 </select>
-                <input id="inputCustomCueTriggers" class="control" type="text" placeholder="Triggers (comma-sep)" style="flex:2;min-width:130px" />
-                <button id="btnAddCustomParalinguistic" class="btn btn-secondary btn-compact" type="button">Add</button>
+              </div>
+              <input id="inputCustomCueDescription" class="control" type="text" placeholder="How the AI should perform/embody this cue (unrestricted — any creative vibe, character, or emotion)..." />
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <input id="inputCustomCueTriggers" class="control" type="text" placeholder="Optional auto-triggers (comma separated)" style="flex:1;min-width:140px" />
+                <button id="btnCancelCustomCue" class="btn btn-secondary btn-compact" type="button">Cancel</button>
+                <button id="btnAddCustomParalinguistic" class="btn btn-primary btn-compact" type="button">Add Cue</button>
               </div>
             </div>
+
+            <div class="ai-voice-tags-row" id="customParalinguisticList" style="margin-top:6px"></div>
+            <div class="ai-voice-tags-row" id="voiceParalinguisticTags" style="margin-top:6px"></div>
           </div>
 
           <!-- CUSTOM VOICE LIBRARY -->
@@ -833,7 +879,7 @@
               <span class="field-label">Custom Cloned Voices</span>
               <button id="btnRefreshVoiceState" class="btn btn-secondary btn-compact" type="button">Refresh</button>
             </div>
-            <input id="inputReplaceVoiceWavFile" type="file" accept=".wav,audio/wav" class="hidden" />
+            <input id="inputReplaceVoiceWavFile" type="file" accept=".wav,.mp3,.flac,.m4a,audio/wav,audio/mpeg,audio/flac,audio/mp4,audio/x-m4a" class="hidden" />
             <div id="customVoicesLibraryList" class="ai-custom-voices-list"></div>
           </div>
 
@@ -843,8 +889,8 @@
               <div class="field">
                 <label for="selectVoiceEnginePref" class="field-label">Engine Selection</label>
                 <select id="selectVoiceEnginePref" class="control">
-                  <option value="auto">Auto (Chatterbox Nano primary, Kokoro Q8 fallback)</option>
-                  <option value="chatterbox_nano">Chatterbox Nano (CPU Primary)</option>
+                  <option value="auto">Auto (Chatterbox-Turbo 350M primary, Kokoro Q8 fallback)</option>
+                  <option value="chatterbox_turbo">Chatterbox-Turbo (350M) (Local Primary)</option>
                   <option value="kokoro_q8">Kokoro 82M Q8 ONNX (92.4 MB)</option>
                   <option value="kokoro_fp32">Kokoro 82M FP32 ONNX (325.5 MB)</option>
                 </select>
@@ -864,7 +910,7 @@
 
         <!-- PANEL B: AI MODELS SLOT ROUTER -->
         <div id="aiModelsSettingsPanel" class="pt-dash-panel hidden">
-          <p class="pt-dash-subtitle">Drop any .gguf, Whisper STT, Chatterbox Nano / Kokoro TTS, or stable-diffusion.cpp model into D:\SongwriterAI\ and hot-swap anytime.</p>
+          <p class="pt-dash-subtitle">Drop any .gguf, Whisper STT, Chatterbox-Turbo (350M) / Kokoro TTS, or stable-diffusion.cpp model into D:\SongwriterAI\ and hot-swap anytime.</p>
           <div id="aiModelsSlotsList" class="ai-slots-list"></div>
           <div class="pt-dash-panel-actions">
             <button id="btnRefreshAiSlots" class="pt-dash-btn" type="button">Refresh Models</button>

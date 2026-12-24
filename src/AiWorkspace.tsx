@@ -86,6 +86,8 @@ export interface AiWorkspaceProps {
   onResolveMentionMedia?: (
     mention: AiMentionRef
   ) => Promise<{ name: string; mimeType: string; base64: string } | null>;
+  sessionAudioCandidates?: Array<{ id: string; name: string; folder: string; sizeBytes?: number }>;
+  onLoadSessionAudio?: (candidateId: string) => Promise<{ name: string; blob: Blob } | null>;
 }
 
 const DEFAULT_BOT_CAPABILITIES: AiBotCapabilities = {
@@ -196,6 +198,8 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   onUseLibraryImageAsReference,
   onExecuteStudioActions,
   onResolveMentionMedia,
+  sessionAudioCandidates = [],
+  onLoadSessionAudio,
 }) => {
   const effectiveSettings = useMemo(
     () => normalizeAiSessionModelSettings(modelSettings),
@@ -205,6 +209,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   // Flexible draggable left sidebar state
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(256);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const isResizingRef = useRef(false);
 
   const [searchOpen, setSearchOpen] = useState(false);
@@ -218,8 +223,21 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   // Voice & Behavior state
   const [voiceState, setVoiceState] = useState<AiVoiceSystemState | null>(null);
   const [voiceSettings, setVoiceSettings] = useState<AiVoiceBehaviorSettings>(DEFAULT_AI_VOICE_BEHAVIOR_SETTINGS);
+  const [sessionDisabledCues, setSessionDisabledCues] = useState<string[]>([]);
   const [speakingActive, setSpeakingActive] = useState(false);
   const speechQueueRef = useRef(createVoiceSpeechQueueController());
+
+  const handleToggleSessionCue = useCallback((rawCueTag: string) => {
+    const normalized = String(rawCueTag || '')
+      .trim()
+      .replace(/^\[+|\]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (!normalized) return;
+    setSessionDisabledCues((prev) =>
+      prev.includes(normalized) ? prev.filter((k) => k !== normalized) : [...prev, normalized]
+    );
+  }, []);
 
   // Bot & Project state
   const [activeBotId, setActiveBotId] = useState<string | null>(null);
@@ -315,7 +333,8 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   const refreshVoiceState = useCallback(async () => {
     try {
-      const resp = await fetch('/api/voice/state');
+      const sid = sessionSnapshot.sessionId ? `?sessionId=${encodeURIComponent(sessionSnapshot.sessionId)}` : '';
+      const resp = await fetch(`/api/voice/state${sid}`);
       const data = await resp.json().catch(() => null);
       if (data && data.settings) {
         const normalized = normalizeAiVoiceBehaviorSettings(data.settings);
@@ -326,7 +345,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         } catch {}
       }
     } catch {}
-  }, []);
+  }, [sessionSnapshot.sessionId]);
 
   const updateVoiceSettings = useCallback(
     async (patch: Partial<AiVoiceBehaviorSettings>) => {
@@ -340,7 +359,10 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         const resp = await fetch('/api/voice/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
+          body: JSON.stringify({
+            ...patch,
+            ...(sessionSnapshot.sessionId ? { sessionId: sessionSnapshot.sessionId } : {}),
+          }),
         });
         const data = await resp.json().catch(() => null);
         if (data && data.settings) {
@@ -354,7 +376,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         }
       } catch {}
     },
-    [voiceSettings]
+    [voiceSettings, sessionSnapshot.sessionId]
   );
 
   useEffect(() => {
@@ -367,27 +389,43 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
 
   // Drag-to-resize sidebar (drag left past 120px to hide completely)
   useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!isResizingRef.current) return;
-      if (e.clientX < 120) {
+    const applyResizeX = (clientX: number) => {
+      if (clientX < 120) {
         setSidebarOpen(false);
         return;
       }
       setSidebarOpen(true);
-      setSidebarWidth(Math.max(180, Math.min(460, e.clientX)));
+      setSidebarWidth(Math.max(180, Math.min(460, clientX)));
+    };
+    const onMove = (e: MouseEvent) => {
+      if (!isResizingRef.current) return;
+      applyResizeX(e.clientX);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (!isResizingRef.current || !e.touches.length) return;
+      applyResizeX(e.touches[0].clientX);
     };
     const onUp = () => {
       if (isResizingRef.current) {
         isResizingRef.current = false;
+        setIsResizingSidebar(false);
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
       }
     };
     window.addEventListener('mousemove', onMove);
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('touchend', onUp);
+    window.addEventListener('touchcancel', onUp);
+    window.addEventListener('blur', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('touchend', onUp);
+      window.removeEventListener('touchcancel', onUp);
+      window.removeEventListener('blur', onUp);
     };
   }, []);
 
@@ -995,9 +1033,12 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
           taskHint,
           model: resolvedModel,
           voiceId: voiceSettings.voiceId,
+          voicePersonalityTitle: voiceSettings.personalityTitle || 'Natural',
           voicePersonality: voiceSettings.personalityInstructions,
           paralinguisticRate: voiceSettings.paralinguisticRate,
           customParalinguisticCues: voiceSettings.customParalinguisticCues,
+          disabledParalinguisticCues: sessionDisabledCues,
+          deletedParalinguisticCues: voiceSettings.deletedParalinguisticCues || [],
           voiceCallMode: Boolean(opts?.voiceCallMode),
           activeBot: activeBot
             ? {
@@ -1249,7 +1290,9 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
   const speakReplyOut = async (replyText: string) => {
     setSpeakingActive(true);
     try {
-      await speechQueueRef.current.speakStreaming(replyText, voiceSettings);
+      await speechQueueRef.current.speakStreaming(replyText, voiceSettings, undefined, {
+        disabledParalinguisticCues: sessionDisabledCues,
+      });
     } catch {
       // Errors surfaced inline during explicit tests or voice overlay
     } finally {
@@ -1588,7 +1631,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               setPlusMenuOpen((v) => !v);
             }}
             aria-label="Add files or actions"
-            title="Add files, @mention assets, or generate image"
             className="w-8 h-8 shrink-0 rounded-full bg-[#202024] hover:bg-zinc-700 text-zinc-200 flex items-center justify-center cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -1644,7 +1686,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               setModeMenuOpen((v) => !v);
             }}
             className="h-8 self-center inline-flex items-center justify-center gap-1 px-2.5 rounded-full hover:bg-zinc-800 text-xs font-semibold leading-none text-zinc-200 shrink-0 cursor-pointer"
-            title="Select session AI routing mode"
           >
             <span>{modeLabel[effectiveSettings.mode]}</span>
             <ChevronDown className="w-3 h-3 text-zinc-400" />
@@ -1707,7 +1748,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setSidebarOpen(false)}
-                title="Collapse sidebar"
+                title="Toggle sidebar"
                 aria-label="Collapse AI sidebar"
                 className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-[#202024] cursor-pointer"
               >
@@ -1719,7 +1760,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setSearchOpen((v) => !v);
                   if (searchOpen) setSearchQuery('');
                 }}
-                title="Search chats in this session"
+                title="Search"
                 aria-label="Search session chats"
                 className={`p-1.5 rounded-md cursor-pointer ${
                   searchOpen
@@ -1750,7 +1791,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             <button
               type="button"
               onClick={handleNewChat}
-              title="Start a new chat"
               className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl bg-[#202024]/80 hover:bg-[#27272c] border border-zinc-700/70 text-xs font-medium text-zinc-100 cursor-pointer"
             >
               <Plus className="w-4 h-4 text-zinc-200" />
@@ -1763,7 +1803,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setLibraryModalOpen(true)}
-              title="Open session images and media library"
               className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-[#202024] text-xs text-zinc-300 hover:text-zinc-100 cursor-pointer"
             >
               <ImageIcon className="w-4 h-4 text-zinc-400" />
@@ -1807,7 +1846,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={openCreateBotModal}
-                    title="Create a custom session bot"
                     className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#202024] text-xs text-zinc-300 hover:text-zinc-100 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5 text-zinc-400" />
@@ -1826,7 +1864,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                         type="button"
                         onClick={() => setActiveBotId((prev) => (prev === bot.id ? null : bot.id))}
                         className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
-                        title={bot.description}
                       >
                         <Bot className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
                         <span className="truncate">{bot.name}</span>
@@ -1835,7 +1872,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => openEditBotModal(bot)}
-                          title="Edit bot"
                           className="p-0.5 text-zinc-400 hover:text-zinc-100 cursor-pointer"
                         >
                           <Pencil className="w-3 h-3" />
@@ -1843,7 +1879,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => handleDeleteBot(bot.id)}
-                          title="Delete bot"
                           className="p-0.5 text-zinc-400 hover:text-red-400 cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -1889,7 +1924,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setActiveProjectId(null)}
-                    title="Show all chats in this session"
                     className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer ${
                       activeProjectId === null
                         ? 'text-zinc-100 bg-[#202024]/60'
@@ -1918,7 +1952,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteProject(prj.id)}
-                        title="Delete project"
                         className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-500 hover:text-red-400 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
@@ -1972,7 +2005,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleTogglePin(thr.id)}
-                                title={thr.pinned ? 'Unpin' : 'Pin'}
                                 className="p-0.5 text-zinc-400 hover:text-zinc-100 cursor-pointer"
                               >
                                 <Pin className="w-3 h-3" />
@@ -1983,7 +2015,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                                   setRenamingThreadId(thr.id);
                                   setRenameDraft(thr.title);
                                 }}
-                                title="Rename"
                                 className="p-0.5 text-zinc-400 hover:text-zinc-100 cursor-pointer"
                               >
                                 <Pencil className="w-3 h-3" />
@@ -1991,7 +2022,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleDeleteThread(thr.id)}
-                                title="Delete"
                                 className="p-0.5 text-zinc-400 hover:text-red-400 cursor-pointer"
                               >
                                 <Trash2 className="w-3 h-3" />
@@ -2012,15 +2042,24 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize AI sidebar"
-            title="Drag left to resize or hide sidebar"
+            data-resizing={isResizingSidebar ? 'true' : 'false'}
             onMouseDown={(e) => {
               e.preventDefault();
               isResizingRef.current = true;
+              setIsResizingSidebar(true);
               document.body.style.cursor = 'col-resize';
               document.body.style.userSelect = 'none';
             }}
-            className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-zinc-500/40 transition-colors"
-          />
+            onTouchStart={(e) => {
+              if (!e.touches.length) return;
+              isResizingRef.current = true;
+              setIsResizingSidebar(true);
+              document.body.style.userSelect = 'none';
+            }}
+            className="sidebar-resize-handle block absolute top-0 bottom-0 -right-[5px] w-2.5 cursor-col-resize z-20 select-none group touch-none"
+          >
+            <div className="sidebar-resize-indicator mx-auto h-full" />
+          </div>
         </aside>
       )}
 
@@ -2033,7 +2072,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                title="Show sidebar"
+                title="Toggle sidebar"
                 aria-label="Open AI sidebar"
                 className="p-1.5 rounded-md border border-zinc-800 bg-[#141417] hover:border-zinc-600 text-zinc-300 cursor-pointer"
               >
@@ -2073,7 +2112,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   ? 'bg-[#202024] border-zinc-600 text-zinc-100'
                   : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-[#141417]'
               }`}
-              title="Create or edit a session-integrated Bot"
             >
               <Bot className="w-3.5 h-3.5" />
               <span>{activeBot ? activeBot.name : 'Bot'}</span>
@@ -2138,7 +2176,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setSettingsMenuOpen((v) => !v)}
-              title="Settings — Voice & AI Models"
+              title="Settings — Voice & AI"
               aria-label="Settings"
               className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-[#141417] cursor-pointer"
             >
@@ -2154,7 +2192,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                     setSettingsSectionTab('voice');
                     setModelsModalOpen(true);
                   }}
-                  title="Configure voice, speed, personality, and custom voices"
                   className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
                 >
                   <AudioWaveform className="w-3.5 h-3.5 text-zinc-300" />
@@ -2170,7 +2207,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                     setSettingsSectionTab('models');
                     setModelsModalOpen(true);
                   }}
-                  title="Configure per-task AI model routing"
                   className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-800 text-xs text-zinc-100 text-left cursor-pointer"
                 >
                   <Sliders className="w-3.5 h-3.5 text-zinc-300" />
@@ -2206,7 +2242,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('/imagine ');
                   composerRef.current?.focus();
                 }}
-                title="Insert /imagine prompt for image generation"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <ImageIcon className="w-4 h-4 text-zinc-400" />
@@ -2218,7 +2253,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('Add a Lead Vocal track in Studio DAW with EQ3 7-Band and Dyn3 Compressor/Limiter inserted.');
                   composerRef.current?.focus();
                 }}
-                title="Fill a Studio DAW editing prompt"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <Sliders className="w-4 h-4 text-zinc-400" />
@@ -2230,7 +2264,6 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   setInputText('Write or polish lyrics on Sheet 1 matching our current BPM, key, and vibe.');
                   composerRef.current?.focus();
                 }}
-                title="Fill a lyrics writing or editing prompt"
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-[#141417] text-xs text-zinc-300 hover:text-zinc-100 text-left cursor-pointer"
               >
                 <Pencil className="w-4 h-4 text-zinc-400" />
@@ -2369,6 +2402,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
         speechQueue={speechQueueRef.current}
         onSubmitVoiceTurn={(spoken) => sendMessage(spoken, { skipAutoSpeak: true, voiceCallMode: true })}
         onSpeakingChange={setSpeakingActive}
+        sessionDisabledCues={sessionDisabledCues}
         onOpenVoiceSettings={() => {
           setVoiceOpen(false);
           setSettingsSectionTab('voice');
@@ -2633,6 +2667,15 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                   settings={voiceSettings}
                   speakingActive={speakingActive}
                   speechQueue={speechQueueRef.current}
+                  sessionId={sessionSnapshot.sessionId}
+                  sessionName={sessionSnapshot.sessionName}
+                  sessionAudioCandidates={sessionAudioCandidates}
+                  onLoadSessionAudio={onLoadSessionAudio}
+                  audioInputs={audioInputs}
+                  preferredAudioInputId={selectedAudioInputId}
+                  onRefreshAudioInputs={refreshAudioInputs}
+                  sessionDisabledCues={sessionDisabledCues}
+                  onToggleSessionCue={handleToggleSessionCue}
                   onUpdateSettings={updateVoiceSettings}
                   onRefreshVoiceState={refreshVoiceState}
                   onSpeakingChange={setSpeakingActive}
@@ -2648,7 +2691,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
                       slot.id === 'stt'
                         ? 'Browser SpeechRecognition / Gemini Audio'
                         : slot.id === 'tts'
-                        ? 'Chatterbox Nano / Kokoro 82M (or Browser SpeechSynthesis in Cloud)'
+                        ? 'Chatterbox-Turbo (350M) / Kokoro 82M (or Browser SpeechSynthesis in Cloud)'
                         : slot.reserved
                         ? 'Reserved Future Slot'
                         : resolveOptimalAiModelForTask(slot.task, { ...effectiveSettings, [slot.id]: 'auto' });

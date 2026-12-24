@@ -1,12 +1,13 @@
-"""Offline CPU AI Voice Engine: Chatterbox Nano (primary) + Kokoro 82M ONNX (rapid fallback).
+"""Offline AI Voice Engine: Chatterbox-Turbo (350M) + Kokoro 82M ONNX.
 
 Design invariants:
 1. $0 cost, zero external APIs, zero internet required for voice synthesis.
 2. Models stay loaded in memory once initialized (no per-message reloads).
 3. All model directories, voice profiles, caches, and temp buffers stay under AppPaths.root (D:).
-4. Hardware detection uses CPU-only inference reliably (never depends on 3 GB GTX 1060 VRAM).
-5. Honest controls: Chatterbox Nano exposes sampling temperature (Expressiveness) + paralinguistic tags,
-   and Speed/Volume via post-processing; Kokoro ONNX exposes native ONNX speed tensor.
+4. Chatterbox-Turbo (350M) uses smart CUDA (>= 2.5 GB free VRAM) with automatic CPU RAM fallback.
+5. Honest controls: Chatterbox-Turbo exposes sampling temperature (Expressiveness) + native
+   paralinguistic tags ([laugh], [sigh], [cough], [chuckle], etc.), and Speed/Volume via DSP;
+   Kokoro ONNX exposes native ONNX speed tensor.
 """
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import AppPaths, apply_process_cache_env
+from .voice_cloning_engine import (
+    CHATTERBOX_TURBO_REQUIRED_FILES,
+    VoiceCloningEngine,
+)
 from .voice_library import (
     CHATTERBOX_BUILTIN_VOICES,
     KOKORO_BUILTIN_VOICES,
@@ -34,16 +39,7 @@ from .voice_library import (
 )
 
 SAMPLE_RATE_HZ = 24000
-
-NANO_REQUIRED_FILES = [
-    "t3_nano_v1.safetensors",
-    "s3gen_meanflow.safetensors",
-    "ve.safetensors",
-    "t3_nano_v1.yaml",
-    "vocab.json",
-    "merges.txt",
-    "tokenizer_config.json",
-]
+TURBO_REQUIRED_FILES = list(CHATTERBOX_TURBO_REQUIRED_FILES)
 
 _ONES = [
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
@@ -363,35 +359,38 @@ def apply_post_processing_dsp(
 
     vol = max(0.0, min(1.5, float(volume if volume is not None else 1.0)))
     if abs(vol - 1.0) > 0.01:
-        arr = np.tanh(arr * vol) if vol > 1.0 else (arr * vol)
+        arr = arr * vol
+        over = np.abs(arr) > 0.94
+        if np.any(over):
+            arr = np.where(
+                over,
+                np.sign(arr) * (0.94 + 0.06 * np.tanh((np.abs(arr) - 0.94) / 0.12)),
+                arr,
+            )
+    fade = min(arr.size // 4, 120)
+    if fade > 1:
+        w = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade, dtype=np.float32) / fade))
+        arr[:fade] *= w
+        arr[-fade:] *= w[::-1]
     return arr
 
 
 class OfflineVoiceEngine:
-    """Manages singleton CPU-only Chatterbox Nano + Kokoro ONNX models with cancellation support."""
+    """Manages singleton Chatterbox-Turbo (350M) cloning engine + Kokoro ONNX models with cancellation support."""
 
     def __init__(self, paths: AppPaths, library: VoiceLibraryManager | None = None) -> None:
         self.paths = paths
         apply_process_cache_env(paths)
         self.library = library or VoiceLibraryManager(paths)
+        self.cloning_engine = VoiceCloningEngine(paths)
         self._lock = threading.RLock()
-        self._nano_model: Any = None
-        self._nano_dir_loaded: Path | None = None
         self._kokoro_sessions: dict[str, Any] = {}
         self._kokoro_tokenizer: dict[str, int] | None = None
         self._active_cancel_event = threading.Event()
         self._last_metrics: dict[str, Any] = {}
 
-    def resolve_nano_dir(self) -> Path | None:
-        candidates = [
-            self.paths.root / "resources" / "models" / "tts" / "chatterbox-nano",
-            self.paths.model_slot_dir("tts") / "chatterbox-nano",
-            self.paths.models_dir / "chatterbox-nano",
-        ]
-        for c in candidates:
-            if c.is_dir() and (c / "t3_nano_v1.safetensors").is_file() and (c / "s3gen_meanflow.safetensors").is_file():
-                return c
-        return None
+    def resolve_turbo_dir(self) -> Path | None:
+        return self.cloning_engine.primary_backend.resolve_model_dir(self.paths)
 
     def resolve_kokoro_dir(self) -> Path | None:
         candidates = [
@@ -430,13 +429,8 @@ class OfflineVoiceEngine:
         return None
 
     def get_model_status(self) -> dict[str, Any]:
-        nano_dir = self.resolve_nano_dir()
+        turbo_status = self.cloning_engine.get_status()
         kokoro_dir = self.resolve_kokoro_dir()
-        nano_missing = []
-        if nano_dir is not None:
-            for req in NANO_REQUIRED_FILES:
-                if not (nano_dir / req).is_file():
-                    nano_missing.append(req)
         kokoro_q8 = self._kokoro_onnx_path(kokoro_dir, "q8") if kokoro_dir else None
         kokoro_fp32 = (kokoro_dir / "onnx" / "model.onnx") if kokoro_dir and (kokoro_dir / "onnx" / "model.onnx").is_file() else None
         kokoro_voices_installed = []
@@ -449,20 +443,12 @@ class OfflineVoiceEngine:
             "offlineSpeechGuaranteed": True,
             "voiceSynthesisCost": "$0 / unlimited offline",
             "reasoningDependencyNote": (
-                "Speech synthesis and custom voice cloning run 100% offline with zero internet. "
+                "Speech synthesis and Chatterbox-Turbo (350M) voice cloning run 100% offline with zero internet. "
                 "The underlying chat reasoning model operates offline only when a local llama.cpp GGUF model is selected, "
                 "or online if Gemini API cloud routing is chosen."
             ),
             "hardware": detect_hardware_profile(),
-            "chatterboxNano": {
-                "installed": bool(nano_dir is not None and not nano_missing),
-                "loadedInMemory": self._nano_model is not None,
-                "modelDir": str(nano_dir) if nano_dir else str(self.paths.root / "resources" / "models" / "tts" / "chatterbox-nano"),
-                "missingFiles": nano_missing,
-                "repoId": "ResembleAI/chatterbox-nano",
-                "className": "ChatterboxTurboTTS(device='cpu', nano=True)",
-                "license": "MIT",
-            },
+            "chatterboxTurbo": turbo_status,
             "kokoroOnnx": {
                 "installed": bool(kokoro_q8 is not None and len(kokoro_voices_installed) > 0),
                 "loadedVariantsInMemory": list(self._kokoro_sessions.keys()),
@@ -491,22 +477,6 @@ class OfflineVoiceEngine:
         except Exception:
             pass
         return threads
-
-    def _ensure_chatterbox_nano_loaded(self, cpu_threads: int = 6) -> Any:
-        with self._lock:
-            nano_dir = self.resolve_nano_dir()
-            if nano_dir is None:
-                raise FileNotFoundError(
-                    "Chatterbox Nano model files were not found under D:\\MyAIApplication\\resources\\models\\tts\\chatterbox-nano."
-                )
-            if self._nano_model is not None and self._nano_dir_loaded == nano_dir:
-                return self._nano_model
-            self._configure_threads(cpu_threads)
-            from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
-
-            self._nano_model = ChatterboxTurboTTS.from_local(str(nano_dir), device="cpu", nano=True)
-            self._nano_dir_loaded = nano_dir
-            return self._nano_model
 
     def _ensure_kokoro_loaded(self, variant: str = "q8", cpu_threads: int = 6) -> tuple[Any, Path, dict[str, int]]:
         with self._lock:
@@ -574,15 +544,15 @@ class OfflineVoiceEngine:
         cpu_threads: int,
         paralinguistic_rate: int = 45,
         custom_cues: list[dict[str, Any]] | None = None,
+        disabled_cues: list[str] | None = None,
+        deleted_cues: list[str] | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         import numpy as np  # type: ignore
         from .paralinguistic_cues import (
-            apply_paralinguistic_rate_to_text,
             clamp_paralinguistic_rate,
             parse_text_with_paralinguistic_cues,
             splice_pcm_chunks,
             strip_all_paralinguistic_tags,
-            synthesize_paralinguistic_cue_pcm,
         )
 
         if not any(v["id"] == voice_id for v in KOKORO_BUILTIN_VOICES):
@@ -598,11 +568,20 @@ class OfflineVoiceEngine:
             )
 
         rate = clamp_paralinguistic_rate(paralinguistic_rate)
-        gated_text = apply_paralinguistic_rate_to_text(sentence, rate, custom_cues)
+        excluded_cues = [str(x) for x in list(disabled_cues or []) + list(deleted_cues or []) if str(x).strip()]
         segments = (
-            [{"kind": "text", "text": strip_all_paralinguistic_tags(gated_text, custom_cues)}]
+            [
+                {
+                    "kind": "text",
+                    "text": strip_all_paralinguistic_tags(sentence, custom_cues),
+                }
+            ]
             if rate <= 0
-            else parse_text_with_paralinguistic_cues(gated_text, custom_cues)
+            else parse_text_with_paralinguistic_cues(
+                sentence,
+                custom_cues,
+                excluded_cues=excluded_cues,
+            )
         )
 
         voices = np.fromfile(str(v_path), dtype=np.float32).reshape(-1, 1, 256)
@@ -611,19 +590,14 @@ class OfflineVoiceEngine:
 
         t0 = time.perf_counter()
         pcm_chunks: list[list[float]] = []
-        for si, seg in enumerate(segments):
+        for seg in segments:
             if seg["kind"] == "cue":
-                if rate > 0:
-                    pcm_chunks.append(
-                        synthesize_paralinguistic_cue_pcm(
-                            seg["style"],
-                            SAMPLE_RATE_HZ,
-                            k_voice,
-                            max(0.25, min(1.0, float(volume or 1.0))),
-                            custom_cues,
-                            1000 + si * 97 + len(seg["key"]) * 13,
-                        )
-                    )
+                # Keep Kokoro neural speech 100% pure — never inject synthetic oscillator/noise bursts.
+                # Only honor clean silent timing pauses when requested.
+                if rate > 0 and seg.get("style") in ("pause", "long_pause"):
+                    pause_ms = 520 if seg.get("style") == "long_pause" else 240
+                    pause_len = max(1, int(round(SAMPLE_RATE_HZ * (pause_ms / 1000.0))))
+                    pcm_chunks.append([0.0] * pause_len)
             else:
                 spoken_only = strip_all_paralinguistic_tags(seg["text"], custom_cues)
                 if not spoken_only:
@@ -645,7 +619,7 @@ class OfflineVoiceEngine:
                 pcm_chunks.append([float(x) for x in chunk_arr.reshape(-1)])
 
         elapsed = time.perf_counter() - t0
-        spliced = splice_pcm_chunks(pcm_chunks, SAMPLE_RATE_HZ, gap_ms=38)
+        spliced = splice_pcm_chunks(pcm_chunks, SAMPLE_RATE_HZ, gap_ms=28)
         arr = np.array(spliced, dtype=np.float32)
         duration_sec = float(arr.size) / SAMPLE_RATE_HZ
         wav_bytes = _pcm_float_to_wav_bytes(arr, SAMPLE_RATE_HZ)
@@ -662,7 +636,7 @@ class OfflineVoiceEngine:
         }
         return wav_bytes, metrics
 
-    def _synthesize_with_chatterbox_nano(
+    def _synthesize_with_chatterbox_turbo(
         self,
         sentence: str,
         *,
@@ -671,60 +645,42 @@ class OfflineVoiceEngine:
         expressiveness: float,
         volume: float,
         cpu_threads: int,
+        session_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        from chatterbox.tts_turbo import Conditionals  # type: ignore
-
-        model = self._ensure_chatterbox_nano_loaded(cpu_threads=cpu_threads)
-        nano_dir = self.resolve_nano_dir()
-        audio_prompt_path: str | None = None
+        ref_wav_path: Path | None = None
+        conds_path: Path | None = None
 
         if voice_id.startswith("custom_"):
-            profile = self.library.get_custom_voice(voice_id)
+            profile = self.library.get_custom_voice(
+                voice_id, session_dir=session_dir, session_id=session_id
+            )
             if not profile:
                 raise FileNotFoundError(f"Custom voice '{voice_id}' not found.")
-            conds_path = profile.get("condsPath")
-            ref_wav = profile.get("referenceWavPath")
-            if conds_path and Path(conds_path).is_file():
-                model.conds = Conditionals.load(conds_path, map_location="cpu").to("cpu")
-            elif ref_wav and Path(ref_wav).is_file():
-                t_cond = time.perf_counter()
-                model.prepare_conditionals(ref_wav, norm_loudness=True)
-                target_conds = Path(ref_wav).parent / "conds.pt"
-                model.conds.save(target_conds)
-                audio_prompt_path = None
-                _ = t_cond
-            else:
+            raw_ref = profile.get("referenceWavPath")
+            if not raw_ref or not Path(raw_ref).is_file():
                 raise FileNotFoundError(f"Reference WAV missing for custom voice '{voice_id}'.")
-        else:
-            # Built-in Nano default voice via conds.pt
-            if model.conds is None and nano_dir and (nano_dir / "conds.pt").is_file():
-                model.conds = Conditionals.load(nano_dir / "conds.pt", map_location="cpu").to("cpu")
+            ref_wav_path = Path(raw_ref)
+            conds_path = ref_wav_path.parent / "conds.pt"
 
-        temp_val = max(0.4, min(1.2, float(expressiveness or 0.8)))
-        t0 = time.perf_counter()
-        wav_tensor = model.generate(
+        arr_np, sr, clone_meta = self.cloning_engine.synthesize(
             sentence,
-            audio_prompt_path=audio_prompt_path,
-            temperature=temp_val,
-            top_p=0.95,
-            top_k=1000,
-            repetition_penalty=1.2,
-            norm_loudness=True,
+            reference_wav_path=ref_wav_path,
+            conds_path=conds_path,
+            backend_id="chatterbox_turbo",
+            expressiveness=expressiveness,
+            cpu_threads=cpu_threads,
         )
-        elapsed = time.perf_counter() - t0
-        arr_np = wav_tensor.squeeze(0).detach().cpu().numpy()
         arr = apply_post_processing_dsp(arr_np, speed=speed, volume=volume, apply_speed_resample=True)
         sample_count = int(arr.size) if hasattr(arr, "size") else len(arr)
-        duration_sec = float(sample_count) / getattr(model, "sr", SAMPLE_RATE_HZ)
-        wav_bytes = _pcm_float_to_wav_bytes(arr, getattr(model, "sr", SAMPLE_RATE_HZ))
+        duration_sec = float(sample_count) / float(sr or SAMPLE_RATE_HZ)
+        wav_bytes = _pcm_float_to_wav_bytes(arr, int(sr or SAMPLE_RATE_HZ))
         metrics = {
-            "engine": "chatterbox_nano",
+            **clone_meta,
+            "engine": "chatterbox_turbo",
             "voiceId": voice_id,
-            "processingSec": round(elapsed, 4),
             "audioDurationSec": round(duration_sec, 4),
-            "rtf": round(elapsed / max(0.001, duration_sec), 4),
-            "cpuThreads": cpu_threads,
-            "temperature": temp_val,
+            "rtf": round(float(clone_meta.get("processingSec") or 0.0) / max(0.001, duration_sec), 4),
             "postProcessedSpeed": speed,
         }
         return wav_bytes, metrics
@@ -741,28 +697,41 @@ class OfflineVoiceEngine:
         cpu_threads: int | None = None,
         paralinguistic_rate: int | None = None,
         custom_paralinguistic_cues: list[dict[str, Any]] | None = None,
+        disabled_paralinguistic_cues: list[str] | None = None,
+        deleted_paralinguistic_cues: list[str] | None = None,
+        is_preview: bool = False,
+        session_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Synthesize one text chunk locally using Chatterbox Nano primary -> Kokoro ONNX rapid fallback."""
+        """Synthesize one text chunk locally using Chatterbox-Turbo (350M) or Kokoro ONNX."""
         from .paralinguistic_cues import (
-            apply_paralinguistic_rate_to_text,
             clamp_paralinguistic_rate,
             normalize_custom_paralinguistic_cues,
+            sanitize_text_for_chatterbox_turbo,
         )
 
         settings = self.library.get_settings()
         eff_voice = str(voice_id or settings["voiceId"] or "chatterbox_default")
         eff_engine = str(engine_preference or settings["enginePreference"] or "auto")
+        if eff_engine.lower().startswith("chatterbox_"):
+            eff_engine = "chatterbox_turbo"
         eff_speed = float(speed if speed is not None else settings["speed"])
         eff_expr = float(expressiveness if expressiveness is not None else settings["expressiveness"])
         eff_vol = float(volume if volume is not None else settings["volume"])
         eff_threads = int(cpu_threads if cpu_threads in (4, 6, 8) else settings["cpuThreads"])
-        eff_rate = clamp_paralinguistic_rate(
+        eff_rate = 0 if is_preview else clamp_paralinguistic_rate(
             paralinguistic_rate if paralinguistic_rate is not None else settings.get("paralinguisticRate")
         )
         eff_custom = normalize_custom_paralinguistic_cues(
             custom_paralinguistic_cues
             if custom_paralinguistic_cues is not None
             else settings.get("customParalinguisticCues")
+        )
+        eff_disabled = list(disabled_paralinguistic_cues or [])
+        eff_deleted = list(
+            deleted_paralinguistic_cues
+            if deleted_paralinguistic_cues is not None
+            else (settings.get("deletedParalinguisticCues") or [])
         )
 
         clean_text = normalize_speech_text(text)
@@ -784,27 +753,40 @@ class OfflineVoiceEngine:
                 cpu_threads=eff_threads,
                 paralinguistic_rate=eff_rate,
                 custom_cues=eff_custom,
+                disabled_cues=eff_disabled,
+                deleted_cues=eff_deleted,
             )
             self._last_metrics = meta
             return wav_bytes, meta
 
-        # Primary: Chatterbox Nano (custom cloned voices & chatterbox_default)
-        gated_text = apply_paralinguistic_rate_to_text(clean_text, eff_rate, eff_custom)
+        # Primary: Chatterbox-Turbo (350M) — preserves native tags ([laugh], [sigh], [cough], [chuckle], etc.)
+        # in BOTH test previews and live AI Workspace spoken replies!
+        gated_text = sanitize_text_for_chatterbox_turbo(
+            clean_text,
+            custom_cues=eff_custom,
+            disabled_cues=eff_disabled,
+            deleted_cues=eff_deleted,
+        )
+        if not gated_text:
+            raise ValueError("Text to synthesize cannot be empty after tag sanitization.")
         try:
-            wav_bytes, meta = self._synthesize_with_chatterbox_nano(
+            wav_bytes, meta = self._synthesize_with_chatterbox_turbo(
                 gated_text,
                 voice_id=eff_voice,
                 speed=eff_speed,
                 expressiveness=eff_expr,
                 volume=eff_vol,
                 cpu_threads=eff_threads,
+                session_dir=session_dir,
+                session_id=session_id,
             )
             meta["paralinguisticRate"] = eff_rate
+            meta["sanitizedText"] = gated_text
             self._last_metrics = meta
             return wav_bytes, meta
         except Exception as primary_err:
             raise RuntimeError(
-                f"Voice '{eff_voice}' failed to synthesize with Chatterbox Nano: {primary_err}. "
+                f"Voice '{eff_voice}' failed to synthesize with Chatterbox-Turbo (350M): {primary_err}. "
                 "The application has not substituted another speaker."
             ) from primary_err
 
@@ -817,6 +799,8 @@ class OfflineVoiceEngine:
         speed: float | None = None,
         expressiveness: float | None = None,
         volume: float | None = None,
+        session_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield synthesized WAV chunks sentence-by-sentence while honoring cancellation."""
         self._active_cancel_event.clear()
@@ -832,6 +816,8 @@ class OfflineVoiceEngine:
                 speed=speed,
                 expressiveness=expressiveness,
                 volume=volume,
+                session_dir=session_dir,
+                session_id=session_id,
             )
             yield {
                 "index": idx,

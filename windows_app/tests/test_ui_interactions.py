@@ -2932,7 +2932,7 @@ vm.runInNewContext(appJsCode, sandbox);
             self.assertIn('<input type="file" accept="audio/*" multiple className="hidden" onChange={handleReferencePick} />', tsx)
             self.assertIn("openPreviewAudioRefLyricsModal", tsx)
             self.assertIn('<SquarePen className="w-3.5 h-3.5" />', tsx)
-            self.assertIn("title=\"Remove Audio Reference\"", tsx)
+            self.assertIn("title=\"Remove\"", tsx)
             self.assertIn('<X className="w-2.5 h-2.5" />', tsx)
             self.assertIn("runPreviewAiGeneration(trimmedPrompt ? 'prompt' : activeMode, { label: trimmedPrompt })", tsx)
             self.assertIn("lyricists: mappedActiveLyricists", tsx)

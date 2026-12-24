@@ -1,7 +1,7 @@
-"""Stage and SHA256-verify offline Chatterbox Nano & Kokoro 82M ONNX models onto D:.
+"""Stage and verify offline Chatterbox-Turbo (350M) & Kokoro 82M ONNX models onto D:.
 
 Run on the Windows build machine prior to packaging the NSIS installer so the
-final desktop installation at D:\\MyAIApplication launches with 100% offline
+final desktop installation at D:\\SongwriterAI launches with 100% offline
 weights and zero first-launch downloads.
 """
 
@@ -86,7 +86,7 @@ def download_hf_file(
 
 def verify_staged_tree(manifest: dict[str, Any], models_tts_dir: Path) -> dict[str, Any]:
     cb = manifest["primary_voice_engine"]
-    cb_dir = models_tts_dir / "chatterbox-nano"
+    cb_dir = models_tts_dir / "chatterbox-turbo"
     cb_results = []
     cb_ok = True
     for entry in cb["required_files"]:
@@ -125,14 +125,14 @@ def verify_staged_tree(manifest: dict[str, Any], models_tts_dir: Path) -> dict[s
         kok_results.append({"file": rel, "ok": ok, "bytes": actual_bytes, "sha256": actual_sha})
 
     return {
-        "chatterbox_nano": {"ok": cb_ok, "dir": str(cb_dir), "files": cb_results},
+        "chatterbox_turbo": {"ok": cb_ok, "dir": str(cb_dir), "files": cb_results},
         "kokoro_onnx": {"ok": kok_ok, "dir": str(kok_dir), "files": kok_results},
     }
 
 
 def stage_models(dest_root: Path, skip_fp32: bool = False, verify_only: bool = False) -> int:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    models_tts_dir = dest_root / "resources" / "models" / "tts"
+    models_tts_dir = dest_root / "models" / "tts"
     cache_dir = dest_root / ".stage_cache"
     models_tts_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -145,11 +145,11 @@ def stage_models(dest_root: Path, skip_fp32: bool = False, verify_only: bool = F
     if verify_only:
         report = verify_staged_tree(manifest, models_tts_dir)
         print(json.dumps(report, indent=2))
-        return 0 if (report["chatterbox_nano"]["ok"] and report["kokoro_onnx"]["ok"]) else 1
+        return 0 if (report["chatterbox_turbo"]["ok"] and report["kokoro_onnx"]["ok"]) else 1
 
     cb = manifest["primary_voice_engine"]
-    cb_dir = models_tts_dir / "chatterbox-nano"
-    print(f"Staging Chatterbox Nano ({cb['repo_id']} @ {cb['pinned_hf_commit']}) -> {cb_dir}")
+    cb_dir = models_tts_dir / "chatterbox-turbo"
+    print(f"Staging Chatterbox-Turbo (350M) ({cb['repo_id']} @ {cb['pinned_hf_commit']}) -> {cb_dir}")
     for entry in cb["required_files"]:
         res = download_hf_file(
             cb["repo_id"],
@@ -190,7 +190,7 @@ def stage_models(dest_root: Path, skip_fp32: bool = False, verify_only: bool = F
         print(f"  [VOICE] {res['file']}: {res['status']}")
 
     report = verify_staged_tree(manifest, models_tts_dir)
-    if not (report["chatterbox_nano"]["ok"] and report["kokoro_onnx"]["ok"]):
+    if not (report["chatterbox_turbo"]["ok"] and report["kokoro_onnx"]["ok"]):
         print("Verification failed after staging!", file=sys.stderr)
         return 1
     print("All offline voice models verified successfully.")
@@ -199,7 +199,7 @@ def stage_models(dest_root: Path, skip_fp32: bool = False, verify_only: bool = F
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stage offline voice models for Windows D: packaging.")
-    parser.add_argument("--dest", default=str(WINDOWS_APP_ROOT), help="Root containing resources/models/tts")
+    parser.add_argument("--dest", default=str(WINDOWS_APP_ROOT), help="Root containing models/tts")
     parser.add_argument("--skip-fp32", action="store_true", help="Skip optional 325.5MB FP32 Kokoro checkpoint")
     parser.add_argument("--verify-only", action="store_true", help="Only verify existing staged files")
     args = parser.parse_args()

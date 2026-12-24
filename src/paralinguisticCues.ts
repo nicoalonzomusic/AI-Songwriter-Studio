@@ -2,14 +2,8 @@
  * Shared cross-engine Paralinguistic Cue engine.
  *
  * Works across Browser (React + Kokoro WASM FP32/Q8), Node (server.ts + Kokoro Node),
- * and future TTS/AI engines without leaking bracketed tag names into spoken text.
- *
- * Guarantees:
- * - Zero literal reading of `[laugh]`, `[chuckle]`, `[sigh]`, `[clear throat]`, `[gasp]`, `[cough]`, etc.
- * - Natural contextual cue emission & selection without manual tag clicking.
- * - Exact 0%–100% rate matching via deterministic phase accumulator (0% = completely OFF).
- * - User-defined custom paralinguistic cues factored into both LLM prompts and TTS synthesis.
- * - Realistic procedural PCM vocalization rendering + smooth WAV/PCM splicing for non-native engines.
+ * Chatterbox-Turbo (350M) (custom cloned voices), and future TTS/AI engines without leaking bracketed
+ * tag names into spoken text or introducing synthetic static distortion.
  */
 
 export type ParalinguisticAcousticStyle =
@@ -41,7 +35,8 @@ export type ParalinguisticAcousticStyle =
   | 'sob'
   | 'whoa'
   | 'cheer'
-  | 'phew';
+  | 'phew'
+  | 'tone_directive';
 
 export interface ParalinguisticCueDefinition {
   id: string;
@@ -53,11 +48,12 @@ export interface ParalinguisticCueDefinition {
   defaultDurationMs: number;
   aliases?: string[];
   description: string;
+  category?: 'vocal' | 'emotion' | 'character';
 }
 
 export interface CustomParalinguisticCue {
   id: string;
-  tag: string; // normalized lowercase without brackets internally or with brackets for display
+  tag: string;
   style: ParalinguisticAcousticStyle;
   triggers: string[];
   description?: string;
@@ -77,6 +73,7 @@ export const PARALINGUISTIC_ACOUSTIC_STYLE_OPTIONS: Array<{
   value: ParalinguisticAcousticStyle;
   label: string;
 }> = [
+  { value: 'tone_directive', label: 'AI Tone / Character / Vibe' },
   { value: 'laugh', label: 'Laugh' },
   { value: 'chuckle', label: 'Chuckle' },
   { value: 'giggle', label: 'Giggle' },
@@ -103,7 +100,7 @@ export const PARALINGUISTIC_ACOUSTIC_STYLE_OPTIONS: Array<{
   { value: 'whoa', label: 'Whoa (warm surprise)' },
   { value: 'cheer', label: 'Cheer' },
   { value: 'phew', label: 'Phew (relief)' },
-  { value: 'whisper_breath', label: 'Soft breath' },
+  { value: 'whisper_breath', label: 'Soft breath / Intimate whisper' },
   { value: 'pause', label: 'Natural pause' },
   { value: 'long_pause', label: 'Long pause' },
 ];
@@ -119,6 +116,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 620,
     aliases: ['laughs', 'laughter', 'laughing'],
     description: 'Warm, lively laugh on genuinely funny lines',
+    category: 'vocal',
   },
   {
     id: 'chuckle',
@@ -130,6 +128,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 420,
     aliases: ['chuckles', 'chuckling', 'soft laugh'],
     description: 'Soft natural chuckle for playful or lighthearted moments',
+    category: 'vocal',
   },
   {
     id: 'giggle',
@@ -141,6 +140,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 460,
     aliases: ['giggles', 'giggling'],
     description: 'Light bright giggle on cute or cheeky thoughts',
+    category: 'vocal',
   },
   {
     id: 'snicker',
@@ -152,6 +152,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 360,
     aliases: ['snickers', 'snickering'],
     description: 'Brief restrained snicker',
+    category: 'vocal',
   },
   {
     id: 'sigh',
@@ -163,6 +164,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 560,
     aliases: ['sighs', 'sighing', 'soft sigh'],
     description: 'Thoughtful or wistful sigh when something feels heavy or problematic',
+    category: 'vocal',
   },
   {
     id: 'heavy_sigh',
@@ -174,6 +176,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 760,
     aliases: ['deep sigh'],
     description: 'Longer deeper sigh on heavy or exasperated realizations',
+    category: 'vocal',
   },
   {
     id: 'exhale',
@@ -185,6 +188,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 440,
     aliases: ['exhales', 'breathes out', 'breath out'],
     description: 'Relaxed breath out',
+    category: 'vocal',
   },
   {
     id: 'inhale',
@@ -196,6 +200,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 280,
     aliases: ['inhales', 'sharp inhale', 'deep breath', 'breathes in', 'breath'],
     description: 'Quick natural intake of breath before an important line',
+    category: 'vocal',
   },
   {
     id: 'gasp',
@@ -207,6 +212,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 360,
     aliases: ['gasps', 'gasping'],
     description: 'Surprise, shock, or sudden concern gasp',
+    category: 'vocal',
   },
   {
     id: 'sharp_gasp',
@@ -218,6 +224,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 290,
     aliases: ['quick gasp'],
     description: 'Quick startled gasp',
+    category: 'vocal',
   },
   {
     id: 'hmm',
@@ -229,6 +236,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 420,
     aliases: ['hm', 'hmmm', 'thinking', 'murmur'],
     description: 'Thoughtful closed-mouth hum while considering an idea',
+    category: 'vocal',
   },
   {
     id: 'uh_huh',
@@ -240,6 +248,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 310,
     aliases: ['uh huh'],
     description: 'Natural conversational agreement sound',
+    category: 'vocal',
   },
   {
     id: 'mhm',
@@ -251,6 +260,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 320,
     aliases: ['mm-hmm', 'mmhmm'],
     description: 'Warm acknowledging mhm',
+    category: 'vocal',
   },
   {
     id: 'clear_throat',
@@ -262,6 +272,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 390,
     aliases: ['clears throat', 'throat clear', 'ahem'],
     description: 'Subtle natural throat clear before refocusing',
+    category: 'vocal',
   },
   {
     id: 'cough',
@@ -273,6 +284,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 360,
     aliases: ['coughs', 'coughing', 'soft cough'],
     description: 'Brief realistic cough transient',
+    category: 'vocal',
   },
   {
     id: 'sniff',
@@ -284,6 +296,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 250,
     aliases: ['sniffs', 'sniffle'],
     description: 'Light emotional sniff',
+    category: 'vocal',
   },
   {
     id: 'snort',
@@ -295,6 +308,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 260,
     aliases: ['snorts'],
     description: 'Brief amused or skeptical snort',
+    category: 'vocal',
   },
   {
     id: 'yawn',
@@ -306,6 +320,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 780,
     aliases: ['yawns', 'yawning'],
     description: 'Soft drowsy yawn',
+    category: 'vocal',
   },
   {
     id: 'groan',
@@ -317,6 +332,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 520,
     aliases: ['groans', 'groaning', 'ugh'],
     description: 'Expressive low groan',
+    category: 'vocal',
   },
   {
     id: 'scoff',
@@ -328,6 +344,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 300,
     aliases: ['scoffs'],
     description: 'Short incredulous scoff',
+    category: 'vocal',
   },
   {
     id: 'whisper',
@@ -339,6 +356,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 290,
     aliases: ['whispers', 'whispering', 'soft breath'],
     description: 'Hushed intimate breath cue',
+    category: 'emotion',
   },
   {
     id: 'pause',
@@ -350,6 +368,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 380,
     aliases: ['short pause', 'beat'],
     description: 'Clean conversational beat',
+    category: 'vocal',
   },
   {
     id: 'long_pause',
@@ -361,6 +380,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 820,
     aliases: ['silence'],
     description: 'Dramatic reflective pause',
+    category: 'vocal',
   },
   {
     id: 'shush',
@@ -372,6 +392,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 390,
     aliases: ['shh', 'shhh'],
     description: 'Gentle hushing sound',
+    category: 'vocal',
   },
   {
     id: 'smack',
@@ -383,6 +404,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 130,
     aliases: ['lip smack'],
     description: 'Subtle natural lip smack',
+    category: 'vocal',
   },
   {
     id: 'tsks',
@@ -394,6 +416,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 230,
     aliases: ['tsk', 'tut'],
     description: 'Quick sympathetic or playful tsk',
+    category: 'vocal',
   },
   {
     id: 'hum',
@@ -405,6 +428,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 560,
     aliases: ['hums', 'humming'],
     description: 'Warm melodic closed-mouth hum',
+    category: 'vocal',
   },
   {
     id: 'pant',
@@ -416,6 +440,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 420,
     aliases: ['pants', 'panting'],
     description: 'Brief breathy pant',
+    category: 'vocal',
   },
   {
     id: 'sob',
@@ -427,6 +452,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 520,
     aliases: ['sobs', 'weeping'],
     description: 'Soft emotional sob breath',
+    category: 'vocal',
   },
   {
     id: 'whoa',
@@ -438,6 +464,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 390,
     aliases: ['woah'],
     description: 'Warm impressed whoa inflection',
+    category: 'vocal',
   },
   {
     id: 'cheer',
@@ -449,6 +476,7 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 480,
     aliases: ['cheers', 'woohoo', 'yay'],
     description: 'Bright upbeat celebratory sound',
+    category: 'vocal',
   },
   {
     id: 'phew',
@@ -460,6 +488,236 @@ export const BUILTIN_PARALINGUISTIC_CUES: ParalinguisticCueDefinition[] = [
     defaultDurationMs: 450,
     aliases: ['relieved sigh'],
     description: 'Soft relieved breath out',
+    category: 'vocal',
+  },
+  // Rich Creative Emotional, Relational, Humor & Character Cues
+  {
+    id: 'intimate',
+    tag: '[intimate]',
+    label: 'Intimate',
+    style: 'tone_directive',
+    triggers: ['close to you', 'late night', 'just us', 'intimate'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['close', 'velvet'],
+    description: 'Low, warm, close-mic intimate tone',
+    category: 'emotion',
+  },
+  {
+    id: 'flirty',
+    tag: '[flirty]',
+    label: 'Flirty',
+    style: 'tone_directive',
+    triggers: ['flirt', 'wink', 'charming', 'handsome', 'gorgeous', 'miss me'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['flirting', 'flirtatious'],
+    description: 'Charming, playful, magnetic flirting delivery',
+    category: 'emotion',
+  },
+  {
+    id: 'tease',
+    tag: '[tease]',
+    label: 'Tease',
+    style: 'tone_directive',
+    triggers: ['teasing', 'oh really', 'betcha', 'admit it'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['teasing', 'playful tease'],
+    description: 'Cheeky, knowing tease',
+    category: 'emotion',
+  },
+  {
+    id: 'breathy',
+    tag: '[breathy]',
+    label: 'Breathy',
+    style: 'whisper_breath',
+    triggers: ['breathless', 'shiver', 'closer', 'touch'],
+    placement: 'before',
+    defaultDurationMs: 220,
+    aliases: ['soft breathy', 'airy'],
+    description: 'Soft airy breathy delivery',
+    category: 'emotion',
+  },
+  {
+    id: 'naughty',
+    tag: '[naughty]',
+    label: 'Naughty',
+    style: 'tone_directive',
+    triggers: ['naughty', 'trouble', 'bad idea', 'after dark', 'mischief'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['wicked', 'bold'],
+    description: 'Mischievous, provocative, unfiltered edge',
+    category: 'emotion',
+  },
+  {
+    id: 'sweet',
+    tag: '[sweet]',
+    label: 'Sweet / Nice',
+    style: 'tone_directive',
+    triggers: ['kind of you', 'precious', 'angel', 'sweetheart', 'glad you asked'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['nice', 'kind', 'affectionate'],
+    description: 'Warm, caring, tender affection',
+    category: 'emotion',
+  },
+  {
+    id: 'gentle',
+    tag: '[gentle]',
+    label: 'Gentle',
+    style: 'tone_directive',
+    triggers: ['take your time', 'easy now', 'don’t worry', 'dont worry', 'breathe'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['soothing', 'calm', 'tender'],
+    description: 'Soft, patient, reassuring cadence',
+    category: 'emotion',
+  },
+  {
+    id: 'happy',
+    tag: '[happy]',
+    label: 'Happy',
+    style: 'tone_directive',
+    triggers: ['so happy', 'thrilled', 'bright', 'sunshine', 'loving this'],
+    placement: 'before',
+    defaultDurationMs: 150,
+    aliases: ['joyful', 'upbeat', 'cheerful'],
+    description: 'Smiling, radiant, upbeat energy',
+    category: 'emotion',
+  },
+  {
+    id: 'optimistic',
+    tag: '[optimistic]',
+    label: 'Optimistic',
+    style: 'tone_directive',
+    triggers: ['we got this', 'bright side', 'make it happen', 'promising'],
+    placement: 'before',
+    defaultDurationMs: 150,
+    aliases: ['hopeful', 'encouraging'],
+    description: 'Confident, forward-looking enthusiasm',
+    category: 'emotion',
+  },
+  {
+    id: 'playful',
+    tag: '[playful]',
+    label: 'Playful',
+    style: 'tone_directive',
+    triggers: ['let’s mess around', 'plot twist', 'watch this', 'fun'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['spirited', 'lively'],
+    description: 'Animated, bouncy, high-spirited inflection',
+    category: 'emotion',
+  },
+  {
+    id: 'silly',
+    tag: '[silly]',
+    label: 'Silly',
+    style: 'tone_directive',
+    triggers: ['ridiculous', 'goofy', 'weird', 'bananas', 'absurd'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['goofy', 'zany'],
+    description: 'Lighthearted whimsical silliness',
+    category: 'emotion',
+  },
+  {
+    id: 'roasting',
+    tag: '[roasting]',
+    label: 'Roasting',
+    style: 'tone_directive',
+    triggers: ['roast', 'clown', 'trash talk', 'be real', 'exposed'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['roast', 'savage', 'burn'],
+    description: 'Sharp, hilarious, zero-mercy comic roast',
+    category: 'emotion',
+  },
+  {
+    id: 'sarcastic',
+    tag: '[sarcastic]',
+    label: 'Sarcastic',
+    style: 'tone_directive',
+    triggers: ['sure thing', 'totally believable', 'oh great', 'genius move'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['deadpan', 'dry wit'],
+    description: 'Dry, deadpan, razor-sharp sarcasm',
+    category: 'emotion',
+  },
+  {
+    id: 'angry',
+    tag: '[angry]',
+    label: 'Angry',
+    style: 'tone_directive',
+    triggers: ['furious', 'pissed', 'infuriating', 'unacceptable', 'sick of this'],
+    placement: 'before',
+    defaultDurationMs: 160,
+    aliases: ['furious', 'intense', 'heated'],
+    description: 'Fierce, forceful, fired-up intensity',
+    category: 'emotion',
+  },
+  {
+    id: 'heroic',
+    tag: '[heroic voice]',
+    label: 'Heroic Voice',
+    style: 'tone_directive',
+    triggers: ['suit up', 'save the city', 'destiny', 'justice'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['superhero', 'vigilante', 'batman tone'],
+    description: 'Gritty, commanding superhero / vigilante cadence',
+    category: 'character',
+  },
+  {
+    id: 'villain_chuckle',
+    tag: '[villain grin]',
+    label: 'Villain Grin',
+    style: 'chuckle',
+    triggers: ['master plan', 'fooled them', 'empire', 'revenge'],
+    placement: 'before',
+    defaultDurationMs: 220,
+    aliases: ['evil grin', 'menacing'],
+    description: 'Smooth theatrical anti-hero / villain smirk',
+    category: 'character',
+  },
+  {
+    id: 'narrator',
+    tag: '[narrator tone]',
+    label: 'Narrator Tone',
+    style: 'tone_directive',
+    triggers: ['once upon', 'chapter one', 'in a world', 'story goes'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['storyteller', 'cinematic narrator'],
+    description: 'Cinematic dramatic storyteller framing',
+    category: 'character',
+  },
+  {
+    id: 'news_anchor',
+    tag: '[news anchor]',
+    label: 'Reporter / Anchor',
+    style: 'tone_directive',
+    triggers: ['breaking news', 'live report', 'exclusive', 'headline'],
+    placement: 'before',
+    defaultDurationMs: 150,
+    aliases: ['reporter', 'broadcast'],
+    description: 'Crisp live investigative broadcaster cadence',
+    category: 'character',
+  },
+  {
+    id: 'fantasy',
+    tag: '[fantasy bard]',
+    label: 'Fantasy Roleplay',
+    style: 'tone_directive',
+    triggers: ['tavern', 'quest', 'dragon', 'kingdom', 'spell'],
+    placement: 'before',
+    defaultDurationMs: 180,
+    aliases: ['fantasy', 'mythic'],
+    description: 'Rich imaginative fantasy character delivery',
+    category: 'character',
   },
 ];
 
@@ -499,40 +757,49 @@ export function normalizeCustomParalinguisticCues(input: unknown): CustomParalin
     if (!item || typeof item !== 'object') continue;
     const raw = item as Record<string, unknown>;
     const key = normalizeCueTagKey(String(raw.tag || ''));
-    if (!key || key.length > 36 || seen.has(key)) continue;
+    if (!key || key.length > 160 || seen.has(key)) continue;
     seen.add(key);
-    const styleRaw = String(raw.style || 'chuckle') as ParalinguisticAcousticStyle;
-    const style: ParalinguisticAcousticStyle = validStyles.has(styleRaw) ? styleRaw : 'chuckle';
+    const styleRaw = String(raw.style || 'tone_directive') as ParalinguisticAcousticStyle;
+    const style: ParalinguisticAcousticStyle = validStyles.has(styleRaw) ? styleRaw : 'tone_directive';
     const triggers = Array.isArray(raw.triggers)
       ? raw.triggers
           .map((t) => String(t || '').trim().toLowerCase())
           .filter(Boolean)
-          .slice(0, 12)
+          .slice(0, 20)
       : String(raw.triggers || '')
           .split(',')
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean)
-          .slice(0, 12);
-    const description = String(raw.description || '').trim().slice(0, 140);
+          .slice(0, 20);
+    const description = String(raw.description || '').trim().slice(0, 500);
     out.push({
-      id: String(raw.id || `custom_${key.replace(/[^a-z0-9]+/g, '_')}`).slice(0, 48),
+      id: String(raw.id || `custom_${key.replace(/[^a-z0-9]+/g, '_')}_${out.length}`).slice(0, 72),
       tag: `[${key}]`,
       style,
       triggers,
       ...(description ? { description } : {}),
     });
-    if (out.length >= 40) break;
   }
   return out;
 }
 
-function buildCueLookup(customCues: CustomParalinguisticCue[] = []): Map<
-  string,
-  { tag: string; style: ParalinguisticAcousticStyle; isCustom: boolean }
-> {
+function buildExcludedKeySet(disabledCues: string[] = [], deletedCues: string[] = []): Set<string> {
+  const set = new Set<string>();
+  for (const raw of [...disabledCues, ...deletedCues]) {
+    const k = normalizeCueTagKey(String(raw || ''));
+    if (k) set.add(k);
+  }
+  return set;
+}
+
+function buildCueLookup(
+  customCues: CustomParalinguisticCue[] = [],
+  excludedKeys?: Set<string>
+): Map<string, { tag: string; style: ParalinguisticAcousticStyle; isCustom: boolean }> {
   const map = new Map<string, { tag: string; style: ParalinguisticAcousticStyle; isCustom: boolean }>();
   for (const cue of BUILTIN_PARALINGUISTIC_CUES) {
     const key = normalizeCueTagKey(cue.tag);
+    if (excludedKeys?.has(key) || excludedKeys?.has(cue.id.toLowerCase())) continue;
     map.set(key, { tag: cue.tag, style: cue.style, isCustom: false });
     map.set(cue.id.replace(/_/g, ' '), { tag: cue.tag, style: cue.style, isCustom: false });
     if (cue.aliases) {
@@ -543,6 +810,7 @@ function buildCueLookup(customCues: CustomParalinguisticCue[] = []): Map<
   }
   for (const custom of normalizeCustomParalinguisticCues(customCues)) {
     const key = normalizeCueTagKey(custom.tag);
+    if (excludedKeys?.has(key)) continue;
     map.set(key, { tag: custom.tag, style: custom.style, isCustom: true });
   }
   return map;
@@ -559,17 +827,19 @@ const GENERIC_NON_CUE_BRACKET =
  */
 export function resolveParalinguisticCue(
   rawBracketContent: string,
-  customCues: CustomParalinguisticCue[] = []
+  customCues: CustomParalinguisticCue[] = [],
+  excludedCues: string[] = []
 ): { tag: string; key: string; style: ParalinguisticAcousticStyle; isCustom: boolean } | null {
   const key = normalizeCueTagKey(rawBracketContent);
   if (!key || KNOWN_SONG_SECTION_WORDS.test(key) || GENERIC_NON_CUE_BRACKET.test(key)) return null;
-  const lookup = buildCueLookup(customCues);
+  const excludedSet = excludedCues.length ? buildExcludedKeySet(excludedCues) : undefined;
+  const lookup = buildCueLookup(customCues, excludedSet);
   const direct = lookup.get(key);
   if (direct) return { tag: direct.tag, key: normalizeCueTagKey(direct.tag), style: direct.style, isCustom: direct.isCustom };
 
   // Handle combined/descriptive variants like "soft chuckle", "nervous laugh", "deep sigh", "quiet gasp"
   const words = key.split(' ');
-  if (words.length <= 3) {
+  if (words.length <= 4) {
     for (const word of words) {
       const hit = lookup.get(word);
       if (hit) return { tag: hit.tag, key: normalizeCueTagKey(hit.tag), style: hit.style, isCustom: hit.isCustom };
@@ -582,8 +852,8 @@ export function resolveParalinguisticCue(
 }
 
 /**
- * Remove ALL bracketed paralinguistic tags from text so no TTS engine can ever read tag words out loud.
- * Leaves normal prose clean and spacing natural.
+ * Remove ALL bracketed paralinguistic tags (including disabled, deleted, built-in, and custom cues)
+ * from text so no TTS engine can ever read tag words out loud.
  */
 export function stripAllParalinguisticTags(
   text: string,
@@ -591,20 +861,25 @@ export function stripAllParalinguisticTags(
 ): string {
   if (!text) return '';
   let out = String(text);
-  // Also strip asterisk stage directions like *chuckles*, *sighs*, *laughs*
-  out = out.replace(/\*([a-zA-Z][a-zA-Z\s-]{1,24})\*/g, (match, inner) => {
-    return resolveParalinguisticCue(inner, customCues) ? ' ' : match;
+  // Strip asterisk stage directions like *chuckles*, *sighs*, *laughs*, *winks*
+  out = out.replace(/\*([a-zA-Z][a-zA-Z\s-]{1,42})\*/g, (match, inner) => {
+    return resolveParalinguisticCue(inner, customCues) || /^[a-z\s-]{2,26}s?$/i.test(String(inner).trim())
+      ? ' '
+      : match;
   });
-  out = out.replace(/\[([^\]\r\n]{1,42})\]/g, (match, inner) => {
+  out = out.replace(/\[([^\]\r\n]{1,180})\]/g, (match, inner) => {
     if (resolveParalinguisticCue(inner, customCues)) return ' ';
     const trimmed = String(inner).trim();
-    // Strip unknown short lowercase cue-like tokens too (e.g. [chuckles softly], [gasp!], [light laugh])
-    if (/^[a-z][a-z\s'!.,-]{1,28}$/i.test(trimmed) && !KNOWN_SONG_SECTION_WORDS.test(trimmed) && !trimmed.includes('http')) {
+    if (
+      /^[a-z0-9][a-z0-9\s'!.,:;/&()_-]{0,140}$/i.test(trimmed) &&
+      !KNOWN_SONG_SECTION_WORDS.test(trimmed) &&
+      !GENERIC_NON_CUE_BRACKET.test(trimmed) &&
+      !trimmed.includes('http')
+    ) {
       return ' ';
     }
     return match;
   });
-  // Normalize whitespace and orphan punctuation left behind by stripped tags
   out = out
     .replace(/\s+([,.;:!?])/g, '$1')
     .replace(/([,.;:!?])\s*([,.;:!?])/g, '$1')
@@ -618,13 +893,6 @@ export function createParalinguisticRateState(): ParalinguisticRateState {
   return { accumulator: 0, eligibleCount: 0, emittedCount: 0 };
 }
 
-/**
- * Exact phase-accumulator (Bresenham) rate matcher:
- * - rate = 0   -> NEVER emits (strictly 0%)
- * - rate = 100 -> ALWAYS emits (strictly 100%)
- * - rate = 50  -> emits every other eligible slot (exact 50% over N slots)
- * - rate = 25  -> emits 1 in 4 eligible slots (exact 25%)
- */
 export function shouldEmitCueAtRate(
   ratePercent: number,
   state: ParalinguisticRateState
@@ -645,9 +913,6 @@ export function shouldEmitCueAtRate(
   return false;
 }
 
-/**
- * Stateless slot check matching exact percentage rate (e.g. for batch evaluation/tests).
- */
 export function shouldEmitCueForSlot(ratePercent: number, slotIndex: number): boolean {
   const rate = clampParalinguisticRate(ratePercent);
   if (rate <= 0) return false;
@@ -664,14 +929,15 @@ function escapeRegExp(s: string): string {
 function detectContextualCueForClause(
   clause: string,
   customCues: CustomParalinguisticCue[] = [],
-  lastCueTag?: string
+  lastCueTag?: string,
+  excludedKeys?: Set<string>
 ): { tag: string; placement: 'before' | 'after' } | null {
   const lower = clause.toLowerCase().trim();
   if (!lower || lower.length < 3) return null;
 
-  // 1. Custom cues checked first so user customizations naturally take priority when triggered
   const normalizedCustom = normalizeCustomParalinguisticCues(customCues);
   for (const c of normalizedCustom) {
+    if (excludedKeys?.has(normalizeCueTagKey(c.tag))) continue;
     for (const trig of c.triggers) {
       if (!trig) continue;
       if (lower.includes(trig)) {
@@ -680,9 +946,10 @@ function detectContextualCueForClause(
     }
   }
 
-  // 2. Built-in trigger matching across the full catalog
   const candidates: Array<{ tag: string; placement: 'before' | 'after'; score: number }> = [];
   for (const cue of BUILTIN_PARALINGUISTIC_CUES) {
+    const key = normalizeCueTagKey(cue.tag);
+    if (excludedKeys?.has(key) || excludedKeys?.has(cue.id.toLowerCase())) continue;
     if (!cue.triggers.length) continue;
     for (const trig of cue.triggers) {
       const re = new RegExp(`(^|[^a-z0-9])${escapeRegExp(trig)}([^a-z0-9]|$)`, 'i');
@@ -699,19 +966,18 @@ function detectContextualCueForClause(
     }
   }
 
-  // Punctuation / emotional shape heuristics for surprise or laughter when no exact keyword matched
   if (!candidates.length) {
-    if (/^(oh|wait|what|whoa|wow|no way|stop|hold on)\b/i.test(lower) && /!|\?/.test(lower)) {
+    if (/^(oh|wait|what|whoa|wow|no way|stop|hold on)\b/i.test(lower) && /!|\?/.test(lower) && !excludedKeys?.has('gasp')) {
       candidates.push({ tag: '[gasp]', placement: 'before', score: 1.1 });
-    } else if (/\bha(ha)+\b/i.test(lower)) {
+    } else if (/\bha(ha)+\b/i.test(lower) && !excludedKeys?.has('laugh')) {
       candidates.push({ tag: '[laugh]', placement: 'after', score: 1.5 });
-    } else if (/\bheh?\b|\blmao\b|\blol\b/i.test(lower)) {
+    } else if ((/\bheh?\b|\blmao\b|\blol\b/i.test(lower)) && !excludedKeys?.has('chuckle')) {
       candidates.push({ tag: '[chuckle]', placement: 'after', score: 1.3 });
-    } else if (/\.\.\./.test(clause) && lower.length > 18) {
+    } else if (/\.\.\./.test(clause) && lower.length > 18 && !excludedKeys?.has('hmm')) {
       candidates.push({ tag: '[hmm]', placement: 'before', score: 0.7 });
-    } else if (lower.endsWith('!') && lower.length > 14 && /great|love|yes|awesome|nice|cool|fun|sweet/.test(lower)) {
+    } else if (lower.endsWith('!') && lower.length > 14 && /great|love|yes|awesome|nice|cool|fun|sweet/.test(lower) && !excludedKeys?.has('cheer')) {
       candidates.push({ tag: '[cheer]', placement: 'after', score: 0.75 });
-    } else if (lower.includes('?') && lower.length > 16) {
+    } else if (lower.includes('?') && lower.length > 16 && !excludedKeys?.has('hmm')) {
       candidates.push({ tag: '[hmm]', placement: 'before', score: 0.55 });
     }
   }
@@ -721,9 +987,6 @@ function detectContextualCueForClause(
   return { tag: candidates[0].tag, placement: candidates[0].placement };
 }
 
-/**
- * Fallback natural cue pool used at higher rates when a clause has no explicit trigger keyword.
- */
 const NEUTRAL_ROTATION_CUES: Array<{ tag: string; placement: 'before' | 'after' }> = [
   { tag: '[inhale]', placement: 'before' },
   { tag: '[hmm]', placement: 'before' },
@@ -735,17 +998,14 @@ const NEUTRAL_ROTATION_CUES: Array<{ tag: string; placement: 'before' | 'after' 
   { tag: '[clear throat]', placement: 'before' },
 ];
 
-/**
- * Parse text into alternating speech text and cue segments.
- * Never returns literal `[laugh]`, `[chuckle]`, etc. inside `kind: 'text'` segments.
- */
 export function parseTextWithParalinguisticCues(
   text: string,
-  customCues: CustomParalinguisticCue[] = []
+  customCues: CustomParalinguisticCue[] = [],
+  excludedCues: string[] = []
 ): CueSegment[] {
   if (!text) return [];
   const raw = String(text);
-  const tokenRe = /(\[[^\]\r\n]{1,42}\]|\*[a-zA-Z][a-zA-Z\s-]{1,24}\*)/g;
+  const tokenRe = /(\[[^\]\r\n]{1,180}\]|\*[a-zA-Z][a-zA-Z\s-]{1,42}\*)/g;
   const segments: CueSegment[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -757,7 +1017,7 @@ export function parseTextWithParalinguisticCues(
     }
     const token = match[0];
     const inner = token.slice(1, -1);
-    const resolved = resolveParalinguisticCue(inner, customCues);
+    const resolved = resolveParalinguisticCue(inner, customCues, excludedCues);
     if (resolved) {
       segments.push({
         kind: 'cue',
@@ -767,11 +1027,11 @@ export function parseTextWithParalinguisticCues(
         isCustom: resolved.isCustom,
       });
     } else if (token.startsWith('[')) {
-      // Unknown song section or metadata bracket: keep only real song headers, strip cue-like unknown tags
       const cleaned = stripAllParalinguisticTags(token, customCues);
       if (cleaned) segments.push({ kind: 'text', text: cleaned });
     } else {
-      segments.push({ kind: 'text', text: token.replace(/\*/g, '').trim() });
+      const strippedStar = stripAllParalinguisticTags(token, customCues);
+      if (strippedStar) segments.push({ kind: 'text', text: strippedStar });
     }
     lastIndex = match.index + token.length;
   }
@@ -781,7 +1041,6 @@ export function parseTextWithParalinguisticCues(
     if (tail) segments.push({ kind: 'text', text: tail });
   }
 
-  // Merge adjacent text segments and drop consecutive duplicate cue tags
   const merged: CueSegment[] = [];
   for (const seg of segments) {
     if (seg.kind === 'text') {
@@ -800,18 +1059,12 @@ export function parseTextWithParalinguisticCues(
   return merged;
 }
 
-/**
- * Prepare text for speech synthesis with exact 0%–100% paralinguistic rate gating:
- * - At 0%: strictly strips ALL cues (0 emitted, 0 spoken, 0 synthesized).
- * - Preserves LLM-emitted cues up to the configured rate.
- * - Naturally fills eligible conversational moments when the LLM omitted cues,
- *   including user-defined custom cues!
- */
 export function applyParalinguisticRateToText(
   text: string,
   ratePercent: number,
   customCues: CustomParalinguisticCue[] = [],
-  rateState?: ParalinguisticRateState
+  rateState?: ParalinguisticRateState,
+  excludedCues: string[] = []
 ): string {
   const rate = clampParalinguisticRate(ratePercent);
   if (!text) return '';
@@ -819,28 +1072,26 @@ export function applyParalinguisticRateToText(
     return stripAllParalinguisticTags(text, customCues);
   }
 
+  const excludedSet = buildExcludedKeySet(excludedCues);
   const state = rateState || createParalinguisticRateState();
-  const parsed = parseTextWithParalinguisticCues(text, customCues);
+  const parsed = parseTextWithParalinguisticCues(text, customCues, excludedCues);
   const hasExplicitCues = parsed.some((s) => s.kind === 'cue');
 
   if (hasExplicitCues) {
-    // Gate explicit cues accurately against the configured rate
     const out: string[] = [];
     for (const seg of parsed) {
       if (seg.kind === 'text') {
         out.push(seg.text);
-      } else if (shouldEmitCueAtRate(rate, state)) {
+      } else if (!excludedSet.has(seg.key) && shouldEmitCueAtRate(rate, state)) {
         out.push(seg.rawTag);
       }
     }
     return out.join(' ').replace(/\s+([,.;:!?])/g, '$1').replace(/\s{2,}/g, ' ').trim();
   }
 
-  // No explicit tags emitted by the LLM yet — apply contextual cues naturally matching `rate`
   const cleanText = stripAllParalinguisticTags(text, customCues);
   if (!cleanText) return '';
 
-  // Split into sentence/clause units while preserving punctuation
   const clauses = cleanText
     .split(/(?<=[.!?])\s+/)
     .map((c) => c.trim())
@@ -852,26 +1103,29 @@ export function applyParalinguisticRateToText(
 
   for (let i = 0; i < clauses.length; i++) {
     const clause = clauses[i];
-    const detected = detectContextualCueForClause(clause, customCues, lastCueTag);
+    const detected = detectContextualCueForClause(clause, customCues, lastCueTag, excludedSet);
 
     if (!shouldEmitCueAtRate(rate, state)) {
       outClauses.push(clause);
       continue;
     }
 
+    const activeRotation = [
+      ...normalizeCustomParalinguisticCues(customCues)
+        .filter((c) => !excludedSet.has(normalizeCueTagKey(c.tag)))
+        .map((c) => ({ tag: c.tag, placement: 'before' as const })),
+      ...NEUTRAL_ROTATION_CUES.filter((c) => !excludedSet.has(normalizeCueTagKey(c.tag))),
+    ];
     const chosen =
       detected ||
-      (() => {
-        const pool = [
-          ...normalizeCustomParalinguisticCues(customCues).map((c) => ({
-            tag: c.tag,
-            placement: 'before' as const,
-          })),
-          ...NEUTRAL_ROTATION_CUES,
-        ];
-        const idx = (state.emittedCount - 1) % pool.length;
-        return pool[idx];
-      })();
+      (activeRotation.length > 0
+        ? activeRotation[(state.emittedCount - 1) % activeRotation.length]
+        : null);
+
+    if (!chosen) {
+      outClauses.push(clause);
+      continue;
+    }
 
     lastCueTag = chosen.tag;
     if (chosen.placement === 'after') {
@@ -885,45 +1139,59 @@ export function applyParalinguisticRateToText(
 }
 
 /**
- * Build system prompt guidance for ANY AI model (current or future) so it naturally weaves
- * built-in and custom paralinguistic cues matching the exact 0%–100% rate.
+ * Build system prompt guidance for ANY AI model (current or future) so it naturally performs
+ * active built-in & custom cues, respects session de-activated & permanently deleted cues,
+ * and embodies any unrestricted custom creative/tone/character cue.
  */
 export function buildParalinguisticPromptInstruction(
   ratePercent: number,
-  customCues: CustomParalinguisticCue[] = []
+  customCues: CustomParalinguisticCue[] = [],
+  disabledCues: string[] = [],
+  deletedCues: string[] = []
 ): string {
   const rate = clampParalinguisticRate(ratePercent);
+  const excludedSet = buildExcludedKeySet(disabledCues, deletedCues);
+  const disabledList = Array.from(excludedSet).map((k) => `[${k}]`);
+
   if (rate <= 0) {
     return 'Paralinguistic expressive cues are OFF (0%). Do NOT include bracketed vocal cues like [laugh], [chuckle], [sigh], [gasp], [hmm], [clear throat], or [cough] anywhere in your reply.';
   }
 
-  const builtInTags = BUILTIN_PARALINGUISTIC_CUES.map((c) => c.tag).join(', ');
-  const custom = normalizeCustomParalinguisticCues(customCues);
-  const customBlock = custom.length
-    ? `\nCustom user paralinguistic cues (use naturally when they fit): ${custom
+  const activeBuiltins = BUILTIN_PARALINGUISTIC_CUES.filter((c) => {
+    const k = normalizeCueTagKey(c.tag);
+    return !excludedSet.has(k) && !excludedSet.has(c.id.toLowerCase());
+  });
+  const builtInTags = activeBuiltins.map((c) => c.tag).join(', ');
+
+  const activeCustom = normalizeCustomParalinguisticCues(customCues).filter(
+    (c) => !excludedSet.has(normalizeCueTagKey(c.tag))
+  );
+  const customBlock = activeCustom.length
+    ? `\nACTIVE CUSTOM USER EXPRESSIVE CUES & STYLE DIRECTIVES (perform these authentically in tone, attitude, character, phrasing, and inline tags whenever relevant — zero restrictions):\n${activeCustom
         .map((c) => {
           const trig = c.triggers.length ? ` (triggers: ${c.triggers.join(', ')})` : '';
           const desc = c.description ? ` — ${c.description}` : '';
-          return `${c.tag}${trig}${desc}`;
+          return `- ${c.tag}${trig}${desc}`;
         })
-        .join('; ')}.`
+        .join('\n')}`
+    : '';
+
+  const excludedBlock = disabledList.length
+    ? `\nDE-ACTIVATED / DISABLED CUES (DO NOT emit or use these cues right now): ${disabledList.join(', ')}.`
     : '';
 
   return [
-    `Natural vocal expressiveness is enabled at ${rate}% frequency.`,
-    `Do NOT explain or mention tags. Instead, naturally weave short inline bracketed vocal cues right where a real human would perform them, targeting roughly ${rate}% of sentences/conversational moments (0% = none, 50% = about half, 100% = nearly every line).`,
-    `Examples: use [laugh] or [chuckle] when something is funny or playful; [sigh] or [heavy sigh] when thinking through something tough or problematic; [gasp] or [sharp gasp] when something is surprising, shocking, or troubling (e.g., "[gasp] Oh my, that's unexpected" or "[gasp] Wow"); [hmm] when pondering; [clear throat] when refocusing; [phew] on relief; [cheer] on excitement; [hum] on melodies.`,
-    `Available built-in cues: ${builtInTags}.`,
+    `Natural vocal & tonal expressiveness is enabled at ${rate}% frequency.`,
+    `Do NOT explain or mention cue names in plain text. Naturally weave active bracketed vocal/tonal cues AND let your word choice, rhythm, warmth, humor, edge, or character delivery truly embody them, targeting roughly ${rate}% of sentences/conversational beats.`,
+    `You may use BOTH non-verbal sound cues (like [laugh], [chuckle], [sigh], [gasp], [hmm]) AND expressive style/attitude/character cues (such as [intimate], [flirty], [tease], [breathy], [naughty], [sweet], [gentle], [happy], [optimistic], [playful], [silly], [roasting], [sarcastic], [angry], [heroic voice], [narrator tone], etc.) cleanly placed inline in [brackets].`,
+    builtInTags ? `Active built-in cues: ${builtInTags}.` : '',
     customBlock.trim(),
+    excludedBlock.trim(),
   ]
     .filter(Boolean)
     .join('\n');
 }
 
-/**
- * Infer a natural base pitch (Hz) from any voice identifier so synthesized cues blend seamlessly
- * with female, male, or custom voices.
- */
 export function inferBasePitchHzForVoice(voiceId?: string): number {
   const id = String(voiceId || '').toLowerCase();
   if (/^(am_|bm_|em_|hm_|im_|jm_|pm_|zm_)/.test(id) || /\b(male|man|adam|michael|george|lewis|fenrir|puck|onyx|eric|liam|echo)\b/.test(id)) {
@@ -978,7 +1246,6 @@ function biquadBandpass(
 }
 
 function glottalPulse(phase: number): number {
-  // Warm Rosenberg-like asymmetric glottal wave for organic vocal character
   const p = phase - Math.floor(phase);
   if (p < 0.4) return 0.5 * (1 - Math.cos((Math.PI * p) / 0.4));
   if (p < 0.68) return Math.cos((Math.PI * (p - 0.4)) / 0.56);
@@ -1069,13 +1336,10 @@ function softLimitAndNormalize(pcm: Float32Array, targetPeak: number): Float32Ar
     if (a > maxAbs) maxAbs = a;
   }
   if (maxAbs < 1e-5) return pcm;
-  const drive = 1.35;
-  const norm = Math.tanh(drive);
+  const scale = targetPeak / maxAbs;
   for (let i = 0; i < pcm.length; i++) {
-    const x = pcm[i] / maxAbs;
-    pcm[i] = (Math.tanh(x * drive) / norm) * targetPeak;
+    pcm[i] *= scale;
   }
-  // Gentle 12ms fade in/out to avoid any splice click
   const fade = Math.min(Math.floor(pcm.length / 4), 280);
   for (let i = 0; i < fade; i++) {
     const w = 0.5 * (1 - Math.cos((Math.PI * i) / fade));
@@ -1086,8 +1350,8 @@ function softLimitAndNormalize(pcm: Float32Array, targetPeak: number): Float32Ar
 }
 
 /**
- * Synthesize realistic non-verbal vocalization PCM (Float32 mono) for any paralinguistic cue.
- * Never speaks the word name — performs the actual laugh, chuckle, sigh, gasp, throat clear, cough, etc.
+ * Legacy helper retained only for explicit diagnostics/unit tests.
+ * Neural TTS speech pipelines MUST NOT splice procedural noise bursts into real voice synthesis!
  */
 export function synthesizeParalinguisticCuePcm(
   styleOrTag: ParalinguisticAcousticStyle | string,
@@ -1107,216 +1371,26 @@ export function synthesizeParalinguisticCuePcm(
 
   const f0 = inferBasePitchHzForVoice(voiceId);
   const vol = Math.max(0.15, Math.min(1.0, Number(volume) || 1.0));
-  const rng = makeRng(seed ^ style.length * 7919);
+  const rng = makeRng(seed ^ (style.length * 7919));
 
-  if (style === 'pause') return new Float32Array(Math.floor(sr * 0.36));
-  if (style === 'long_pause') return new Float32Array(Math.floor(sr * 0.78));
+  if (style === 'pause' || style === 'tone_directive') return new Float32Array(Math.floor(sr * 0.24));
+  if (style === 'long_pause') return new Float32Array(Math.floor(sr * 0.65));
 
-  let durSec = 0.42;
-  switch (style) {
-    case 'laugh': durSec = 0.64; break;
-    case 'chuckle': durSec = 0.44; break;
-    case 'giggle': durSec = 0.48; break;
-    case 'snicker': durSec = 0.36; break;
-    case 'sigh': durSec = 0.58; break;
-    case 'exhale': durSec = 0.44; break;
-    case 'inhale': durSec = 0.28; break;
-    case 'gasp': durSec = 0.36; break;
-    case 'hmm': durSec = 0.44; break;
-    case 'affirm': durSec = 0.34; break;
-    case 'clear_throat': durSec = 0.39; break;
-    case 'cough': durSec = 0.36; break;
-    case 'sniff': durSec = 0.25; break;
-    case 'snort': durSec = 0.25; break;
-    case 'yawn': durSec = 0.76; break;
-    case 'groan': durSec = 0.54; break;
-    case 'scoff': durSec = 0.29; break;
-    case 'whisper_breath': durSec = 0.3; break;
-    case 'shush': durSec = 0.38; break;
-    case 'smack': durSec = 0.12; break;
-    case 'tsks': durSec = 0.22; break;
-    case 'hum': durSec = 0.56; break;
-    case 'pant': durSec = 0.44; break;
-    case 'sob': durSec = 0.52; break;
-    case 'whoa': durSec = 0.4; break;
-    case 'cheer': durSec = 0.5; break;
-    case 'phew': durSec = 0.44; break;
+  const out = new Float32Array(Math.floor(sr * 0.42));
+  if (style === 'laugh' || style === 'chuckle' || style === 'giggle' || style === 'cheer') {
+    addVoicedFormantSegment(out, sr, 0.02, 0.14, f0 * 1.15, f0 * 0.96, 600, 1300, 0.65, 0.25, rng);
+    addVoicedFormantSegment(out, sr, 0.18, 0.14, f0 * 1.1, f0 * 0.92, 580, 1240, 0.52, 0.25, rng);
+  } else if (style === 'sigh' || style === 'exhale' || style === 'inhale' || style === 'whisper_breath' || style === 'phew') {
+    addFilteredNoiseBurst(out, sr, 0.02, 0.34, 1100, 1.5, 0.35, rng);
+  } else {
+    addVoicedFormantSegment(out, sr, 0.02, 0.28, f0 * 0.96, f0 * 1.12, 320, 980, 0.62, 0.15, rng);
   }
-
-  const out = new Float32Array(Math.floor(sr * durSec));
-
-  switch (style) {
-    case 'laugh': {
-      // Multi-burst warm rhythmic "ha-ha-ha-ha" with breathy attack
-      const bursts = [
-        { t: 0.02, d: 0.12, p1: f0 * 1.38, p2: f0 * 1.12, g: 0.95 },
-        { t: 0.16, d: 0.11, p1: f0 * 1.32, p2: f0 * 1.06, g: 0.85 },
-        { t: 0.29, d: 0.11, p1: f0 * 1.24, p2: f0 * 0.98, g: 0.74 },
-        { t: 0.42, d: 0.14, p1: f0 * 1.16, p2: f0 * 0.9, g: 0.52 },
-      ];
-      for (const b of bursts) {
-        addFilteredNoiseBurst(out, sr, b.t, 0.045, 1350, 1.8, 0.42 * b.g, rng, 0.12, 0.7);
-        addVoicedFormantSegment(out, sr, b.t + 0.015, b.d, b.p1, b.p2, 680, 1280, 0.85 * b.g, 0.35, rng, 0.15, 0.48);
-      }
-      break;
-    }
-    case 'chuckle': {
-      // Gentle lower-volume 3-pulse chuckle
-      const bursts = [
-        { t: 0.02, d: 0.1, p1: f0 * 1.16, p2: f0 * 0.96, g: 0.65 },
-        { t: 0.14, d: 0.1, p1: f0 * 1.12, p2: f0 * 0.92, g: 0.58 },
-        { t: 0.26, d: 0.11, p1: f0 * 1.05, p2: f0 * 0.88, g: 0.42 },
-      ];
-      for (const b of bursts) {
-        addFilteredNoiseBurst(out, sr, b.t, 0.05, 1050, 2.0, 0.38 * b.g, rng, 0.15, 0.65);
-        addVoicedFormantSegment(out, sr, b.t + 0.01, b.d, b.p1, b.p2, 460, 1180, 0.56 * b.g, 0.42, rng, 0.2, 0.5);
-      }
-      break;
-    }
-    case 'giggle': {
-      const bursts = [0.02, 0.115, 0.21, 0.31];
-      bursts.forEach((t, i) => {
-        const g = 0.78 - i * 0.13;
-        addFilteredNoiseBurst(out, sr, t, 0.035, 1900, 2.2, 0.32 * g, rng, 0.1, 0.6);
-        addVoicedFormantSegment(out, sr, t + 0.008, 0.085, f0 * 1.56 - i * 6, f0 * 1.38 - i * 5, 420, 2150, 0.68 * g, 0.3, rng, 0.16, 0.45);
-      });
-      break;
-    }
-    case 'snicker': {
-      addFilteredNoiseBurst(out, sr, 0.02, 0.09, 2200, 2.6, 0.48, rng, 0.1, 0.6);
-      addFilteredNoiseBurst(out, sr, 0.12, 0.08, 1950, 2.5, 0.42, rng, 0.1, 0.6);
-      addVoicedFormantSegment(out, sr, 0.04, 0.14, f0 * 1.18, f0 * 1.0, 360, 1500, 0.36, 0.55, rng);
-      break;
-    }
-    case 'sigh': {
-      // Soft descending breathy exhale with subtle glottal undertone
-      addFilteredNoiseBurst(out, sr, 0.01, 0.52, 920, 1.35, 0.58, rng, 0.14, 0.62);
-      addFilteredNoiseBurst(out, sr, 0.04, 0.44, 1750, 2.0, 0.28, rng, 0.12, 0.68);
-      addVoicedFormantSegment(out, sr, 0.02, 0.44, f0 * 1.14, f0 * 0.72, 540, 1340, 0.48, 0.62, rng, 0.15, 0.58);
-      break;
-    }
-    case 'exhale': {
-      addFilteredNoiseBurst(out, sr, 0.01, 0.4, 1100, 1.5, 0.55, rng, 0.16, 0.66);
-      addFilteredNoiseBurst(out, sr, 0.03, 0.34, 2100, 2.4, 0.24, rng, 0.15, 0.7);
-      break;
-    }
-    case 'inhale': {
-      // Rising airy intake breath
-      addFilteredNoiseBurst(out, sr, 0.01, 0.24, 1850, 1.6, 0.52, rng, 0.55, 0.18);
-      addFilteredNoiseBurst(out, sr, 0.04, 0.19, 2900, 2.1, 0.22, rng, 0.5, 0.2);
-      break;
-    }
-    case 'gasp': {
-      // Quick startled rising inhale + soft glottal catch
-      addFilteredNoiseBurst(out, sr, 0.01, 0.22, 1650, 1.45, 0.68, rng, 0.22, 0.28);
-      addFilteredNoiseBurst(out, sr, 0.02, 0.19, 2700, 2.2, 0.38, rng, 0.18, 0.3);
-      addVoicedFormantSegment(out, sr, 0.025, 0.19, f0 * 1.15, f0 * 1.62, 620, 1480, 0.56, 0.58, rng, 0.18, 0.35);
-      break;
-    }
-    case 'hmm': {
-      // Warm thoughtful closed-mouth nasal hum with slight upward inflection
-      addVoicedFormantSegment(out, sr, 0.02, 0.39, f0 * 0.96, f0 * 1.18, 290, 960, 0.78, 0.12, rng, 0.18, 0.38);
-      break;
-    }
-    case 'affirm': {
-      // Natural two-beat "uh-huh" / "mhm"
-      addVoicedFormantSegment(out, sr, 0.02, 0.12, f0 * 0.94, f0 * 0.98, 420, 1120, 0.58, 0.18, rng, 0.2, 0.35);
-      addVoicedFormantSegment(out, sr, 0.15, 0.16, f0 * 1.0, f0 * 1.24, 310, 980, 0.72, 0.16, rng, 0.18, 0.4);
-      break;
-    }
-    case 'clear_throat': {
-      // Authentic double soft percussive throat clear ("a-hem")
-      addFilteredNoiseBurst(out, sr, 0.015, 0.085, 860, 1.9, 0.72, rng, 0.08, 0.55);
-      addVoicedFormantSegment(out, sr, 0.015, 0.09, f0 * 0.82, f0 * 0.78, 490, 1280, 0.62, 0.55, rng, 0.08, 0.48);
-      addFilteredNoiseBurst(out, sr, 0.155, 0.145, 980, 1.75, 0.66, rng, 0.08, 0.6);
-      addVoicedFormantSegment(out, sr, 0.155, 0.135, f0 * 0.9, f0 * 0.8, 520, 1340, 0.54, 0.58, rng, 0.08, 0.52);
-      break;
-    }
-    case 'cough': {
-      // Crisp glottal plosive + filtered airy expulsion
-      addFilteredNoiseBurst(out, sr, 0.015, 0.09, 780, 1.35, 0.92, rng, 0.04, 0.68);
-      addVoicedFormantSegment(out, sr, 0.015, 0.075, f0 * 0.95, f0 * 0.72, 540, 1320, 0.65, 0.65, rng, 0.06, 0.65);
-      addFilteredNoiseBurst(out, sr, 0.145, 0.11, 920, 1.5, 0.68, rng, 0.05, 0.72);
-      break;
-    }
-    case 'sniff': {
-      addFilteredNoiseBurst(out, sr, 0.02, 0.16, 2600, 1.9, 0.58, rng, 0.35, 0.3);
-      addFilteredNoiseBurst(out, sr, 0.03, 0.14, 4100, 2.8, 0.25, rng, 0.35, 0.3);
-      break;
-    }
-    case 'snort': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.14, 1550, 1.8, 0.72, rng, 0.08, 0.55);
-      addVoicedFormantSegment(out, sr, 0.02, 0.12, f0 * 0.88, f0 * 0.74, 340, 920, 0.45, 0.65, rng);
-      break;
-    }
-    case 'yawn': {
-      addFilteredNoiseBurst(out, sr, 0.02, 0.68, 760, 1.7, 0.34, rng, 0.28, 0.45);
-      addVoicedFormantSegment(out, sr, 0.04, 0.66, f0 * 1.18, f0 * 0.66, 620, 1180, 0.68, 0.45, rng, 0.28, 0.48);
-      break;
-    }
-    case 'groan': {
-      addVoicedFormantSegment(out, sr, 0.02, 0.48, f0 * 0.88, f0 * 0.68, 490, 1120, 0.82, 0.28, rng, 0.16, 0.46);
-      break;
-    }
-    case 'scoff': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.15, 1950, 1.9, 0.65, rng, 0.06, 0.68);
-      addVoicedFormantSegment(out, sr, 0.02, 0.11, f0 * 1.05, f0 * 0.75, 520, 1380, 0.36, 0.65, rng, 0.06, 0.65);
-      break;
-    }
-    case 'whisper_breath': {
-      addFilteredNoiseBurst(out, sr, 0.02, 0.25, 1650, 1.7, 0.42, rng, 0.22, 0.55);
-      break;
-    }
-    case 'shush': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.33, 2900, 2.2, 0.58, rng, 0.12, 0.55);
-      addFilteredNoiseBurst(out, sr, 0.02, 0.31, 4600, 3.0, 0.28, rng, 0.14, 0.58);
-      break;
-    }
-    case 'smack': {
-      addFilteredNoiseBurst(out, sr, 0.025, 0.045, 2400, 3.2, 0.65, rng, 0.05, 0.82);
-      break;
-    }
-    case 'tsks': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.04, 3400, 3.2, 0.62, rng, 0.04, 0.82);
-      addFilteredNoiseBurst(out, sr, 0.105, 0.04, 3250, 3.2, 0.56, rng, 0.04, 0.82);
-      break;
-    }
-    case 'hum': {
-      addVoicedFormantSegment(out, sr, 0.02, 0.25, f0 * 1.0, f0 * 1.12, 280, 940, 0.7, 0.08, rng, 0.18, 0.32);
-      addVoicedFormantSegment(out, sr, 0.26, 0.27, f0 * 1.12, f0 * 1.0, 280, 960, 0.66, 0.1, rng, 0.15, 0.42);
-      break;
-    }
-    case 'pant': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.14, 1500, 1.5, 0.55, rng, 0.18, 0.55);
-      addFilteredNoiseBurst(out, sr, 0.21, 0.17, 1450, 1.5, 0.5, rng, 0.18, 0.55);
-      break;
-    }
-    case 'sob': {
-      addFilteredNoiseBurst(out, sr, 0.02, 0.12, 2100, 2.0, 0.45, rng, 0.28, 0.35);
-      addVoicedFormantSegment(out, sr, 0.14, 0.28, f0 * 1.18, f0 * 0.85, 580, 1420, 0.62, 0.42, rng, 0.15, 0.52);
-      break;
-    }
-    case 'whoa': {
-      addVoicedFormantSegment(out, sr, 0.02, 0.35, f0 * 0.98, f0 * 1.46, 510, 980, 0.76, 0.2, rng, 0.16, 0.38);
-      break;
-    }
-    case 'cheer': {
-      addVoicedFormantSegment(out, sr, 0.02, 0.18, f0 * 1.12, f0 * 1.44, 650, 1480, 0.74, 0.22, rng, 0.12, 0.35);
-      addVoicedFormantSegment(out, sr, 0.19, 0.24, f0 * 1.38, f0 * 1.62, 690, 1620, 0.72, 0.24, rng, 0.12, 0.48);
-      break;
-    }
-    case 'phew': {
-      addFilteredNoiseBurst(out, sr, 0.015, 0.38, 1250, 1.7, 0.62, rng, 0.08, 0.68);
-      addVoicedFormantSegment(out, sr, 0.03, 0.28, f0 * 1.24, f0 * 0.82, 410, 1020, 0.36, 0.68, rng, 0.12, 0.6);
-      break;
-    }
-  }
-
-  return softLimitAndNormalize(out, 0.36 * vol);
+  return softLimitAndNormalize(out, 0.28 * vol);
 }
 
 /**
- * Seamlessly concatenate multiple mono Float32 PCM chunks with optional subtle breath gap padding.
+ * Seamlessly concatenate multiple mono Float32 PCM chunks with smooth raised-cosine edge fades
+ * and natural breath pause padding — ZERO boundary clicks or static artifacts.
  */
 export function spliceAudioSegmentsPcm(
   chunks: Float32Array[],
@@ -1325,24 +1399,47 @@ export function spliceAudioSegmentsPcm(
 ): Float32Array {
   const nonEmpty = chunks.filter((c) => c && c.length > 0);
   if (!nonEmpty.length) return new Float32Array(0);
-  if (nonEmpty.length === 1) return nonEmpty[0];
+  const fadeSamples = Math.min(Math.floor((0.005 * sampleRate) || 120), 160);
+
+  const applyEdgeFade = (chunk: Float32Array): Float32Array => {
+    const copy = new Float32Array(chunk.length);
+    copy.set(chunk);
+    const f = Math.min(fadeSamples, Math.floor(copy.length / 4));
+    if (f > 1) {
+      for (let i = 0; i < f; i++) {
+        const w = 0.5 * (1 - Math.cos((Math.PI * i) / f));
+        copy[i] *= w;
+        copy[copy.length - 1 - i] *= w;
+      }
+    }
+    return copy;
+  };
+
+  if (nonEmpty.length === 1) return applyEdgeFade(nonEmpty[0]);
   const gapSamples = Math.max(0, Math.floor((Math.max(0, gapMs) / 1000) * sampleRate));
   const totalLen =
     nonEmpty.reduce((sum, c) => sum + c.length, 0) + gapSamples * (nonEmpty.length - 1);
   const out = new Float32Array(totalLen);
   let offset = 0;
   for (let i = 0; i < nonEmpty.length; i++) {
-    const chunk = nonEmpty[i];
-    out.set(chunk, offset);
-    offset += chunk.length;
+    const faded = applyEdgeFade(nonEmpty[i]);
+    out.set(faded, offset);
+    offset += faded.length;
     if (i < nonEmpty.length - 1) offset += gapSamples;
   }
   return out;
 }
 
 /**
- * Encode mono Float32 PCM to standard 16-bit PCM WAV bytes.
+ * Clean soft-knee limiter for Float32 PCM gain scaling (preserves pure neural speech without tanh fuzz).
  */
+export function applyCleanVolumeGainSample(sample: number, gain: number): number {
+  const v = sample * gain;
+  if (v > 0.94) return 0.94 + 0.06 * Math.tanh((v - 0.94) / 0.12);
+  if (v < -0.94) return -0.94 - 0.06 * Math.tanh((-0.94 - v) / 0.12);
+  return v;
+}
+
 export function encodeMonoFloat32ToWavBytes(pcm: Float32Array, sampleRate = 24000): Uint8Array {
   const sr = Math.max(8000, Math.round(sampleRate || 24000));
   const numSamples = pcm.length;
@@ -1377,9 +1474,6 @@ export function encodeMonoFloat32ToWavBytes(pcm: Float32Array, sampleRate = 2400
   return new Uint8Array(buffer);
 }
 
-/**
- * Decode a 16-bit/24-bit/32-bit PCM WAV byte buffer into mono Float32 samples + sampleRate.
- */
 export function decodeWavBytesToMonoFloat32(
   bytes: Uint8Array
 ): { pcm: Float32Array; sampleRate: number } | null {

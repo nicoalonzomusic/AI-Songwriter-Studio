@@ -69,7 +69,13 @@ async function run() {
   assert.ok(!aiWsSrc.includes('AI Workspace — ${sessionSnapshot.sessionName'), 'Must NOT display Untitled (Unsaved) in AI Workspace title');
   assert.ok(!aiWsSrc.includes('Upgrade to Premium'), 'Must NOT include billing Upgrade to Premium button');
   assert.ok(aiWsSrc.includes("What's on the agenda today?"), 'Must include centered Grok greeting');
-  assert.ok(aiWsSrc.includes('cursor-col-resize') && aiWsSrc.includes('e.clientX < 120'), 'Must support draggable left sidebar resize & hide');
+  assert.ok(
+    aiWsSrc.includes('cursor-col-resize') &&
+      aiWsSrc.includes('clientX < 120') &&
+      aiWsSrc.includes('sidebar-resize-handle') &&
+      aiWsSrc.includes('sidebar-resize-indicator'),
+    'Must support draggable left sidebar resize & hide with matching hover indicator'
+  );
   assert.ok(
     aiWsSrc.includes('Create a bot') &&
       aiWsSrc.includes('Projects') &&
@@ -169,9 +175,12 @@ async function run() {
   );
   assert.match(
     aiWsSrc,
-    /className="h-8 self-center inline-flex items-center justify-center gap-1 px-2\.5 rounded-full hover:bg-zinc-800 text-xs font-semibold leading-none text-zinc-200 shrink-0 cursor-pointer"[\s\S]*title="Select session AI routing mode"/,
+    /className="h-8 self-center inline-flex items-center justify-center gap-1 px-2\.5 rounded-full hover:bg-zinc-800 text-xs font-semibold leading-none text-zinc-200 shrink-0 cursor-pointer"[\s\S]*<span>\{modeLabel\[effectiveSettings\.mode\]\}<\/span>/,
     'Mode selector button (button:nth-of-type(2)) must match 32px (h-8) control height and stay vertically centered at all times'
   );
+  assert.ok(!aiWsSrc.includes('title="Select session AI routing mode"'), 'Mode selector button must have no tooltip');
+  assert.ok(!aiWsSrc.includes('title="Configure voice, speed, personality, and custom voices"'), 'Settings Voice option must have no tooltip');
+  assert.ok(!aiWsSrc.includes('title="Configure per-task AI model routing"'), 'Settings AI Models option must have no tooltip');
   console.log('✓ 7. Enter-only Rhyme Helper, Grok expanding textarea, placeholder, Reset to Default & centered button verified');
 
   console.log('\nALL loopCleanWaveRhymeAndAiWorkspace CHECKS PASSED');

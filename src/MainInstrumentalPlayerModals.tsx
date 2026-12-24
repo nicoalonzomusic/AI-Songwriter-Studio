@@ -1603,7 +1603,7 @@ export const MarkerEditorModal: React.FC<MarkerEditorModalProps> = ({
   return (
     <div
       onClick={onCancel}
-      className="fixed inset-0 z-[125] bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[10025] bg-black/75 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Marker Details"
@@ -1831,13 +1831,13 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
   return (
     <div
       ref={setModalRef}
-      className="fixed inset-0 z-[105] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
+      className="fixed inset-0 z-[10015] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
       aria-label="Main Instrumental Fullscreen Waveform Editor"
     >
       {/* Top Bar: Track Info (Editable BPM & Key) + Pro Tools 2021 Grid Controls + Magic Wand + Add Marker + Close */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-800">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-800">
         <div className="flex flex-col gap-0.5 min-w-0">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <h2 className="text-base sm:text-lg font-bold text-zinc-50 truncate">{audioName}</h2>
@@ -1874,7 +1874,7 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
                   setBpmDraft(effectiveBpm ? String(effectiveBpm) : '');
                   setEditingBpm(true);
                 }}
-                title="Click to edit & lock BPM (syncs waveform Grid & AI)"
+                title="BPM"
                 className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 hover:border-zinc-400 font-mono text-[11px] font-semibold text-zinc-200 shrink-0 cursor-pointer"
               >
                 {effectiveBpm ? `${effectiveBpm} BPM` : 'Set BPM'}
@@ -1913,7 +1913,7 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
                   setKeyDraft(effectiveKey || '');
                   setEditingKey(true);
                 }}
-                title="Click to edit & lock Musical Key (syncs AI)"
+                title="Key"
                 className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 hover:border-zinc-400 font-mono text-[11px] font-semibold text-zinc-200 shrink-0 cursor-pointer"
               >
                 {effectiveKey || 'Set Key'}
@@ -2125,13 +2125,13 @@ export const MainInstrumentalFullscreenModal: React.FC<MainInstrumentalFullscree
       </div>
 
       {/* Bottom Pro Tools Style Transport Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-800">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-800">
         <div className="flex items-center gap-2">
           <button
             type="button"
             disabled={!audioUrl}
             onClick={() => onSeek(0)}
-            title="Return to Start (0:00)"
+            title="Restart"
             className="p-2 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
@@ -2479,7 +2479,7 @@ export const AudioReferenceFullscreenModal: React.FC<AudioReferenceFullscreenMod
 
   return (
     <div
-      className="fixed inset-0 z-[108] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
+      className="fixed inset-0 z-[10018] bg-[#0a0a0d]/97 backdrop-blur-sm flex flex-col justify-between p-3 sm:p-6 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
       aria-label="Audio Reference Fullscreen Preview"
@@ -3102,7 +3102,7 @@ export const AudioReferenceFullscreenModal: React.FC<AudioReferenceFullscreenMod
             type="button"
             disabled={!audioUrl}
             onClick={() => handleSeek(0)}
-            title="Return to Start (0:00)"
+            title="Restart"
             className="p-2 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
